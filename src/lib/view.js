@@ -12,6 +12,7 @@ import {
   getTimeRangeCutoff,
   getArticleSearchText,
 } from './filters.js';
+import { t } from './i18n.js';
 
 /** Articles rendered per page before the "load more" button appears. */
 export const PAGE_SIZE = 100;
@@ -99,6 +100,29 @@ export function collectUnread(articles, compiledRules, limit = 8) {
     if (top.length < limit) top.push(article);
   }
   return { unreadCount, top };
+}
+
+const TIME_RANGE_LABEL_KEYS = { today: 'timeToday', '7d': 'time7d', '30d': 'time30d' };
+
+/**
+ * Compact description of the active query state, shown when the list controls are
+ * collapsed (otherwise the user cannot tell why the list looks filtered).
+ * Returns an empty array when everything is at its default.
+ */
+export function describeActiveFilters(ui) {
+  const parts = [];
+  if (ui.filter === 'unread') parts.push(t('filterUnread'));
+  else if (ui.filter === 'starred') parts.push(t('filterStarred'));
+  if (ui.timeRange !== 'all' && TIME_RANGE_LABEL_KEYS[ui.timeRange]) {
+    parts.push(t(TIME_RANGE_LABEL_KEYS[ui.timeRange]));
+  }
+  if (ui.sortOrder === 'oldest') parts.push(t('sortOldest'));
+  const query = String(ui.search || '').trim();
+  if (query) {
+    const short = query.length > 18 ? `${query.slice(0, 18)}…` : query;
+    parts.push(t('activeSearch', { q: short }));
+  }
+  return parts;
 }
 
 /** Query state whose change means "this is a different list" (scroll resets). */

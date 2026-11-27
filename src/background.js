@@ -54,28 +54,40 @@ function enqueueStateMutation(fn) {
  * Runtime setPopup() lets one manifest entry serve both modes: an empty popup makes
  * the click fall through to action.onClicked.
  */
+let appliedClickAction = null;
+
 async function applyClickAction(clickAction) {
+  const next = clickAction === 'reader' ? 'reader' : 'popup';
+  if (next === appliedClickAction) return; // layout-only settings writes land here a lot
   if (typeof extApi.action?.setPopup !== 'function') return;
   try {
-    await extApi.action.setPopup({ popup: clickAction === 'reader' ? '' : 'popup.html' });
+    await extApi.action.setPopup({ popup: next === 'reader' ? '' : 'popup.html' });
+    appliedClickAction = next;
   } catch (_) {
     // Older runtime: keep the manifest default (popup).
   }
 }
 
+let appliedAlarmMinutes = null;
+
 async function configureAlarm(intervalMinutes) {
   const mins = Number(intervalMinutes);
   const valid = Number.isFinite(mins) && mins >= 5;
+  const desired = valid ? Math.round(mins) : 0;
+  if (desired === appliedAlarmMinutes) return;
   const existing = await extApi.alarms.get?.(ALARM_NAME);
   if (!valid) {
     if (existing) await extApi.alarms.clear(ALARM_NAME);
+    appliedAlarmMinutes = 0;
     return;
   }
   if (existing && existing.periodInMinutes === mins) {
+    appliedAlarmMinutes = desired;
     return;
   }
   await extApi.alarms.clear(ALARM_NAME);
   await extApi.alarms.create(ALARM_NAME, { periodInMinutes: mins });
+  appliedAlarmMinutes = desired;
 }
 
 async function fetchFeedRaw(url, { etag, lastModified } = {}) {

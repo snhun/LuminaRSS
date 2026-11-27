@@ -951,4 +951,29 @@ assert.deepEqual(rereadLayout.settings.columnWidths, { sidebar: 300, list: 400 }
 // The built package must not resurrect the removed starter-feed loader
 assert.equal(storageMod.STARTER_FEEDS, undefined, 'starter feeds were removed');
 
-console.log('ALL TESTS PASSED: parser (item cap + type coercion), HTML discovery, strict XSS sanitizer (shared deny-lists), bounded excerpts, filter rules + ReDoS guard, reader view derivation (filter/count/change signatures), HTTP charset + byte-ceiling helpers, storage (quota recovery, articles-only writes, badge dedupe, row normalisation, tag-safe body cap, per-write body budget, global budget eviction), feed cap, layout preferences, OPML, i18n, CSS regression, localised errors, JS syntax, CSP/i18n/a11y wiring, bilingual README + Chinese release notes, manifest contract, build validation, CI runtime, and build stamping verified.');
+// 35. Collapsed list header summarises the active query state
+const { describeActiveFilters } = await import('../src/lib/view.js');
+setLanguage('zh_CN');
+assert.deepEqual(
+  describeActiveFilters({ filter: 'all', timeRange: 'all', sortOrder: 'newest', search: '' }),
+  [],
+  'the default query needs no summary'
+);
+assert.deepEqual(
+  describeActiveFilters({ filter: 'unread', timeRange: '7d', sortOrder: 'oldest', search: '  rust  ' }),
+  ['未读', '近 7 天', '最早优先', '搜索“rust”'],
+  'summary lists every active dimension'
+);
+const longQuery = describeActiveFilters({
+  filter: 'starred',
+  timeRange: 'today',
+  sortOrder: 'newest',
+  search: 'x'.repeat(30),
+});
+assert.deepEqual(longQuery.slice(0, 2), ['收藏', '24 小时内']);
+assert.ok(longQuery[2].startsWith('搜索“') && longQuery[2].endsWith('…”'), 'long queries are truncated');
+setLanguage('en');
+assert.deepEqual(describeActiveFilters({ filter: 'unread', timeRange: 'all', sortOrder: 'newest', search: '' }), ['Unread']);
+setLanguage('zh_CN');
+
+console.log('ALL TESTS PASSED: parser (item cap + type coercion), HTML discovery, strict XSS sanitizer (shared deny-lists), bounded excerpts, filter rules + ReDoS guard, reader view derivation (filter/count/change signatures), HTTP charset + byte-ceiling helpers, storage (quota recovery, articles-only writes, badge dedupe, row normalisation, tag-safe body cap, per-write body budget, global budget eviction), feed cap, layout preferences, collapsed-header summary, OPML, i18n, CSS regression, localised errors, JS syntax, CSP/i18n/a11y wiring, bilingual README + Chinese release notes, manifest contract, build validation, CI runtime, and build stamping verified.');

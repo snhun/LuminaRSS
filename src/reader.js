@@ -23,6 +23,7 @@ import {
   buildFeedSignature,
   buildListSignature,
   highlightIdsFor,
+  describeActiveFilters,
 } from './lib/view.js';
 import {
   setLanguage,
@@ -129,6 +130,7 @@ const els = {
   sortOrderBtn: document.getElementById('sortOrderBtn'),
   sortOrderIcon: document.getElementById('sortOrderIcon'),
   sortOrderLabel: document.getElementById('sortOrderLabel'),
+  listSummary: document.getElementById('listSummary'),
   listControls: document.getElementById('listControls'),
   controlsToggle: document.getElementById('controlsToggle'),
   articleList: document.getElementById('articleList'),
@@ -273,6 +275,27 @@ function applyListCollapsed(collapsed) {
   els.listControls.hidden = isCollapsed;
   els.controlsToggle.textContent = isCollapsed ? '▸' : '▾';
   els.controlsToggle.setAttribute('aria-expanded', String(!isCollapsed));
+  updateListSummary();
+}
+
+function updateListSummary() {
+  if (!els.listSummary) return;
+  const collapsed = state.settings.listCollapsed !== false;
+  const parts = describeActiveFilters();
+  if (!collapsed || parts.length === 0) {
+    els.listSummary.hidden = true;
+    els.listSummary.textContent = '';
+    return;
+  }
+  els.listSummary.textContent = parts.join(' · ');
+  els.listSummary.hidden = false;
+}
+
+async function setListCollapsed(collapsed) {
+  const next = collapsed !== false;
+  state.settings.listCollapsed = next;
+  applyListCollapsed(next);
+  await sendMessage({ type: 'UPDATE_SETTINGS', settings: { listCollapsed: next } });
 }
 
 function clampNumber(value, min, max) {
@@ -345,7 +368,11 @@ function setupResizers() {
       startWidths = effectiveColumnWidths(state.settings.columnWidths);
       resizing = true;
       handle.classList.add('is-active');
-      handle.setPointerCapture?.(event.pointerId);
+      try {
+        handle.setPointerCapture?.(event.pointerId);
+      } catch (_) {
+        // Pointer already released (fast tap): dragging simply will not start.
+      }
     });
 
     on(handle, 'pointermove', (event) => {
@@ -366,6 +393,7 @@ function setupResizers() {
       applyColumnWidths({ ...DEFAULT_COLUMNS }, true);
     });
 
+    let keyTimer = null;
     on(handle, 'keydown', (event) => {
       if (event.key !== 'ArrowLeft' && event.key !== 'ArrowRight') return;
       event.preventDefault();
@@ -376,7 +404,10 @@ function setupResizers() {
         COLUMN_LIMITS[key].min,
         COLUMN_LIMITS[key].max
       );
-      applyColumnWidths(next, true);
+      // Apply instantly, persist once the key repeat settles.
+      applyColumnWidths(next);
+      clearTimeout(keyTimer);
+      keyTimer = setTimeout(() => applyColumnWidths(state.settings.columnWidths, true), 400);
     });
   }
 }
@@ -651,6 +682,7 @@ function renderArticleList() {
   document.querySelectorAll('.pill[data-filter]').forEach((p) => {
     p.classList.toggle('active', p.dataset.filter === ui.filter);
   });
+  updateListSummary();
 
   const { items: filtered, hiddenCount } = getFilteredArticlesWithStats();
   const visible = filtered.slice(0, ui.visibleLimit);
@@ -1408,17 +1440,23 @@ on(els.langQuickBtn, 'click', async () => {
 on(els.settingsBtn, 'click', openSettingsModal);
 
 on(els.controlsToggle, 'click', async () => {
-  const next = state.settings.listCollapsed === false;
-  state.settings.listCollapsed = next;
-  applyListCollapsed(next);
-  await sendMessage({ type: 'UPDATE_SETTINGS', settings: { listCollapsed: next } });
+  await setListCollapsed(state.settings.listCollapsed !== false ? false : true);
+});
+
+on(els.listSummary, 'click', async () => {
+  await setListCollapsed(false);
 });
 
 setupResizers();
 
 // Re-clamp on window resize so the reading pane never collapses on a small window.
+let resizeFrame = null;
 window.addEventListener('resize', () => {
-  if (!resizing) applyColumnWidths(state.settings.columnWidths);
+  if (resizing || resizeFrame) return;
+  resizeFrame = requestAnimationFrame(() => {
+    resizeFrame = null;
+    if (!resizing) applyColumnWidths(state.settings.columnWidths);
+  });
 });
 
 on(els.feedForm, 'submit', async (e) => {

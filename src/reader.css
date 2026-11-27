@@ -298,6 +298,28 @@ html, body {
   flex-shrink: 0;
 }
 
+.list-summary {
+  align-self: flex-start;
+  max-width: 100%;
+  padding: 2px 8px;
+  border: 1px dashed var(--border-strong);
+  border-radius: 999px;
+  background: transparent;
+  color: var(--text-secondary);
+  font-size: 11.5px;
+  line-height: 1.5;
+  text-align: left;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  cursor: pointer;
+}
+
+.list-summary:hover {
+  border-color: var(--accent);
+  color: var(--accent-text);
+}
+
 .controls-toggle {
   width: 26px;
   height: 26px;
