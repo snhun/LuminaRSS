@@ -20,17 +20,23 @@ on:
 permissions:
   contents: write
 
+# Cancel superseded PR runs (they are only validating); never cancel a release build.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   build-and-release:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Setup Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v7
         with:
-          node-version: '20'
+          node-version: '24'
 
       - name: Resolve and validate version
         id: meta
@@ -56,12 +62,13 @@ jobs:
         run: node scripts/build.mjs --version "${{ steps.meta.outputs.version }}"
 
       - name: Upload build artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: lumina-rss-reader-v${{ steps.meta.outputs.version }}
           path: |
             dist/lumina-rss-reader-chromium-v${{ steps.meta.outputs.version }}.zip
             dist/lumina-rss-reader-firefox-v${{ steps.meta.outputs.version }}.zip
+          if-no-files-found: error
           retention-days: 30
 
       - name: Publish to GitHub Releases

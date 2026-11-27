@@ -61,7 +61,7 @@ src/
 
 ## 本地构建与安装 / Local Build & Install
 
-需要 Node.js 18+（零第三方 npm 依赖）：
+需要 Node.js 20+（开发与 CI 使用 24 LTS；零第三方 npm 依赖）：
 
 ```bash
 # 运行单元测试、语法检查、manifest 与构建产物校验
@@ -89,3 +89,9 @@ node scripts/build.mjs --version 1.0.0
    - 勾选（`true`）：测试与构建通过后，自动创建 Tag `v<版本号>` 并将 Chromium 与 Firefox ZIP 产物发布到 GitHub Releases。
 
 推送到 `main` / `master` 或提交 PR 时也会自动执行测试与构建（不发布 Release）。
+
+CI 使用 Node 24 LTS 运行时；action 均固定为 Node 24 原生的大版本
+（`actions/checkout@v7`、`actions/setup-node@v7`、`actions/upload-artifact@v7`），
+因此在 GitHub Actions 的 Node 20 弃用过渡期不会出现运行时强制升级告警。
+构建产物缺失时 `upload-artifact` 会直接失败（`if-no-files-found: error`），
+避免「构建成功但没有包」的静默失败。

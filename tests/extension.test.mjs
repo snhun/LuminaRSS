@@ -765,4 +765,30 @@ assert.match(reducedMotionCss, /@media\s*\(prefers-reduced-motion:\s*reduce\)/i)
 const touchCss = fs.readFileSync(path.join(ROOT, 'src/reader.css'), 'utf8');
 assert.match(touchCss, /@media\s*\(hover:\s*none\)/i, 'touch devices must still reach feed actions');
 
-console.log('ALL TESTS PASSED: parser (item cap + type coercion), HTML discovery, strict XSS sanitizer (shared deny-lists), bounded excerpts, filter rules + ReDoS guard, reader view derivation (filter/count/change signatures), HTTP charset + byte-ceiling helpers, storage (quota recovery, articles-only writes, badge dedupe, row normalisation, tag-safe body cap), OPML, i18n, CSS regression, JS syntax, manifest contract, build validation, and build stamping verified.');
+// 28. CI workflow must stay on Node 24-capable action majors (Node 20 was removed from runners)
+const workflowYml = fs.readFileSync(path.join(ROOT, '.github/workflows/release.yml'), 'utf8');
+// Minimum major per action that no longer relies on the retired Node 20 runtime.
+const NODE24_MIN_MAJOR = {
+  'actions/checkout': 5,
+  'actions/setup-node': 5,
+  'actions/upload-artifact': 6,
+  'actions/download-artifact': 5,
+};
+const usesRefs = [...workflowYml.matchAll(/uses:\s*([^\s#]+)/g)].map((m) => m[1]);
+assert.ok(usesRefs.length >= 3, 'workflow should use the standard actions');
+for (const ref of usesRefs) {
+  const [action, version] = ref.split('@');
+  const minimum = NODE24_MIN_MAJOR[action];
+  if (minimum === undefined) continue;
+  const major = Number(String(version).replace(/^v/, '').split('.')[0]);
+  assert.ok(
+    Number.isFinite(major) && major >= minimum,
+    `${action}@${version} still targets the removed Node 20 runtime (need >= v${minimum})`
+  );
+}
+const nodeVersionMatch = workflowYml.match(/node-version:\s*'?(\d+)'?/);
+assert.ok(nodeVersionMatch, 'workflow must pin a node-version');
+assert.ok(Number(nodeVersionMatch[1]) >= 20, `CI Node ${nodeVersionMatch[1]} is end-of-life`);
+assert.match(workflowYml, /if-no-files-found:\s*error/, 'missing artifacts must fail the job');
+
+console.log('ALL TESTS PASSED: parser (item cap + type coercion), HTML discovery, strict XSS sanitizer (shared deny-lists), bounded excerpts, filter rules + ReDoS guard, reader view derivation (filter/count/change signatures), HTTP charset + byte-ceiling helpers, storage (quota recovery, articles-only writes, badge dedupe, row normalisation, tag-safe body cap), OPML, i18n, CSS regression, JS syntax, CSP/i18n/a11y wiring, manifest contract, build validation, CI runtime, and build stamping verified.');
