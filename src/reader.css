@@ -503,6 +503,7 @@ html, body {
   display: flex;
   align-items: center;
   justify-content: space-between;
+  flex-wrap: wrap;
   padding: 10px 20px;
   border-bottom: 1px solid var(--border-color);
   background: var(--bg-surface);
@@ -514,6 +515,8 @@ html, body {
   display: flex;
   align-items: center;
   gap: 8px;
+  flex-wrap: wrap;
+  min-width: 0;
 }
 
 .reader-empty {
@@ -695,6 +698,11 @@ html, body {
 .modal-card {
   width: 100%;
   max-width: 440px;
+  /* Short windows: keep the card inside the viewport and scroll its body instead of
+     clipping the footer off-screen. */
+  max-height: calc(100vh - 32px);
+  display: flex;
+  flex-direction: column;
   background: var(--bg-surface);
   border: 1px solid var(--border-color);
   border-radius: var(--radius-lg);
@@ -724,6 +732,8 @@ html, body {
   display: flex;
   flex-direction: column;
   gap: 12px;
+  overflow-y: auto;
+  min-height: 0;
 }
 
 .field {
@@ -870,6 +880,13 @@ html, body {
   color: var(--accent-text);
   background: var(--accent-soft);
   border-color: transparent;
+}
+
+/* Narrow modals: three side-by-side selects stop being usable. */
+@media (max-width: 520px) {
+  .filter-form-row {
+    grid-template-columns: minmax(0, 1fr);
+  }
 }
 
 /* Touch devices never hover: keep the per-feed actions permanently visible. */

@@ -25,6 +25,7 @@ import {
   applyI18nToDOM,
   importResultMessage,
   describeFeedError,
+  languageSwitchLabel,
   formatRelativeTime,
   formatFullDateTime,
 } from './lib/i18n.js';
@@ -617,6 +618,7 @@ function renderArticleList() {
 async function renderReaderPane(forceBodyRefresh = false) {
   const art = articleById.get(ui.selectedArticleId);
   if (!art) {
+    document.title = t('appFullName');
     ui.renderedArticleId = null;
     els.readerBody.replaceChildren();
     els.readerToolbar.hidden = true;
@@ -660,6 +662,8 @@ async function renderReaderPane(forceBodyRefresh = false) {
   els.readerAuthor.hidden = !art.author;
   els.readerDate.textContent = formatFullDateTime(art.publishedAt);
   els.readerTitle.textContent = art.title;
+  // Keep the tab title informative when several reader tabs are open.
+  document.title = art.title ? `${art.title} · ${t('appName')}` : t('appFullName');
 
   if (forceBodyRefresh || ui.renderedArticleId !== art.id) {
     ui.renderedArticleId = art.id;
@@ -683,7 +687,7 @@ async function renderReaderPane(forceBodyRefresh = false) {
 function renderAll(forceBodyRefresh = false) {
   document.title = t('appFullName');
   applyI18nIfNeeded();
-  els.langQuickBtn.textContent = getLanguage() === 'zh_CN' ? 'EN' : '中文';
+  els.langQuickBtn.textContent = languageSwitchLabel();
   applyTheme(state.settings.theme);
   updateThemeButton();
   updateSortButton();

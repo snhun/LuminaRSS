@@ -19,6 +19,7 @@ import {
   applyI18nToDOM,
   importResultMessage,
   describeFeedError,
+  languageSwitchLabel,
   formatRelativeTime,
 } from './lib/i18n.js';
 
@@ -60,7 +61,7 @@ function renderAll() {
     lastI18nLang = getLanguage();
     applyI18nToDOM();
   }
-  els.langToggleBtn.textContent = getLanguage() === 'zh_CN' ? 'EN' : '中文';
+  els.langToggleBtn.textContent = languageSwitchLabel();
   updateThemeButton();
 
   const feedMap = new Map(state.feeds.map((f) => [f.id, f]));

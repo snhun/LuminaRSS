@@ -288,6 +288,11 @@ export function getLanguage() {
   return currentLang;
 }
 
+/** Label for the language toggle: shows the language you would switch *to*. */
+export function languageSwitchLabel() {
+  return currentLang === 'zh_CN' ? 'EN' : '中文';
+}
+
 export function t(key, vars = {}) {
   const dict = MESSAGES[currentLang] || MESSAGES[DEFAULT_LANG];
   let str = dict[key] ?? MESSAGES[DEFAULT_LANG][key] ?? key;

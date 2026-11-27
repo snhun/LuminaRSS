@@ -1,8 +1,7 @@
 name: Build & Release Extension
 
-# 只在手动触发或提交 PR 时运行；日常同步（push）不再消耗 Actions 分钟数。
+# 纯手动运行：只有点击 Run workflow 才会构建/发布，推送与 PR 都不再触发。
 on:
-  pull_request:
   workflow_dispatch:
     inputs:
       version:
@@ -19,10 +18,10 @@ on:
 permissions:
   contents: write
 
-# Cancel superseded PR runs (they are only validating); never cancel a release build.
+# Serialise manual runs so two release builds cannot race on the same tag.
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  cancel-in-progress: false
 
 jobs:
   build-and-release:
