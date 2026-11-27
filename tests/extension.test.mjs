@@ -990,4 +990,33 @@ setLanguage('en');
 assert.deepEqual(describeActiveFilters({ filter: 'unread', timeRange: 'all', sortOrder: 'newest', search: '' }), ['Unread']);
 setLanguage('zh_CN');
 
-console.log('ALL TESTS PASSED: parser (item cap + type coercion), HTML discovery, strict XSS sanitizer (shared deny-lists), bounded excerpts, filter rules + ReDoS guard, reader view derivation (filter/count/change signatures), HTTP charset + byte-ceiling helpers, storage (quota recovery, articles-only writes, badge dedupe, row normalisation, tag-safe body cap, per-write body budget, global budget eviction), feed cap, layout preferences, collapsed-header summary, OPML, i18n, CSS regression, localised errors, JS syntax, CSP/i18n/a11y wiring, bilingual README + Chinese release notes, manifest contract, build validation, CI runtime, and build stamping verified.');
+// 36. Every control in the settings modal must be loaded from state and written back
+const readerHtmlSource = fs.readFileSync(path.join(ROOT, 'src/reader.html'), 'utf8');
+const readerJsSource = fs.readFileSync(path.join(ROOT, 'src/reader.js'), 'utf8');
+const settingsControlIds = [...readerHtmlSource.matchAll(/id="(setting[A-Za-z]+)"/g)]
+  .map((m) => m[1])
+  // `settingsBtn` / `settingsModal` are chrome, not settings fields.
+  .filter((id) => !id.startsWith('settings'));
+assert.ok(settingsControlIds.length >= 8, 'expected the settings controls to be present');
+
+const sliceBetween = (source, startMarker, endMarker) => {
+  const start = source.indexOf(startMarker);
+  const end = source.indexOf(endMarker, start);
+  assert.ok(start >= 0 && end > start, `missing ${startMarker} / ${endMarker}`);
+  return source.slice(start, end);
+};
+const loadPath = sliceBetween(readerJsSource, 'function syncIntervalOptions', "on(els.feedTree, 'click'");
+const savePath = sliceBetween(readerJsSource, "on(els.saveSettingsBtn", "on(els.clearReadBtn");
+
+for (const id of settingsControlIds) {
+  assert.ok(
+    loadPath.includes(`els.${id}`),
+    `${id} is never loaded when the settings modal opens (it would show the first option)`
+  );
+  assert.ok(
+    savePath.includes(`els.${id}`),
+    `${id} is never written back when the user saves`
+  );
+}
+
+console.log('ALL TESTS PASSED: parser (item cap + type coercion), HTML discovery, strict XSS sanitizer (shared deny-lists), bounded excerpts, filter rules + ReDoS guard, reader view derivation (filter/count/change signatures), HTTP charset + byte-ceiling helpers, storage (quota recovery, articles-only writes, badge dedupe, row normalisation, tag-safe body cap, per-write body budget, global budget eviction), feed cap, layout preferences, collapsed-header summary, OPML, i18n, CSS regression, localised errors, JS syntax, CSP/i18n/a11y wiring, bilingual README + Chinese release notes, settings wiring, manifest contract, build validation, CI runtime, and build stamping verified.');

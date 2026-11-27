@@ -55,7 +55,12 @@ globalThis.chrome = {
     getURL: (p) => `chrome-extension://test/${p}`,
     sendMessage: async (message) => {
       sent.push(message);
-      return { ok: true, settings: { ...store.get('settings'), ...(message?.settings || {}) } };
+      if (message?.type === 'UPDATE_SETTINGS') {
+        const next = { ...store.get('settings'), ...(message.settings || {}) };
+        store.set('settings', next);
+        return { ok: true, settings: next };
+      }
+      return { ok: true };
     },
     onMessage: { addListener() {} },
     onInstalled: { addListener() {} },
@@ -177,6 +182,28 @@ assertNoToast('open settings');
 byId('saveSettingsBtn').dispatchEvent({ type: 'click' });
 await tick(20);
 assertNoToast('save settings');
+
+byId('settingsBtn').dispatchEvent({ type: 'click' });
+await tick(10);
+assert.equal(byId('settingContentWidth').value, 'medium', 'settings show the stored article width');
+assert.equal(byId('settingClickAction').value, 'popup', 'settings show the stored click action');
+byId('settingContentWidth').value = 'wide';
+byId('settingClickAction').value = 'reader';
+byId('saveSettingsBtn').dispatchEvent({ type: 'click' });
+await tick(30);
+assert.ok(
+  byId('articleReader').classList.contains('width-wide'),
+  'saved article width must take effect immediately'
+);
+assert.equal(store.get('settings').contentWidth, 'wide', 'article width must be persisted');
+assert.equal(store.get('settings').clickAction, 'reader', 'click action must be persisted');
+
+// Re-opening the modal must show what was saved, not the first option
+byId('settingsBtn').dispatchEvent({ type: 'click' });
+await tick(10);
+assert.equal(byId('settingContentWidth').value, 'wide');
+assert.equal(byId('settingClickAction').value, 'reader');
+assertNoToast('settings round trip');
 
 byId('filterRulesBtn').dispatchEvent({ type: 'click' });
 await tick(10);

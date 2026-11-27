@@ -1178,6 +1178,8 @@ function openSettingsModal() {
   els.settingLang.value = state.settings.lang;
   els.settingTheme.value = state.settings.theme;
   els.settingFontSize.value = state.settings.fontSize;
+  els.settingContentWidth.value = state.settings.contentWidth || 'medium';
+  els.settingClickAction.value = state.settings.clickAction || 'popup';
   syncIntervalOptions(state.settings.refreshInterval);
   els.settingMaxArticles.value = String(state.settings.maxArticlesPerFeed || 80);
   els.settingAutoMarkRead.checked = Boolean(state.settings.autoMarkRead);
