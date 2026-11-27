@@ -252,8 +252,6 @@ export function buildAll(version = '1.0.0') {
   for (const target of targets) {
     const outDir = path.join(DIST_DIR, target.name);
     fs.cpSync(SRC_DIR, outDir, { recursive: true });
-    // MIT requires the notice to travel with the distributed copy.
-    fs.copyFileSync(path.join(ROOT, 'LICENSE'), path.join(outDir, 'LICENSE'));
 
     const manifestPath = path.join(MANIFESTS_DIR, target.manifest);
     const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));

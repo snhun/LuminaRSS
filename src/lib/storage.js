@@ -18,6 +18,13 @@ const QUOTA_BODY_CHARS_PER_SAVE = 1_000_000;
 
 /** Upper bound on subscriptions, so a huge OPML import cannot turn into 10k fetches. */
 export const MAX_FEEDS = 300;
+
+// Global ceiling for the whole extension store. Article bodies are a cache, so once the
+// store grows past this the oldest read-and-unstarred bodies are evicted instead of
+// letting a long-lived install keep filling the disk.
+const STORAGE_BUDGET_BYTES = 200 * 1024 * 1024;
+const STORAGE_TARGET_RATIO = 0.8;
+const TRIM_MAX_PASSES = 5;
 const BODY_KEY_PREFIX = 'body:';
 const VALID_THEMES = new Set(['system', 'light', 'dark']);
 const VALID_FONT_SIZES = new Set(['small', 'medium', 'large']);
@@ -290,6 +297,10 @@ export function saveFeedsAndArticles(feeds, articles, newBodies = null, prune = 
     if (prune && !prunedAlready) {
       await pruneOrphanBodies(savedArticles);
     }
+    // Only a body-bearing save can meaningfully grow the store.
+    if (newBodies && typeof newBodies === 'object' && Object.keys(newBodies).length > 0) {
+      await trimBodyStorage(savedArticles);
+    }
     await updateUnreadBadge(savedArticles, filterRules);
     return savedArticles;
   });
@@ -322,6 +333,50 @@ export async function updateUnreadBadge(articlesArg = null, filterRulesArg = nul
   } catch (_) {
     // Ignore badge errors in restricted environments
   }
+}
+
+/**
+ * Evict the oldest cached article bodies when local storage exceeds the global budget.
+ * Starred and unread articles are never touched; eviction stops after a bounded number
+ * of passes so a single refresh cannot stall on storage accounting.
+ *
+ * @param {Array<object>} articles current article metadata
+ * @returns {Promise<number>} number of body entries removed
+ */
+export async function trimBodyStorage(articles) {
+  const getBytesInUse = extApi.storage.local.getBytesInUse;
+  if (typeof getBytesInUse !== 'function' || !Array.isArray(articles) || articles.length === 0) {
+    return 0;
+  }
+  const evictable = articles
+    .filter((a) => a.read && !a.starred)
+    .sort((a, b) => (a.publishedAt || 0) - (b.publishedAt || 0));
+  if (evictable.length === 0) return 0;
+
+  const target = Math.floor(STORAGE_BUDGET_BYTES * STORAGE_TARGET_RATIO);
+  const batchSize = Math.max(50, Math.ceil(evictable.length / 10));
+  let removed = 0;
+  let cursor = 0;
+
+  for (let pass = 0; pass < TRIM_MAX_PASSES; pass += 1) {
+    let used = 0;
+    try {
+      used = await getBytesInUse(null);
+    } catch (_) {
+      return removed;
+    }
+    if (!Number.isFinite(used) || used <= target) return removed;
+    if (cursor >= evictable.length) return removed;
+    const keys = evictable.slice(cursor, cursor + batchSize).map((a) => bodyKey(a.id));
+    cursor += batchSize;
+    try {
+      await extApi.storage.local.remove(keys);
+      removed += keys.length;
+    } catch (_) {
+      return removed;
+    }
+  }
+  return removed;
 }
 
 /**

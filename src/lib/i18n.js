@@ -120,6 +120,11 @@ export const MESSAGES = {
     feedAddedSuccess: '已成功订阅「{title}」',
     feedAlreadyExists: '该订阅源已在列表中',
     feedFetchFailed: '获取订阅源失败：{error}',
+    errorHttp: '服务器返回 {status}',
+    errorTimeout: '连接超时',
+    errorTooLarge: '订阅源内容过大',
+    errorUnsupported: '无法识别订阅源格式',
+    errorNetwork: '网络连接失败',
     refreshComplete: '刷新完成，新增 {count} 篇文章',
     refreshPartialError: '刷新完成，新增 {count} 篇（{failed} 个源失败）',
     refreshNoNew: '已是最新，暂无新文章',
@@ -248,6 +253,11 @@ export const MESSAGES = {
     feedAddedSuccess: 'Subscribed to "{title}"',
     feedAlreadyExists: 'This feed is already in your list',
     feedFetchFailed: 'Failed to fetch feed: {error}',
+    errorHttp: 'server returned {status}',
+    errorTimeout: 'connection timed out',
+    errorTooLarge: 'feed is too large',
+    errorUnsupported: 'unrecognised feed format',
+    errorNetwork: 'network request failed',
     refreshComplete: 'Refreshed: {count} new article(s)',
     refreshPartialError: 'Refreshed: {count} new ({failed} feed(s) failed)',
     refreshNoNew: 'Up to date — no new articles',
@@ -285,6 +295,24 @@ export function t(key, vars = {}) {
     str = str.replaceAll(`{${k}}`, String(v));
   }
   return str;
+}
+
+/**
+ * Turn a raw fetch/parse error into a localised one-liner. Unknown errors pass through
+ * unchanged so debugging never loses information.
+ */
+export function describeFeedError(error) {
+  const raw = String(error || '').trim();
+  if (!raw) return t('errorNetwork');
+  const http = raw.match(/^HTTP (\d{3})$/);
+  if (http) return t('errorHttp', { status: http[1] });
+  if (/^timeout$/i.test(raw)) return t('errorTimeout');
+  if (/^feed too large/i.test(raw)) return t('errorTooLarge');
+  if (/^failed to fetch|network ?error$/i.test(raw)) return t('errorNetwork');
+  if (/unsupported feed format|invalid json feed|empty feed content/i.test(raw)) {
+    return t('errorUnsupported');
+  }
+  return raw;
 }
 
 /**

@@ -19,7 +19,14 @@ import {
   UNSAFE_ATTRIBUTES,
 } from '../src/lib/sanitizer.js';
 import { parseOpml, generateOpml } from '../src/lib/opml.js';
-import { MESSAGES, DEFAULT_LANG, setLanguage, t, importResultMessage } from '../src/lib/i18n.js';
+import {
+  MESSAGES,
+  DEFAULT_LANG,
+  setLanguage,
+  t,
+  importResultMessage,
+  describeFeedError,
+} from '../src/lib/i18n.js';
 import {
   sanitizeFilterRules,
   compileFilterRules,
@@ -233,6 +240,7 @@ assert.equal(getTimeRangeCutoff('30d', now), now - 30 * 24 * 60 * 60 * 1000);
 const memStore = new Map();
 let badgeText = '';
 let failFirstQuota = false;
+let mockBytesInUse = 0;
 globalThis.chrome = {
   storage: {
     local: {
@@ -258,6 +266,9 @@ globalThis.chrome = {
       async remove(keys) {
         const list = Array.isArray(keys) ? keys : [keys];
         for (const k of list) memStore.delete(k);
+      },
+      async getBytesInUse() {
+        return mockBytesInUse;
       },
     },
   },
@@ -838,12 +849,48 @@ const readme = fs.readFileSync(path.join(ROOT, 'README.md'), 'utf8');
 assert.match(readme, /^## 中文$/m, 'README needs a Chinese introduction');
 assert.match(readme, /^## English$/m, 'README needs an English introduction');
 const releaseNotes = fs.readFileSync(path.join(ROOT, 'RELEASE_NOTES.md'), 'utf8');
-assert.match(releaseNotes, /^## 中文$/m, 'release notes need a Chinese introduction');
-assert.match(releaseNotes, /^## English$/m, 'release notes need an English introduction');
+assert.match(releaseNotes, /^## 简介$/m, 'release notes default to a Chinese introduction');
+assert.ok(!/^## English$/m.test(releaseNotes), 'release notes are Chinese-only by default');
+assert.match(releaseNotes, /lumina-rss-reader-chromium-v<版本>\.zip/, 'release notes list the packaged assets');
 assert.match(workflowYml, /RELEASE_NOTES\.md/, 'releases must read the bilingual notes file');
 assert.match(workflowYml, /--notes-file "\$NOTES"/, 'releases must publish the rendered notes file');
 assert.match(workflowYml, /s\/<版本>\/\$\{VER\}\/g/, 'release notes must have the version substituted');
 assert.ok(!workflowYml.includes('--generate-notes'), 'release body must not be auto-generated commit notes');
 assert.match(workflowYml, /default:\s*'1\.0\.0'/, 'the workflow version input must default to 1.0.0');
 
-console.log('ALL TESTS PASSED: parser (item cap + type coercion), HTML discovery, strict XSS sanitizer (shared deny-lists), bounded excerpts, filter rules + ReDoS guard, reader view derivation (filter/count/change signatures), HTTP charset + byte-ceiling helpers, storage (quota recovery, articles-only writes, badge dedupe, row normalisation, tag-safe body cap, per-write body budget), feed cap, OPML, i18n, CSS regression, JS syntax, CSP/i18n/a11y wiring, bilingual docs, manifest contract, build validation, CI runtime, and build stamping verified.');
+// 32. Global storage budget evicts only cached bodies of read, unstarred articles
+const trimArticles = [
+  { id: 't-old', feedId: 'f9', title: 'Old read', read: true, starred: false, publishedAt: 1 },
+  { id: 't-old2', feedId: 'f9', title: 'Older read', read: true, starred: false, publishedAt: 2 },
+  { id: 't-star', feedId: 'f9', title: 'Starred read', read: true, starred: true, publishedAt: 3 },
+  { id: 't-unread', feedId: 'f9', title: 'Unread', read: false, starred: false, publishedAt: 4 },
+];
+for (const article of trimArticles) memStore.set(`body:${article.id}`, '<p>cached</p>');
+
+mockBytesInUse = 0;
+assert.equal(await storageMod.trimBodyStorage(trimArticles), 0, 'nothing is evicted below the budget');
+
+mockBytesInUse = 300 * 1024 * 1024;
+const evicted = await storageMod.trimBodyStorage(trimArticles);
+assert.ok(evicted > 0, 'the over-budget store must shed cached bodies');
+assert.equal(memStore.has('body:t-old'), false, 'oldest read body is evicted');
+assert.equal(memStore.has('body:t-old2'), false);
+assert.equal(memStore.has('body:t-star'), true, 'starred bodies are never evicted');
+assert.equal(memStore.has('body:t-unread'), true, 'unread bodies are never evicted');
+mockBytesInUse = 0;
+
+// 33. Fetch errors are localised instead of leaking English internals into the zh UI
+setLanguage('zh_CN');
+assert.equal(describeFeedError('HTTP 404'), '服务器返回 404');
+assert.equal(describeFeedError('Timeout'), '连接超时');
+assert.equal(describeFeedError('Feed too large (>5MB)'), '订阅源内容过大');
+assert.equal(describeFeedError('Unsupported feed format (expected RSS, Atom, or JSON Feed)'), '无法识别订阅源格式');
+assert.equal(describeFeedError('Failed to fetch'), '网络连接失败');
+assert.equal(describeFeedError(''), '网络连接失败');
+assert.equal(describeFeedError('odd internal failure'), 'odd internal failure', 'unknown errors stay verbatim');
+setLanguage('en');
+assert.equal(describeFeedError('HTTP 500'), 'server returned 500');
+assert.equal(describeFeedError('Timeout'), 'connection timed out');
+setLanguage('zh_CN');
+
+console.log('ALL TESTS PASSED: parser (item cap + type coercion), HTML discovery, strict XSS sanitizer (shared deny-lists), bounded excerpts, filter rules + ReDoS guard, reader view derivation (filter/count/change signatures), HTTP charset + byte-ceiling helpers, storage (quota recovery, articles-only writes, badge dedupe, row normalisation, tag-safe body cap, per-write body budget, global budget eviction), feed cap, OPML, i18n, CSS regression, localised errors, JS syntax, CSP/i18n/a11y wiring, bilingual README + Chinese release notes, manifest contract, build validation, CI runtime, and build stamping verified.');

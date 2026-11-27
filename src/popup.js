@@ -18,6 +18,7 @@ import {
   t,
   applyI18nToDOM,
   importResultMessage,
+  describeFeedError,
   formatRelativeTime,
 } from './lib/i18n.js';
 
@@ -43,6 +44,7 @@ const showToast = createToast(els.toast, 2400);
 let state = { feeds: [], articles: [], settings: {}, filterRules: [] };
 let detectedFeeds = [];
 let reloadPending = null;
+let lastI18nLang = '';
 
 function updateThemeButton() {
   const mode = state.settings.theme || 'system';
@@ -53,7 +55,10 @@ function updateThemeButton() {
 }
 
 function renderAll() {
-  applyI18nToDOM();
+  if (getLanguage() !== lastI18nLang) {
+    lastI18nLang = getLanguage();
+    applyI18nToDOM();
+  }
   els.langToggleBtn.textContent = getLanguage() === 'zh_CN' ? 'EN' : '中文';
   updateThemeButton();
 
@@ -187,7 +192,7 @@ els.detectedList.addEventListener('click', async (e) => {
   } else {
     btn.disabled = false;
     btn.textContent = t('subscribe');
-    showToast(t('feedFetchFailed', { error: res?.error || 'Error' }));
+    showToast(t('feedFetchFailed', { error: describeFeedError(res?.error) }));
   }
 });
 
@@ -195,19 +200,20 @@ els.detectedList.addEventListener('click', async (e) => {
 els.articleList.addEventListener('click', async (e) => {
   const item = e.target.closest('.article-item[data-article-id]');
   if (!item) return;
-  try {
-    await openReaderPage(item.dataset.articleId);
-  } catch (_) {
-    // Tab APIs unavailable: still close the popup so the user is not stuck.
+  const opened = await openReaderPage(item.dataset.articleId);
+  if (!opened) {
+    // Keep the popup open: closing it here would leave the user with nothing.
+    showToast(t('genericError'));
+    return;
   }
   window.close();
 });
 
 els.openReaderBtn.addEventListener('click', async () => {
-  try {
-    await openReaderPage();
-  } catch (_) {
-    // Ignore: the reader may already be open but not focusable.
+  const opened = await openReaderPage();
+  if (!opened) {
+    showToast(t('genericError'));
+    return;
   }
   window.close();
 });
@@ -245,7 +251,7 @@ els.refreshBtn.addEventListener('click', async () => {
     }
     await reloadState();
   } else {
-    showToast(t('feedFetchFailed', { error: res?.error || 'Error' }));
+    showToast(t('feedFetchFailed', { error: describeFeedError(res?.error) }));
   }
 });
 
@@ -273,7 +279,7 @@ els.quickAddForm.addEventListener('submit', async (e) => {
   } else if (res?.error === 'FEED_LIMIT') {
     showToast(t('feedLimitReached', { max: MAX_FEEDS }));
   } else {
-    showToast(t('feedFetchFailed', { error: res?.error || 'Error' }));
+    showToast(t('feedFetchFailed', { error: describeFeedError(res?.error) }));
   }
 });
 

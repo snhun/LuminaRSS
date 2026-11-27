@@ -101,7 +101,7 @@ node scripts/build.mjs --version 1.2.0    # 产出 dist/ 下的 Chromium 与 Fir
   其中 `view.js` 与 `http.js` 不依赖浏览器 API，由 `npm test` 直接覆盖。
 - CI（`.github/workflows/release.yml`）在推送与 PR 时运行测试与构建；
   手动触发可发布 Release，版本号默认 `1.0.0`，留空则回退 `package.json`。
-- Release 正文取自 [`RELEASE_NOTES.md`](RELEASE_NOTES.md)（中英文简介），可在发布前按需更新。
+- Release 正文取自 [`RELEASE_NOTES.md`](RELEASE_NOTES.md)（默认中文简介），可在发布前按需更新；正文中的 `<版本>` 会自动替换为本次版本号。
 
 ## 许可证 / License
 

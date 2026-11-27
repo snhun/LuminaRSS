@@ -27,6 +27,7 @@ import {
   saveFeedsOnly,
   saveFeedsAndArticles,
   saveArticlesOnly,
+  trimBodyStorage,
   updateUnreadBadge,
   makeFeedId,
   getFaviconUrl,
@@ -138,11 +139,13 @@ async function addFeed({ url, title, folder }) {
     throw new Error('INVALID_URL');
   }
   const initialState = await getStorageState();
-  if (initialState.feeds.length >= MAX_FEEDS) {
-    throw new Error('FEED_LIMIT');
-  }
+  // Report the more specific outcome first: re-adding an existing feed at the cap is
+  // "already subscribed", not "limit reached".
   if (initialState.feeds.some((f) => f.url.toLowerCase() === cleanUrl.toLowerCase())) {
     throw new Error('ALREADY_EXISTS');
+  }
+  if (initialState.feeds.length >= MAX_FEEDS) {
+    throw new Error('FEED_LIMIT');
   }
 
   let res = await fetchFeedRaw(cleanUrl);
@@ -171,9 +174,6 @@ async function addFeed({ url, title, folder }) {
 
   return await enqueueStateMutation(async () => {
     const freshState = await getStorageState();
-    if (freshState.feeds.length >= MAX_FEEDS) {
-      throw new Error('FEED_LIMIT');
-    }
     const targetLower = cleanUrl.toLowerCase();
     const finalLower = (res.finalUrl || cleanUrl).toLowerCase();
     if (freshState.feeds.some((f) => {
@@ -181,6 +181,9 @@ async function addFeed({ url, title, folder }) {
       return u === targetLower || u === finalLower;
     })) {
       throw new Error('ALREADY_EXISTS');
+    }
+    if (freshState.feeds.length >= MAX_FEEDS) {
+      throw new Error('FEED_LIMIT');
     }
 
     const canonicalUrl = (res.finalUrl && /^https?:\/\//i.test(res.finalUrl)) ? res.finalUrl : cleanUrl;
@@ -652,7 +655,10 @@ async function initBackground() {
       await extApi.storage.local.set({ filterRules });
     }
     await configureAlarm(settings.refreshInterval);
-    await updateUnreadBadge(Array.isArray(raw.articles) ? raw.articles : [], filterRules);
+    const articles = Array.isArray(raw.articles) ? raw.articles : [];
+    // Sweep oversized body caches left behind by earlier versions or long-lived installs.
+    await trimBodyStorage(articles);
+    await updateUnreadBadge(articles, filterRules);
   } catch (_) {
     // Prevent unhandled rejection during worker bootstrap
   }

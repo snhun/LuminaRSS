@@ -24,6 +24,7 @@ import {
   t,
   applyI18nToDOM,
   importResultMessage,
+  describeFeedError,
   formatRelativeTime,
   formatFullDateTime,
 } from './lib/i18n.js';
@@ -960,7 +961,7 @@ on(els.feedTree, 'click', async (e) => {
         showToast(res.newCount > 0 ? t('refreshComplete', { count: res.newCount }) : t('refreshNoNew'));
         await reloadState();
       } else {
-        const errMsg = res?.errors?.[0]?.error || res?.error || 'Error';
+        const errMsg = describeFeedError(res?.errors?.[0]?.error || res?.error);
         showToast(t('feedFetchFailed', { error: errMsg }));
         await reloadState();
       }
@@ -1187,7 +1188,7 @@ on(els.refreshAllBtn, 'click', async () => {
   if (res?.ok) {
     const failed = res.errors?.length || 0;
     if (failed > 0 && res.newCount === 0 && failed === state.feeds.length) {
-      showToast(t('feedFetchFailed', { error: res.errors[0].error }));
+      showToast(t('feedFetchFailed', { error: describeFeedError(res.errors[0].error) }));
     } else if (failed > 0) {
       showToast(t('refreshPartialError', { count: res.newCount, failed }));
     } else {
@@ -1195,7 +1196,7 @@ on(els.refreshAllBtn, 'click', async () => {
     }
     await reloadState();
   } else {
-    showToast(t('feedFetchFailed', { error: res?.error || 'Error' }));
+    showToast(t('feedFetchFailed', { error: describeFeedError(res?.error) }));
   }
 });
 
@@ -1320,7 +1321,7 @@ on(els.feedForm, 'submit', async (e) => {
   } else if (res?.error === 'FEED_LIMIT') {
     showToast(t('feedLimitReached', { max: MAX_FEEDS }));
   } else {
-    showToast(t('feedFetchFailed', { error: res?.error || 'Error' }));
+    showToast(t('feedFetchFailed', { error: describeFeedError(res?.error) }));
   }
 });
 
