@@ -1,0 +1,241 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="color-scheme" content="light dark" />
+  <title>流光 RSS 阅读器</title>
+  <link rel="icon" type="image/png" href="icons/icon32.png" />
+  <link rel="stylesheet" href="styles/theme.css" />
+  <link rel="stylesheet" href="reader.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <!-- Column 1: Sidebar -->
+    <aside class="sidebar">
+      <div class="sidebar-header">
+        <div class="brand">
+          <img src="icons/icon32.png" alt="Logo" class="brand-icon" />
+          <span class="brand-title" data-i18n="appName">流光 RSS</span>
+        </div>
+        <div class="sidebar-header-actions">
+          <button id="refreshAllBtn" class="btn btn-ghost btn-icon" data-i18n-title="refreshAll" title="全部刷新">↻</button>
+          <button id="addFeedBtn" class="btn btn-primary btn-sm" data-i18n="addFeed">添加订阅</button>
+        </div>
+      </div>
+
+      <nav class="nav-section">
+        <button class="nav-item active" data-view="all">
+          <span class="nav-label">
+            <span class="nav-icon">📰</span>
+            <span data-i18n="allArticles">全部文章</span>
+          </span>
+          <span id="countAll" class="badge">0</span>
+        </button>
+        <button class="nav-item" data-view="unread">
+          <span class="nav-label">
+            <span class="nav-icon">●</span>
+            <span data-i18n="unreadArticles">未读文章</span>
+          </span>
+          <span id="countUnread" class="badge badge-accent">0</span>
+        </button>
+        <button class="nav-item" data-view="starred">
+          <span class="nav-label">
+            <span class="nav-icon">★</span>
+            <span data-i18n="starredArticles">我的收藏</span>
+          </span>
+          <span id="countStarred" class="badge">0</span>
+        </button>
+      </nav>
+
+      <div class="feeds-header">
+        <span data-i18n="feedsSection">订阅源</span>
+      </div>
+
+      <div id="feedTree" class="feed-tree"></div>
+
+      <div class="sidebar-footer">
+        <button id="importOpmlBtn" class="btn btn-ghost btn-xs" data-i18n="importOpml">导入 OPML</button>
+        <button id="exportOpmlBtn" class="btn btn-ghost btn-xs" data-i18n="exportOpml">导出 OPML</button>
+        <input id="opmlFileInput" type="file" accept=".opml,.xml" hidden />
+        <div class="footer-spacer"></div>
+        <button id="themeQuickBtn" class="btn btn-ghost btn-icon" title="外观模式">◐</button>
+        <button id="langQuickBtn" class="btn btn-ghost btn-xs" title="Switch Language">EN</button>
+        <button id="settingsBtn" class="btn btn-ghost btn-icon" data-i18n-title="settings" title="设置">⚙</button>
+      </div>
+    </aside>
+
+    <!-- Column 2: Article List -->
+    <section class="list-pane">
+      <div class="list-header">
+        <div class="list-title-row">
+          <h2 id="currentViewTitle" class="list-title">全部文章</h2>
+          <button id="markAllReadBtn" class="btn btn-ghost btn-xs" data-i18n="markAllRead">全部已读</button>
+        </div>
+        <div class="list-controls">
+          <input
+            id="searchInput"
+            type="search"
+            class="search-input"
+            data-i18n-placeholder="searchPlaceholder"
+            placeholder="搜索文章标题、摘要或作者..."
+          />
+          <div class="filter-pills">
+            <button class="pill active" data-filter="all" data-i18n="filterAll">全部</button>
+            <button class="pill" data-filter="unread" data-i18n="filterUnread">未读</button>
+            <button class="pill" data-filter="starred" data-i18n="filterStarred">收藏</button>
+          </div>
+        </div>
+      </div>
+
+      <div id="articleList" class="article-list"></div>
+    </section>
+
+    <!-- Column 3: Reading Pane -->
+    <main class="reader-pane">
+      <div id="readerToolbar" class="reader-toolbar" hidden>
+        <div class="toolbar-left">
+          <button id="toggleReadBtn" class="btn btn-sm" data-i18n="markUnread">标为未读</button>
+          <button id="toggleStarBtn" class="btn btn-sm" data-i18n="star">收藏</button>
+          <button id="copyLinkBtn" class="btn btn-ghost btn-sm" data-i18n="copyLink">复制链接</button>
+        </div>
+        <div class="toolbar-right">
+          <button id="fontCycleBtn" class="btn btn-ghost btn-sm" title="Font Size">Aa</button>
+          <a id="openOriginalLink" class="btn btn-primary btn-sm" href="#" target="_blank" rel="noopener noreferrer" data-i18n="openOriginal">查看原文</a>
+        </div>
+      </div>
+
+      <div id="readerEmpty" class="reader-empty">
+        <img src="icons/icon128.png" alt="Lumina RSS" class="empty-logo" />
+        <h3 id="readerEmptyTitle" data-i18n="emptyReaderTitle">选择一篇文章开始阅读</h3>
+        <p id="readerEmptyDesc" data-i18n="emptyReaderHint">使用键盘 J / K 快速切换文章，M 切换已读，S 收藏，O 打开原文。</p>
+        <div id="onboardingActions" class="onboarding-actions" hidden>
+          <button id="onboardAddBtn" class="btn btn-primary" data-i18n="addFeed">添加订阅</button>
+          <button id="onboardStarterBtn" class="btn" data-i18n="loadStarterFeeds">导入精选示例源</button>
+          <button id="onboardOpmlBtn" class="btn" data-i18n="importOpml">导入 OPML</button>
+        </div>
+      </div>
+
+      <article id="articleReader" class="article-reader font-medium" hidden>
+        <header class="article-header">
+          <div class="article-source-row">
+            <span id="readerFeedName" class="source-pill"></span>
+            <span id="readerAuthor" class="meta-text"></span>
+            <span id="readerDate" class="meta-text"></span>
+          </div>
+          <h1 id="readerTitle" class="reader-title"></h1>
+        </header>
+        <div id="readerBody" class="reader-body"></div>
+      </article>
+    </main>
+  </div>
+
+  <!-- Add / Edit Feed Modal -->
+  <div id="feedModal" class="modal-backdrop" hidden>
+    <div class="modal-card">
+      <div class="modal-header">
+        <h3 id="feedModalTitle" data-i18n="addFeedTitle">添加 RSS / Atom 订阅源</h3>
+        <button class="btn btn-ghost btn-icon modal-close" data-close="feedModal">✕</button>
+      </div>
+      <form id="feedForm" class="modal-body">
+        <input type="hidden" id="editFeedId" />
+        <label class="field">
+          <span data-i18n="feedUrlLabel">订阅源地址 (URL)</span>
+          <input id="feedUrlInput" type="url" required data-i18n-placeholder="feedUrlPlaceholder" placeholder="https://example.com/feed.xml" />
+        </label>
+        <label class="field">
+          <span data-i18n="feedTitleLabel">自定义名称（可选）</span>
+          <input id="feedTitleInput" type="text" data-i18n-placeholder="feedTitlePlaceholder" placeholder="留空将自动获取订阅源标题" />
+        </label>
+        <label class="field">
+          <span data-i18n="feedFolderLabel">分组文件夹</span>
+          <input id="feedFolderInput" type="text" list="folderSuggestions" data-i18n-placeholder="feedFolderPlaceholder" placeholder="例如：科技、资讯、博客" />
+          <datalist id="folderSuggestions"></datalist>
+        </label>
+        <div class="modal-footer">
+          <button type="button" class="btn" data-close="feedModal" data-i18n="cancel">取消</button>
+          <button type="submit" id="feedSubmitBtn" class="btn btn-primary" data-i18n="subscribe">订阅</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- Settings Modal -->
+  <div id="settingsModal" class="modal-backdrop" hidden>
+    <div class="modal-card">
+      <div class="modal-header">
+        <h3 data-i18n="settingsTitle">阅读器设置</h3>
+        <button class="btn btn-ghost btn-icon modal-close" data-close="settingsModal">✕</button>
+      </div>
+      <div class="modal-body settings-grid">
+        <label class="field">
+          <span data-i18n="languageLabel">界面语言</span>
+          <select id="settingLang">
+            <option value="zh_CN">简体中文</option>
+            <option value="en">English</option>
+          </select>
+        </label>
+
+        <label class="field">
+          <span data-i18n="themeLabel">外观主题</span>
+          <select id="settingTheme">
+            <option value="system" data-i18n="themeSystem">跟随浏览器/系统</option>
+            <option value="light" data-i18n="themeLight">浅色模式</option>
+            <option value="dark" data-i18n="themeDark">深色模式</option>
+          </select>
+        </label>
+
+        <label class="field">
+          <span data-i18n="fontSizeLabel">正文字号</span>
+          <select id="settingFontSize">
+            <option value="small" data-i18n="fontSmall">小</option>
+            <option value="medium" data-i18n="fontMedium">中</option>
+            <option value="large" data-i18n="fontLarge">大</option>
+          </select>
+        </label>
+
+        <label class="field">
+          <span data-i18n="refreshIntervalLabel">自动刷新间隔</span>
+          <select id="settingInterval">
+            <option value="0" data-i18n="intervalManual">仅手动刷新</option>
+            <option value="15" data-i18n="interval15">每 15 分钟</option>
+            <option value="30" data-i18n="interval30">每 30 分钟</option>
+            <option value="60" data-i18n="interval60">每 1 小时</option>
+            <option value="120" data-i18n="interval120">每 2 小时</option>
+          </select>
+        </label>
+
+        <label class="field">
+          <span data-i18n="maxArticlesLabel">单个订阅源最多保留文章数</span>
+          <input id="settingMaxArticles" type="number" min="20" max="500" step="10" value="80" />
+        </label>
+
+        <label class="checkbox-field">
+          <input id="settingAutoMarkRead" type="checkbox" />
+          <span data-i18n="autoMarkReadLabel">打开文章自动标为已读</span>
+        </label>
+
+        <label class="checkbox-field">
+          <input id="settingNotifyNew" type="checkbox" />
+          <div>
+            <div data-i18n="notifyNewLabel">新文章桌面通知</div>
+            <small class="muted-hint" data-i18n="notifyNewDesc">后台抓取到新文章时弹出浏览器通知</small>
+          </div>
+        </label>
+
+        <div class="settings-maintenance">
+          <button type="button" id="clearReadBtn" class="btn btn-danger btn-sm" data-i18n="clearReadOld">清理已读旧文章</button>
+        </div>
+
+        <div class="modal-footer">
+          <button type="button" class="btn" data-close="settingsModal" data-i18n="cancel">取消</button>
+          <button type="button" id="saveSettingsBtn" class="btn btn-primary" data-i18n="save">保存</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <div id="toast" class="toast"></div>
+  <script type="module" src="reader.js"></script>
+</body>
+</html>

@@ -1,0 +1,265 @@
+/**
+ * Runtime i18n module.
+ * Defaults to Simplified Chinese ('zh_CN') and supports instant switching to English ('en').
+ */
+export const DEFAULT_LANG = 'zh_CN';
+const SUPPORTED_LANGS = ['zh_CN', 'en'];
+
+export const MESSAGES = {
+  zh_CN: {
+    appName: '流光 RSS',
+    appFullName: '流光 RSS 阅读器',
+    openReader: '打开完整阅读器',
+    refreshAll: '全部刷新',
+    refreshing: '正在刷新...',
+    refreshFeed: '刷新此订阅源',
+    addFeed: '添加订阅',
+    addFeedTitle: '添加 RSS / Atom 订阅源',
+    editFeedTitle: '编辑订阅源',
+    feedUrlLabel: '订阅源地址 (URL)',
+    feedUrlPlaceholder: 'https://example.com/feed.xml',
+    feedTitleLabel: '自定义名称（可选）',
+    feedTitlePlaceholder: '留空将自动获取订阅源标题',
+    feedFolderLabel: '分组文件夹',
+    feedFolderPlaceholder: '例如：科技、资讯、博客',
+    defaultFolder: '默认分组',
+    subscribe: '订阅',
+    subscribed: '已订阅',
+    subscribing: '正在订阅...',
+    cancel: '取消',
+    save: '保存',
+    delete: '删除',
+    edit: '编辑',
+    confirmDeleteFeed: '确定要取消订阅「{title}」吗？该订阅源下的未收藏文章也将被移除。',
+    detectedFeedsTitle: '当前页面发现的订阅源',
+    quickAddPlaceholder: '粘贴 RSS / Atom 链接快速订阅...',
+    latestUnread: '最新未读',
+    noUnreadPopup: '太棒了，当前没有未读文章。',
+    noFeedsPopup: '还没有订阅源，点击下方添加或导入示例源。',
+    loadStarterFeeds: '导入精选示例源',
+    allArticles: '全部文章',
+    unreadArticles: '未读文章',
+    starredArticles: '我的收藏',
+    feedsSection: '订阅源',
+    searchPlaceholder: '搜索文章标题、摘要或作者...',
+    filterAll: '全部',
+    filterUnread: '未读',
+    filterStarred: '收藏',
+    markAllRead: '全部已读',
+    markRead: '标为已读',
+    markUnread: '标为未读',
+    star: '收藏',
+    unstar: '取消收藏',
+    openOriginal: '查看原文',
+    copyLink: '复制链接',
+    linkCopied: '链接已复制',
+    emptyArticleList: '暂无符合条件的文章',
+    emptyReaderTitle: '选择一篇文章开始阅读',
+    emptyReaderHint: '使用键盘 J / K 快速切换文章，M 切换已读，S 收藏，O 打开原文。',
+    onboardingTitle: '欢迎使用流光 RSS 阅读器',
+    onboardingDesc: '订阅你喜爱的博客、新闻网站或技术专栏，在一个干净无干扰的空间中高效阅读。',
+    loadMore: '加载更多（剩余 {n} 篇）',
+    importOpml: '导入 OPML',
+    exportOpml: '导出 OPML',
+    opmlImportSuccess: '成功导入 {count} 个订阅源',
+    opmlImportEmpty: '未在 OPML 文件中找到新的订阅源',
+    opmlImportError: 'OPML 文件解析失败，请确认文件格式正确',
+    settings: '设置',
+    settingsTitle: '阅读器设置',
+    languageLabel: '界面语言',
+    themeLabel: '外观主题',
+    themeSystem: '跟随浏览器/系统',
+    themeLight: '浅色模式',
+    themeDark: '深色模式',
+    themeSwitched: '外观已切换：{mode}',
+    fontSizeLabel: '正文字号',
+    fontSmall: '小',
+    fontMedium: '中',
+    fontLarge: '大',
+    refreshIntervalLabel: '自动刷新间隔',
+    intervalManual: '仅手动刷新',
+    interval15: '每 15 分钟',
+    interval30: '每 30 分钟',
+    interval60: '每 1 小时',
+    interval120: '每 2 小时',
+    notifyNewLabel: '新文章桌面通知',
+    notifyNewDesc: '后台抓取到新文章时弹出浏览器通知',
+    autoMarkReadLabel: '打开文章自动标为已读',
+    maxArticlesLabel: '单个订阅源最多保留文章数',
+    feedAddedSuccess: '已成功订阅「{title}」',
+    feedAlreadyExists: '该订阅源已在列表中',
+    feedFetchFailed: '获取订阅源失败：{error}',
+    refreshComplete: '刷新完成，新增 {count} 篇文章',
+    refreshNoNew: '已是最新，暂无新文章',
+    newArticlesNotifTitle: '流光 RSS 有新内容',
+    newArticlesNotifBody: '本次刷新共获取到 {count} 篇新文章',
+    justNow: '刚刚',
+    minutesAgo: '{n} 分钟前',
+    hoursAgo: '{n} 小时前',
+    daysAgo: '{n} 天前',
+    errorInvalidUrl: '请输入有效的 http:// 或 https:// 订阅源链接',
+    clearReadOld: '清理已读旧文章',
+    clearReadDone: '已清理 {count} 篇已读未收藏文章',
+  },
+  en: {
+    appName: 'Lumina RSS',
+    appFullName: 'Lumina RSS Reader',
+    openReader: 'Open Full Reader',
+    refreshAll: 'Refresh All',
+    refreshing: 'Refreshing...',
+    refreshFeed: 'Refresh this feed',
+    addFeed: 'Add Feed',
+    addFeedTitle: 'Add RSS / Atom Feed',
+    editFeedTitle: 'Edit Feed',
+    feedUrlLabel: 'Feed URL',
+    feedUrlPlaceholder: 'https://example.com/feed.xml',
+    feedTitleLabel: 'Custom Title (optional)',
+    feedTitlePlaceholder: 'Leave blank to use feed title',
+    feedFolderLabel: 'Folder',
+    feedFolderPlaceholder: 'e.g. Tech, News, Blogs',
+    defaultFolder: 'General',
+    subscribe: 'Subscribe',
+    subscribed: 'Subscribed',
+    subscribing: 'Subscribing...',
+    cancel: 'Cancel',
+    save: 'Save',
+    delete: 'Delete',
+    edit: 'Edit',
+    confirmDeleteFeed: 'Unsubscribe from "{title}"? Unstarred articles from this feed will also be removed.',
+    detectedFeedsTitle: 'Feeds detected on this page',
+    quickAddPlaceholder: 'Paste an RSS / Atom feed URL...',
+    latestUnread: 'Latest Unread',
+    noUnreadPopup: 'All caught up! No unread articles.',
+    noFeedsPopup: 'No feeds yet. Add a feed below or load starter feeds.',
+    loadStarterFeeds: 'Load Starter Feeds',
+    allArticles: 'All Articles',
+    unreadArticles: 'Unread',
+    starredArticles: 'Starred',
+    feedsSection: 'Feeds',
+    searchPlaceholder: 'Search titles, summaries, or authors...',
+    filterAll: 'All',
+    filterUnread: 'Unread',
+    filterStarred: 'Starred',
+    markAllRead: 'Mark All Read',
+    markRead: 'Mark Read',
+    markUnread: 'Mark Unread',
+    star: 'Star',
+    unstar: 'Unstar',
+    openOriginal: 'Open Original',
+    copyLink: 'Copy Link',
+    linkCopied: 'Link copied',
+    emptyArticleList: 'No matching articles',
+    emptyReaderTitle: 'Select an article to start reading',
+    emptyReaderHint: 'Shortcuts: J / K to navigate, M to toggle read, S to star, O to open original.',
+    onboardingTitle: 'Welcome to Lumina RSS Reader',
+    onboardingDesc: 'Subscribe to your favorite blogs, news sites, and newsletters in one clean, distraction-free reader.',
+    loadMore: 'Load more ({n} remaining)',
+    importOpml: 'Import OPML',
+    exportOpml: 'Export OPML',
+    opmlImportSuccess: 'Imported {count} new feed(s)',
+    opmlImportEmpty: 'No new feeds found in OPML file',
+    opmlImportError: 'Failed to parse OPML file. Please check the file format.',
+    settings: 'Settings',
+    settingsTitle: 'Reader Settings',
+    languageLabel: 'Interface Language',
+    themeLabel: 'Appearance',
+    themeSystem: 'Auto (Browser / System)',
+    themeLight: 'Light',
+    themeDark: 'Dark',
+    themeSwitched: 'Theme: {mode}',
+    fontSizeLabel: 'Reading Font Size',
+    fontSmall: 'Small',
+    fontMedium: 'Medium',
+    fontLarge: 'Large',
+    refreshIntervalLabel: 'Auto-Refresh Interval',
+    intervalManual: 'Manual only',
+    interval15: 'Every 15 minutes',
+    interval30: 'Every 30 minutes',
+    interval60: 'Every 1 hour',
+    interval120: 'Every 2 hours',
+    notifyNewLabel: 'Desktop Notifications',
+    notifyNewDesc: 'Show a browser notification when new articles arrive',
+    autoMarkReadLabel: 'Mark as read when opened',
+    maxArticlesLabel: 'Max articles kept per feed',
+    feedAddedSuccess: 'Subscribed to "{title}"',
+    feedAlreadyExists: 'This feed is already in your list',
+    feedFetchFailed: 'Failed to fetch feed: {error}',
+    refreshComplete: 'Refreshed: {count} new article(s)',
+    refreshNoNew: 'Up to date — no new articles',
+    newArticlesNotifTitle: 'New articles in Lumina RSS',
+    newArticlesNotifBody: '{count} new article(s) fetched',
+    justNow: 'Just now',
+    minutesAgo: '{n}m ago',
+    hoursAgo: '{n}h ago',
+    daysAgo: '{n}d ago',
+    errorInvalidUrl: 'Please enter a valid http:// or https:// feed URL',
+    clearReadOld: 'Clean up read articles',
+    clearReadDone: 'Removed {count} read unstarred article(s)',
+  },
+};
+
+let currentLang = DEFAULT_LANG;
+
+export function setLanguage(lang) {
+  currentLang = SUPPORTED_LANGS.includes(lang) ? lang : DEFAULT_LANG;
+  if (typeof document !== 'undefined') {
+    document.documentElement.lang = currentLang === 'zh_CN' ? 'zh-CN' : 'en';
+  }
+  return currentLang;
+}
+
+export function getLanguage() {
+  return currentLang;
+}
+
+export function t(key, vars = {}) {
+  const dict = MESSAGES[currentLang] || MESSAGES[DEFAULT_LANG];
+  let str = dict[key] ?? MESSAGES[DEFAULT_LANG][key] ?? key;
+  for (const [k, v] of Object.entries(vars)) {
+    str = str.replaceAll(`{${k}}`, String(v));
+  }
+  return str;
+}
+
+export function applyI18nToDOM(root = document) {
+  if (!root) return;
+  root.querySelectorAll('[data-i18n]').forEach((el) => {
+    el.textContent = t(el.getAttribute('data-i18n'));
+  });
+  root.querySelectorAll('[data-i18n-placeholder]').forEach((el) => {
+    el.setAttribute('placeholder', t(el.getAttribute('data-i18n-placeholder')));
+  });
+  root.querySelectorAll('[data-i18n-title]').forEach((el) => {
+    el.setAttribute('title', t(el.getAttribute('data-i18n-title')));
+  });
+}
+
+export function formatRelativeTime(timestamp) {
+  if (!timestamp) return '';
+  const diffSec = Math.max(0, Math.floor((Date.now() - timestamp) / 1000));
+  if (diffSec < 60) return t('justNow');
+  const diffMin = Math.floor(diffSec / 60);
+  if (diffMin < 60) return t('minutesAgo', { n: diffMin });
+  const diffHr = Math.floor(diffMin / 60);
+  if (diffHr < 24) return t('hoursAgo', { n: diffHr });
+  const diffDay = Math.floor(diffHr / 24);
+  if (diffDay < 30) return t('daysAgo', { n: diffDay });
+  const locale = currentLang === 'zh_CN' ? 'zh-CN' : 'en-US';
+  return new Date(timestamp).toLocaleDateString(locale, {
+    year: 'numeric',
+    month: 'short',
+    day: 'numeric',
+  });
+}
+
+export function formatFullDateTime(timestamp) {
+  if (!timestamp) return '';
+  const locale = currentLang === 'zh_CN' ? 'zh-CN' : 'en-US';
+  return new Date(timestamp).toLocaleString(locale, {
+    year: 'numeric',
+    month: 'short',
+    day: 'numeric',
+    hour: '2-digit',
+    minute: '2-digit',
+  });
+}

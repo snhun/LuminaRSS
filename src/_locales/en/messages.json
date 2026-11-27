@@ -1,0 +1,14 @@
+{
+  "extName": {
+    "message": "Lumina RSS Reader",
+    "description": "Extension name"
+  },
+  "extDescription": {
+    "message": "A clean, fast cross-browser RSS/Atom/JSON Feed reader with Chinese/English UI, OPML import/export, and feed auto-discovery.",
+    "description": "Extension description"
+  },
+  "actionTitle": {
+    "message": "Open Lumina RSS Reader",
+    "description": "Toolbar icon tooltip"
+  }
+}

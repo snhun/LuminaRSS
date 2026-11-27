@@ -1,0 +1,79 @@
+name: Build & Release Extension
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: '插件版本号 (SemVer，例如 1.0.0)'
+        required: true
+        default: '1.0.0'
+        type: string
+      publish_release:
+        description: '是否推送到 GitHub Releases'
+        required: true
+        default: false
+        type: boolean
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Resolve and validate version
+        id: meta
+        shell: bash
+        run: |
+          RAW_VER="${{ github.event.inputs.version || '1.0.0' }}"
+          CLEAN_VER="${RAW_VER#v}"
+          if [[ ! "$CLEAN_VER" =~ ^[0-9]+\.[0-9]+\.[0-9]+(\.[0-9]+)?$ ]]; then
+            echo "::error::Invalid version '$RAW_VER'. Expected format like 1.0.0"
+            exit 1
+          fi
+          echo "version=$CLEAN_VER" >> "$GITHUB_OUTPUT"
+          echo "tag=v$CLEAN_VER" >> "$GITHUB_OUTPUT"
+
+      - name: Run unit tests & syntax checks
+        run: npm test
+
+      - name: Build Chromium & Firefox packages
+        run: node scripts/build.mjs --version "${{ steps.meta.outputs.version }}"
+
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: lumina-rss-reader-v${{ steps.meta.outputs.version }}
+          path: |
+            dist/lumina-rss-reader-chromium-v${{ steps.meta.outputs.version }}.zip
+            dist/lumina-rss-reader-firefox-v${{ steps.meta.outputs.version }}.zip
+          retention-days: 30
+
+      - name: Publish to GitHub Releases
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.publish_release == true }}
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="${{ steps.meta.outputs.tag }}"
+          VER="${{ steps.meta.outputs.version }}"
+          CHROME_ZIP="dist/lumina-rss-reader-chromium-v${VER}.zip"
+          FIREFOX_ZIP="dist/lumina-rss-reader-firefox-v${VER}.zip"
+
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "$CHROME_ZIP" "$FIREFOX_ZIP" --clobber
+          else
+            gh release create "$TAG" "$CHROME_ZIP" "$FIREFOX_ZIP" \
+              --title "Lumina RSS Reader $TAG" \
+              --generate-notes
+          fi
