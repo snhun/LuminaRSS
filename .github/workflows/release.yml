@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: '插件版本号 (SemVer，例如 1.0.0)'
-        required: true
-        default: '1.0.0'
+        description: '插件版本号 (SemVer，例如 1.2.0)；留空则使用 package.json 中的版本'
+        required: false
+        default: ''
         type: string
       publish_release:
         description: '是否推送到 GitHub Releases'
@@ -36,7 +36,11 @@ jobs:
         id: meta
         shell: bash
         run: |
-          RAW_VER="${{ github.event.inputs.version || '1.0.0' }}"
+          RAW_VER="${{ github.event.inputs.version || '' }}"
+          if [[ -z "$RAW_VER" ]]; then
+            RAW_VER="$(sed -n 's/.*"version": *"\([^"]*\)".*/\1/p' package.json | head -n 1)"
+            echo "No version input supplied, falling back to package.json: $RAW_VER"
+          fi
           CLEAN_VER="${RAW_VER#v}"
           if [[ ! "$CLEAN_VER" =~ ^[0-9]+\.[0-9]+\.[0-9]+(\.[0-9]+)?$ ]]; then
             echo "::error::Invalid version '$RAW_VER'. Expected format like 1.0.0"

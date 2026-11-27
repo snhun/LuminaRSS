@@ -1,9 +1,45 @@
 /**
  * Strict HTML sanitizer and plain-text excerpt utility for RSS article content.
- * Defends against XSS (script/svg/iframe/event handlers, unquoted & entity-encoded
- * javascript: URLs) and CSS UI-spoofing / dark-mode contrast breakage.
+ * Defends against XSS (script/svg/iframe/event handlers, slash-separated attributes,
+ * unquoted & entity-encoded javascript: URLs) and CSS UI-spoofing / dark-mode contrast breakage,
+ * while operating strictly inside tag boundaries so code snippets in <pre>/<code> stay intact.
  */
 import { decodeXmlEntities } from './parser.js';
+
+/**
+ * Elements removed wholesale. Lower-case, shared with the reader's DOM scrubber so the
+ * regex stage and the DOM stage can never drift apart.
+ */
+export const FORBIDDEN_TAGS = new Set([
+  'script', 'style', 'iframe', 'frame', 'frameset', 'object', 'embed', 'applet',
+  'form', 'input', 'button', 'textarea', 'select', 'meta', 'link', 'base',
+  'noscript', 'svg', 'math', 'template',
+]);
+
+/**
+ * Attributes that can execute script, pull remote styles, or hijack navigation.
+ * Shared with the reader's DOM scrubber (which additionally drops every `on*` handler).
+ */
+export const UNSAFE_ATTRIBUTES = new Set([
+  'style', 'srcdoc', 'srcset', 'formaction', 'background', 'dynsrc', 'lowsrc', 'autoplay',
+]);
+
+const TAG_ALT = [...FORBIDDEN_TAGS].join('|');
+const UNSAFE_ATTR_ALT = [...UNSAFE_ATTRIBUTES].join('|');
+const DANGEROUS_BLOCK_RE = new RegExp(`<\\s*(${TAG_ALT})\\b[^>]*>[\\s\\S]*?<\\/\\s*\\1\\s*>`, 'gi');
+const DANGEROUS_SELF_RE = new RegExp(`<\\s*\\/?\\s*(?:${TAG_ALT})\\b[^>]*\\/?>`, 'gi');
+// Value is optional so valueless boolean attributes such as <video autoplay> are dropped
+// too; the lookahead keeps longer names (e.g. `background-position`) from being truncated.
+const UNSAFE_ATTR_RE = new RegExp(
+  `(?:^|[\\s/]+)(?:${UNSAFE_ATTR_ALT})(?=\\s*=|\\s|\\/?>|$)(?:\\s*=\\s*(?:"[^"]*"|'[^']*'|[^\\s/>]+))?`,
+  'gi'
+);
+const EVENT_ATTR_RE = /(?:^|[\s/]+)on[a-z0-9_-]+\s*=\s*(?:"[^"]*"|'[^']*'|[^\s/>]+)/gi;
+const HTML_COMMENT_RE = /<!--[\s\S]*?-->/g;
+const STRIP_BLOCK_RE = /<(script|style|noscript|iframe|object|embed|svg|math)\b[^>]*>[\s\S]*?<\/\1>/gi;
+const START_TAG_RE = /<([a-zA-Z][a-zA-Z0-9:-]*)((?:\s|\/(?!>))[^>]*?)?(\/?)>/g;
+// Excerpts never need more than a few KB of markup; cap the scan on pathological bodies.
+const EXCERPT_SCAN_LIMIT = 20_000;
 
 export function escapeHtml(str) {
   return String(str || '')
@@ -16,29 +52,43 @@ export function escapeHtml(str) {
 
 export function isSafeHttpUrl(url) {
   if (!url) return false;
-  const decoded = decodeXmlEntities(String(url)).replace(/[\u0000-\u0020]+/g, '');
+  const decoded = decodeXmlEntities(decodeXmlEntities(String(url))).replace(/[\u0000-\u0020]+/g, '');
   return /^https?:\/\//i.test(decoded);
 }
 
 function stripHtml(html) {
   if (!html) return '';
   const noBlocks = String(html)
-    .replace(/<(script|style|noscript|iframe|object|embed|svg|math)\b[^>]*>[\s\S]*?<\/\1>/gi, ' ')
+    .replace(STRIP_BLOCK_RE, ' ')
     .replace(/<[^>]+>/g, ' ');
   return decodeXmlEntities(noBlocks).replace(/\s+/g, ' ').trim();
 }
 
+/**
+ * Cut a bounded, tag-aligned window out of an oversized body so `stripHtml` never sees
+ * a half-open tag (which would leak markup into the excerpt text).
+ */
+function excerptWindow(src) {
+  if (src.length <= EXCERPT_SCAN_LIMIT) return src;
+  const window = src.slice(0, EXCERPT_SCAN_LIMIT);
+  const lastGt = window.lastIndexOf('>');
+  return lastGt > 0 ? window.slice(0, lastGt + 1) : '';
+}
+
 export function makeExcerpt(html, maxLen = 140) {
-  const plain = stripHtml(html);
+  if (!html) return '';
+  const src = String(html);
+  let plain = stripHtml(excerptWindow(src));
+  // A body whose first window holds no visible text (e.g. a huge data-URI image) needs a full pass.
+  if (!plain && src.length > EXCERPT_SCAN_LIMIT) plain = stripHtml(src);
   if (plain.length <= maxLen) return plain;
   return `${plain.slice(0, maxLen).trim()}…`;
 }
 
 function isAllowedUrl(rawUrl, attrName) {
-  const decoded = decodeXmlEntities(rawUrl).replace(/[\u0000-\u0020]+/g, '');
+  const decoded = decodeXmlEntities(decodeXmlEntities(rawUrl)).replace(/[\u0000-\u0020]+/g, '');
   if (!decoded) return false;
   if (decoded.startsWith('#')) return attrName === 'href';
-  // Relative URL without scheme
   if (!/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(decoded)) return true;
   if (/^https?:/i.test(decoded)) return true;
   if (attrName === 'href' && /^mailto:/i.test(decoded)) return true;
@@ -48,62 +98,79 @@ function isAllowedUrl(rawUrl, attrName) {
   return false;
 }
 
-export function sanitizeHtml(rawHtml, baseUrl = '') {
-  if (!rawHtml) return '';
-  let html = String(rawHtml);
+function sanitizeTagAttributes(tagName, rawAttrs, baseUrl) {
+  if (!rawAttrs) return '';
 
-  // 1. Remove dangerous block elements completely
-  html = html.replace(
-    /<\s*(script|style|iframe|frame|frameset|object|embed|applet|form|input|button|textarea|select|meta|link|base|noscript|svg|math|template)\b[^>]*>[\s\S]*?<\/\s*\1\s*>/gi,
-    ''
-  );
-  // Remove self-closing / unclosed dangerous tags
-  html = html.replace(
-    /<\s*(script|style|iframe|frame|object|embed|meta|link|base|input|svg|math|template)\b[^>]*\/?>/gi,
-    ''
-  );
+  let attrs = rawAttrs.replace(EVENT_ATTR_RE, ' ').replace(UNSAFE_ATTR_RE, ' ');
 
-  // 2. Remove HTML comments
-  html = html.replace(/<!--[\s\S]*?-->/g, '');
-
-  // 3. Strip inline event handlers (on*), style, srcdoc, srcset, and formaction
-  html = html.replace(/\s+on[a-z]+\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)/gi, '');
-  html = html.replace(/\s+(?:style|srcdoc|srcset|formaction)\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)/gi, '');
-
-  // 4. Sanitize href/src/xlink:href (quoted AND unquoted) using strict allowlist + entity decode
-  html = html.replace(
-    /\b(href|src|xlink:href)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+))/gi,
-    (_match, attr, dVal, sVal, uVal) => {
+  let isFragmentHref = false;
+  attrs = attrs.replace(
+    /(^|[\s/]+)(href|src|xlink:href|poster|action)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+))/gi,
+    (_match, sep, attr, dVal, sVal, uVal) => {
       const attrLower = attr.toLowerCase();
       const rawVal = (dVal ?? sVal ?? uVal ?? '').trim();
+      const prefix = sep.includes('/') ? ' ' : sep;
       if (!isAllowedUrl(rawVal, attrLower)) {
-        return `${attrLower}="#"`;
+        if (attrLower === 'href') isFragmentHref = true;
+        return `${prefix}${attrLower}="#"`;
       }
       const decoded = decodeXmlEntities(rawVal).trim();
       let resolved = decoded;
-      if (baseUrl && decoded && !/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(decoded) && !decoded.startsWith('#')) {
+      if (decoded.startsWith('//')) {
+        resolved = `https:${decoded}`;
+      } else if (baseUrl && decoded && !/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(decoded) && !decoded.startsWith('#')) {
         try {
           resolved = new URL(decoded, baseUrl).href;
         } catch (_) {
           resolved = decoded;
         }
       }
-      return `${attrLower}="${escapeHtml(resolved)}"`;
+      if (!isAllowedUrl(resolved, attrLower)) {
+        if (attrLower === 'href') isFragmentHref = true;
+        return `${prefix}${attrLower}="#"`;
+      }
+      if (attrLower === 'href' && resolved.startsWith('#')) {
+        isFragmentHref = true;
+      }
+      return `${prefix}${attrLower}="${escapeHtml(resolved)}"`;
     }
   );
 
-  // 5. Force external links to open safely in a new tab
-  html = html.replace(/<a\b([^>]*)>/gi, (_match, attrs) => {
-    const cleaned = attrs
-      .replace(/\s+target\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)/gi, '')
-      .replace(/\s+rel\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)/gi, '');
-    return `<a${cleaned} target="_blank" rel="noopener noreferrer">`;
-  });
+  const lowerTag = tagName.toLowerCase();
+  if (lowerTag === 'a') {
+    attrs = attrs
+      .replace(/(?:^|[\s/]+)target\s*=\s*(?:"[^"]*"|'[^']*'|[^\s/>]+)/gi, ' ')
+      .replace(/(?:^|[\s/]+)rel\s*=\s*(?:"[^"]*"|'[^']*'|[^\s/>]+)/gi, ' ');
+    if (!isFragmentHref) {
+      attrs = `${attrs.trimEnd()} target="_blank" rel="noopener noreferrer"`;
+    }
+  } else if (lowerTag === 'img') {
+    attrs = attrs
+      .replace(/(?:^|[\s/]+)referrerpolicy\s*=\s*(?:"[^"]*"|'[^']*'|[^\s/>]+)/gi, ' ')
+      .replace(/(?:^|[\s/]+)decoding\s*=\s*(?:"[^"]*"|'[^']*'|[^\s/>]+)/gi, ' ');
+    const hasLoading = /(?:^|\s)loading\s*=/i.test(attrs);
+    const extra = `${hasLoading ? '' : ' loading="lazy"'} decoding="async" referrerpolicy="no-referrer"`;
+    attrs = `${extra}${attrs}`;
+  }
 
-  // 6. Add lazy loading and no-referrer policy to images
-  html = html.replace(/<img\b([^>]*)>/gi, (match, attrs) => {
-    if (/\bloading\s*=/i.test(attrs)) return match;
-    return `<img loading="lazy" referrerpolicy="no-referrer"${attrs}>`;
+  return attrs;
+}
+
+export function sanitizeHtml(rawHtml, baseUrl = '') {
+  if (!rawHtml) return '';
+  let html = String(rawHtml);
+
+  // 1. Remove dangerous block elements and standalone/unclosed dangerous tags
+  html = html.replace(DANGEROUS_BLOCK_RE, '');
+  html = html.replace(DANGEROUS_SELF_RE, '');
+
+  // 2. Remove HTML comments
+  html = html.replace(HTML_COMMENT_RE, '');
+
+  // 3. Sanitize attributes strictly inside HTML start tags (preserves text inside <pre>/<code>)
+  html = html.replace(START_TAG_RE, (_match, tagName, rawAttrs = '', selfClose = '') => {
+    const safeAttrs = sanitizeTagAttributes(tagName, rawAttrs, baseUrl);
+    return `<${tagName}${safeAttrs}${selfClose}>`;
   });
 
   return html;

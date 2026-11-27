@@ -25,7 +25,6 @@
   --danger-soft: #fee2e2;
   --star: #f59e0b;
 
-  --shadow-sm: 0 1px 2px rgba(15, 23, 42, 0.06);
   --shadow-md: 0 8px 24px rgba(15, 23, 42, 0.12);
   --radius-sm: 6px;
   --radius-md: 10px;
@@ -59,7 +58,6 @@
   --danger-soft: rgba(248, 113, 113, 0.16);
   --star: #fbbf24;
 
-  --shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.3);
   --shadow-md: 0 12px 32px rgba(0, 0, 0, 0.45);
 }
 
@@ -88,8 +86,7 @@
     --danger-soft: rgba(248, 113, 113, 0.16);
     --star: #fbbf24;
 
-    --shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.3);
-    --shadow-md: 0 12px 32px rgba(0, 0, 0, 0.45);
+      --shadow-md: 0 12px 32px rgba(0, 0, 0, 0.45);
   }
 }
 
@@ -264,4 +261,9 @@ a:hover {
 ::-webkit-scrollbar-thumb {
   background: var(--border-strong);
   border-radius: 999px;
+}
+
+:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
 }

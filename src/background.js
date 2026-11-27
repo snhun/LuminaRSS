@@ -1,24 +1,30 @@
 /**
  * Background Service Worker (Chromium MV3) / Event Page (Firefox MV3).
  * Features:
- * - Periodic feed refresh via Alarms API (restored on install & startup)
- * - Serialized refresh queue to eliminate concurrent sync races
- * - Atomic read/star state merge so user actions during fetch are never overwritten
- * - Conditional HTTP requests (ETag / Last-Modified -> 304 Not Modified)
- * - Automatic charset detection (UTF-8 / GBK / GB18030 / Big5 / ISO-8859-1)
- * - Automatic HTML <link rel="alternate"> feed discovery when a website URL is pasted
- * - Per-article body storage & automatic orphan pruning
+ * - Periodic feed refresh via Alarms API (restored on install & startup without resetting unchanged timers)
+ * - Unified serialized state mutation queue to eliminate races between UI actions and background sync
+ * - Streaming byte-cap enforcement & cookie-free fetches (credentials: 'omit')
+ * - Conditional HTTP requests (ETag / Last-Modified -> 304 Not Modified) with zero-write fast path
+ * - Automatic BOM / HTTP Content-Type / XML prolog / HTML meta charset detection
+ * - Automatic HTML <link rel="alternate"> feed discovery (tries up to 3 candidates)
+ * - Automatic article filter rules on ingestion (auto-read, auto-star, hide-aware notifications/badge)
+ * - Selective per-article body writes & automatic orphan pruning
  */
 import { extApi, openReaderPage } from './lib/browser-api.js';
 import { parseFeed, discoverFeedsFromHtml } from './lib/parser.js';
 import { makeExcerpt } from './lib/sanitizer.js';
 import { setLanguage, t } from './lib/i18n.js';
+import { compileFilterRules, applyIngestionRules, sanitizeFilterRules } from './lib/filters.js';
 import {
-  DEFAULT_SETTINGS,
   STARTER_FEEDS,
+  sanitizeSettings,
   getStorageState,
+  getArticlesOnly,
   saveSettings,
+  saveFilterRules,
+  saveFeedsOnly,
   saveFeedsAndArticles,
+  saveArticlesOnly,
   updateUnreadBadge,
   makeFeedId,
   getFaviconUrl,
@@ -28,41 +34,119 @@ const ALARM_NAME = 'lumina_rss_refresh';
 const FETCH_TIMEOUT_MS = 15_000;
 const MAX_FEED_BYTES = 5 * 1024 * 1024;
 const MAX_CONCURRENCY = 4;
+const MAX_DISCOVER_CANDIDATES = 3;
+// Stop starting new requests after this long so a huge subscription list can still
+// commit what it fetched instead of being killed mid-flight by the worker watchdog.
+const MAX_REFRESH_MS = 3 * 60 * 1000;
 
-let refreshQueue = Promise.resolve();
+let mutationQueue = Promise.resolve();
 let activeFullRefresh = null;
 
+function enqueueStateMutation(fn) {
+  const job = mutationQueue.then(fn, fn);
+  mutationQueue = job.catch(() => {});
+  return job;
+}
+
 async function configureAlarm(intervalMinutes) {
-  await extApi.alarms.clear(ALARM_NAME);
   const mins = Number(intervalMinutes);
-  if (Number.isFinite(mins) && mins >= 5) {
-    await extApi.alarms.create(ALARM_NAME, { periodInMinutes: mins });
+  const valid = Number.isFinite(mins) && mins >= 5;
+  const existing = await extApi.alarms.get?.(ALARM_NAME);
+  if (!valid) {
+    if (existing) await extApi.alarms.clear(ALARM_NAME);
+    return;
   }
+  if (existing && existing.periodInMinutes === mins) {
+    return;
+  }
+  await extApi.alarms.clear(ALARM_NAME);
+  await extApi.alarms.create(ALARM_NAME, { periodInMinutes: mins });
 }
 
 /**
- * Decode an ArrayBuffer using HTTP Content-Type charset or XML prolog encoding,
- * falling back to UTF-8. Prevents mojibake on GBK/GB2312/Big5/Shift_JIS feeds.
+ * Decode a Uint8Array/ArrayBuffer using BOM, HTTP Content-Type charset,
+ * XML prolog encoding, or HTML <meta charset>, falling back to UTF-8.
  */
-function decodeResponseBuffer(buf, contentType = '') {
+function decodeResponseBytes(bytes, contentType = '') {
+  if (bytes.byteLength >= 3 && bytes[0] === 0xef && bytes[1] === 0xbb && bytes[2] === 0xbf) {
+    return new TextDecoder('utf-8').decode(bytes);
+  }
+  if (bytes.byteLength >= 2 && bytes[0] === 0xff && bytes[1] === 0xfe) {
+    return new TextDecoder('utf-16le').decode(bytes);
+  }
+  if (bytes.byteLength >= 2 && bytes[0] === 0xfe && bytes[1] === 0xff) {
+    return new TextDecoder('utf-16be').decode(bytes);
+  }
+
   let charset = '';
   const ctMatch = contentType.match(/charset\s*=\s*["']?([^"';\s]+)/i);
   if (ctMatch) charset = ctMatch[1].trim();
 
   if (!charset) {
-    const headAscii = new TextDecoder('ascii', { fatal: false }).decode(buf.slice(0, 256));
+    const headView = bytes.subarray(0, Math.min(bytes.byteLength, 1024));
+    const headAscii = new TextDecoder('ascii', { fatal: false }).decode(headView);
     const xmlEnc = headAscii.match(/<\?xml[^>]+encoding\s*=\s*["']([^"']+)["']/i);
-    if (xmlEnc) charset = xmlEnc[1].trim();
+    if (xmlEnc) {
+      charset = xmlEnc[1].trim();
+    } else {
+      const metaEnc = headAscii.match(/<meta[^>]+charset\s*=\s*["']?([^"';\s/>]+)/i);
+      if (metaEnc) charset = metaEnc[1].trim();
+    }
   }
 
   if (charset) {
     try {
-      return new TextDecoder(charset).decode(buf);
+      return new TextDecoder(charset).decode(bytes);
     } catch (_) {
       // Unsupported charset label -> fall back to UTF-8
     }
   }
-  return new TextDecoder('utf-8').decode(buf);
+  try {
+    return new TextDecoder('utf-8', { fatal: true }).decode(bytes);
+  } catch (_) {
+    try {
+      return new TextDecoder('gb18030').decode(bytes);
+    } catch (_2) {
+      return new TextDecoder('utf-8').decode(bytes);
+    }
+  }
+}
+
+async function readResponseWithLimit(res, controller) {
+  if (!res.body || typeof res.body.getReader !== 'function') {
+    const buf = await res.arrayBuffer();
+    if (buf.byteLength > MAX_FEED_BYTES) {
+      throw new Error('Feed too large (>5MB)');
+    }
+    return new Uint8Array(buf);
+  }
+
+  const reader = res.body.getReader();
+  const chunks = [];
+  let total = 0;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      total += value.byteLength;
+      if (total > MAX_FEED_BYTES) {
+        reader.cancel().catch(() => {});
+        controller.abort();
+        throw new Error('Feed too large (>5MB)');
+      }
+      chunks.push(value);
+    }
+  } finally {
+    reader.releaseLock?.();
+  }
+
+  const merged = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    merged.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return merged;
 }
 
 async function fetchFeedRaw(url, { etag, lastModified } = {}) {
@@ -75,7 +159,12 @@ async function fetchFeedRaw(url, { etag, lastModified } = {}) {
     if (etag) headers['If-None-Match'] = etag;
     if (lastModified) headers['If-Modified-Since'] = lastModified;
 
-    const res = await fetch(url, { signal: controller.signal, headers });
+    const res = await fetch(url, {
+      signal: controller.signal,
+      headers,
+      credentials: 'omit',
+      redirect: 'follow',
+    });
     if (res.status === 304) {
       return {
         notModified: true,
@@ -90,13 +179,11 @@ async function fetchFeedRaw(url, { etag, lastModified } = {}) {
     }
     const contentLength = Number(res.headers.get('content-length') || 0);
     if (contentLength > MAX_FEED_BYTES) {
+      controller.abort();
       throw new Error('Feed too large (>5MB)');
     }
-    const buf = await res.arrayBuffer();
-    if (buf.byteLength > MAX_FEED_BYTES) {
-      throw new Error('Feed too large (>5MB)');
-    }
-    const text = decodeResponseBuffer(buf, res.headers.get('content-type') || '');
+    const bytes = await readResponseWithLimit(res, controller);
+    const text = decodeResponseBytes(bytes, res.headers.get('content-type') || '');
     return {
       notModified: false,
       text,
@@ -147,67 +234,102 @@ async function addFeed({ url, title, folder }) {
   } catch (parseErr) {
     const discovered = discoverFeedsFromHtml(res.text, res.finalUrl || cleanUrl);
     if (discovered.length === 0) throw parseErr;
-    cleanUrl = discovered[0].url;
-    res = await fetchFeedRaw(cleanUrl);
-    parsed = parseFeed(res.text, res.finalUrl || cleanUrl);
+
+    let lastErr = parseErr;
+    for (const candidate of discovered.slice(0, MAX_DISCOVER_CANDIDATES)) {
+      try {
+        const candRes = await fetchFeedRaw(candidate.url);
+        parsed = parseFeed(candRes.text, candRes.finalUrl || candidate.url);
+        cleanUrl = candidate.url;
+        res = candRes;
+        lastErr = null;
+        break;
+      } catch (err) {
+        lastErr = err;
+      }
+    }
+    if (lastErr) throw lastErr;
   }
 
-  const freshState = await getStorageState();
-  if (freshState.feeds.some((f) => f.url.toLowerCase() === cleanUrl.toLowerCase())) {
-    throw new Error('ALREADY_EXISTS');
-  }
+  return await enqueueStateMutation(async () => {
+    const freshState = await getStorageState();
+    const targetLower = cleanUrl.toLowerCase();
+    const finalLower = (res.finalUrl || cleanUrl).toLowerCase();
+    if (freshState.feeds.some((f) => {
+      const u = f.url.toLowerCase();
+      return u === targetLower || u === finalLower;
+    })) {
+      throw new Error('ALREADY_EXISTS');
+    }
 
-  const feedId = makeFeedId(cleanUrl);
-  const feedObj = {
-    id: feedId,
-    url: cleanUrl,
-    title: (title || '').trim() || parsed.title || cleanUrl,
-    customTitle: Boolean((title || '').trim()),
-    siteUrl: parsed.siteUrl || '',
-    folder: (folder || '').trim(),
-    icon: getFaviconUrl(parsed.siteUrl, cleanUrl, parsed.icon),
-    etag: res.etag || '',
-    lastModified: res.lastModified || '',
-    lastFetched: Date.now(),
-    lastError: '',
-  };
-
-  const maxPerFeed = freshState.settings.maxArticlesPerFeed || 80;
-  const newBodies = {};
-  const newArticles = parsed.items.slice(0, maxPerFeed).map((item) => {
-    if (item.content) newBodies[item.id] = item.content;
-    return {
-      id: item.id,
-      feedId,
-      title: item.title,
-      link: item.link,
-      excerpt: makeExcerpt(item.summary || item.content),
-      author: item.author || '',
-      publishedAt: item.publishedAt || Date.now(),
-      image: item.image || '',
-      read: false,
-      starred: false,
+    const canonicalUrl = (res.finalUrl && /^https?:\/\//i.test(res.finalUrl)) ? res.finalUrl : cleanUrl;
+    const feedId = makeFeedId(canonicalUrl);
+    const feedObj = {
+      id: feedId,
+      url: canonicalUrl,
+      title: (title || '').trim() || parsed.title || cleanUrl,
+      customTitle: Boolean((title || '').trim()),
+      siteUrl: parsed.siteUrl || '',
+      folder: (folder || '').trim(),
+      icon: getFaviconUrl(parsed.siteUrl, canonicalUrl, parsed.icon),
+      etag: res.etag || '',
+      lastModified: res.lastModified || '',
+      lastFetched: Date.now(),
+      lastError: '',
     };
-  });
 
-  const feeds = [...freshState.feeds, feedObj];
-  const articles = [...newArticles, ...freshState.articles].sort(
-    (a, b) => (b.publishedAt || 0) - (a.publishedAt || 0)
-  );
-  await saveFeedsAndArticles(feeds, articles, newBodies, false);
-  return { feed: feedObj, newCount: newArticles.length };
+    const maxPerFeed = freshState.settings.maxArticlesPerFeed || 80;
+    const compiledRules = compileFilterRules(freshState.filterRules);
+    const seenIds = new Set();
+    const dedupedItems = [];
+    for (const item of parsed.items) {
+      if (seenIds.has(item.id)) continue;
+      seenIds.add(item.id);
+      dedupedItems.push(item);
+    }
+    dedupedItems.sort((a, b) => (b.publishedAt || 0) - (a.publishedAt || 0));
+
+    const keptItems = dedupedItems.slice(0, maxPerFeed);
+    const newBodies = {};
+    const newArticles = keptItems.map((item) => {
+      if (item.content) newBodies[item.id] = item.content;
+      const art = {
+        id: item.id,
+        feedId,
+        title: item.title,
+        link: item.link,
+        excerpt: makeExcerpt(item.summary || item.content),
+        author: item.author || '',
+        publishedAt: item.publishedAt || Date.now(),
+        image: item.image || '',
+        read: false,
+        starred: false,
+      };
+      applyIngestionRules(art, compiledRules);
+      return art;
+    });
+
+    const feeds = [...freshState.feeds, feedObj];
+    const articles = [...newArticles, ...freshState.articles].sort(
+      (a, b) => (b.publishedAt || 0) - (a.publishedAt || 0)
+    );
+    await saveFeedsAndArticles(feeds, articles, newBodies, false, freshState.filterRules);
+    return { feed: feedObj, newCount: newArticles.length };
+  });
 }
 
 async function runRefreshFeeds(targetFeedId = null, isBackground = false) {
   const initialState = await getStorageState();
   setLanguage(initialState.settings.lang);
 
+  // Stalest first: when the time budget cuts a run short, the feeds that were missed
+  // this round are exactly the ones that come first next round.
   const targetFeeds = targetFeedId
     ? initialState.feeds.filter((f) => f.id === targetFeedId)
-    : initialState.feeds;
+    : [...initialState.feeds].sort((a, b) => (a.lastFetched || 0) - (b.lastFetched || 0));
 
   if (targetFeeds.length === 0) {
-    return { newCount: 0, errors: [] };
+    return { newCount: 0, errors: [], skipped: 0 };
   }
 
   const articleCountByFeed = new Map();
@@ -215,13 +337,17 @@ async function runRefreshFeeds(targetFeedId = null, isBackground = false) {
     articleCountByFeed.set(a.feedId, (articleCountByFeed.get(a.feedId) || 0) + 1);
   }
 
+  // Network fetching runs outside the storage write lock so UI actions remain responsive
   const fetchResults = new Map();
   const errors = [];
-  const queue = [...targetFeeds];
+  const deadline = Date.now() + MAX_REFRESH_MS;
+  let cursor = 0;
 
-  const workers = Array.from({ length: Math.min(MAX_CONCURRENCY, queue.length) }, async () => {
-    while (queue.length > 0) {
-      const feed = queue.shift();
+  const workerCount = Math.min(MAX_CONCURRENCY, targetFeeds.length);
+  const workers = Array.from({ length: workerCount }, async () => {
+    while (cursor < targetFeeds.length) {
+      if (fetchResults.size > 0 && Date.now() > deadline) break;
+      const feed = targetFeeds[cursor++];
       const hasExisting = (articleCountByFeed.get(feed.id) || 0) > 0;
       try {
         const result = await fetchAndParseFeed(feed, hasExisting);
@@ -235,142 +361,197 @@ async function runRefreshFeeds(targetFeedId = null, isBackground = false) {
   });
   await Promise.all(workers);
 
-  const freshState = await getStorageState();
-  const maxPerFeed = freshState.settings.maxArticlesPerFeed || 80;
-  const freshArticlesByFeed = new Map();
+  const { totalNew, notifyCount, shouldNotify } = await enqueueStateMutation(async () => {
+    const freshState = await getStorageState();
+    const maxPerFeed = freshState.settings.maxArticlesPerFeed || 80;
+    const compiledRules = compileFilterRules(freshState.filterRules);
+    const freshArticlesByFeed = new Map();
 
-  for (const art of freshState.articles) {
-    if (!freshArticlesByFeed.has(art.feedId)) freshArticlesByFeed.set(art.feedId, []);
-    freshArticlesByFeed.get(art.feedId).push(art);
-  }
-
-  let totalNew = 0;
-  const newBodies = {};
-  const finalFeeds = [];
-  const finalArticles = [];
-
-  for (const feed of freshState.feeds) {
-    const existingForFeed = freshArticlesByFeed.get(feed.id) || [];
-    const res = fetchResults.get(feed.id);
-
-    if (!res) {
-      finalFeeds.push(feed);
-      finalArticles.push(...existingForFeed);
-      continue;
+    for (const art of freshState.articles) {
+      let list = freshArticlesByFeed.get(art.feedId);
+      if (!list) {
+        list = [];
+        freshArticlesByFeed.set(art.feedId, list);
+      }
+      list.push(art);
     }
 
-    if (!res.ok) {
-      finalFeeds.push({ ...feed, lastError: res.error });
-      finalArticles.push(...existingForFeed);
-      continue;
-    }
+    let newCount = 0;
+    let visibleNewCount = 0;
+    let articlesMutated = false;
+    let feedsMutated = false;
+    const candidateBodies = {};
+    const finalFeeds = [];
+    const finalArticles = [];
 
-    if (res.notModified) {
+    for (const feed of freshState.feeds) {
+      const existingForFeed = freshArticlesByFeed.get(feed.id) || [];
+      const res = fetchResults.get(feed.id);
+
+      if (!res) {
+        finalFeeds.push(feed);
+        finalArticles.push(...existingForFeed);
+        continue;
+      }
+
+      if (!res.ok) {
+        if (feed.lastError !== res.error) feedsMutated = true;
+        finalFeeds.push({ ...feed, lastError: res.error });
+        finalArticles.push(...existingForFeed);
+        continue;
+      }
+
+      if (res.notModified) {
+        const nextEtag = res.etag || feed.etag || '';
+        const nextLm = res.lastModified || feed.lastModified || '';
+        if (feed.lastError || nextEtag !== (feed.etag || '') || nextLm !== (feed.lastModified || '')) {
+          feedsMutated = true;
+        }
+        finalFeeds.push({
+          ...feed,
+          etag: nextEtag,
+          lastModified: nextLm,
+          lastFetched: Date.now(),
+          lastError: '',
+        });
+        finalArticles.push(...existingForFeed);
+        continue;
+      }
+
+      feedsMutated = true;
+      const parsed = res.parsed;
       finalFeeds.push({
         ...feed,
-        etag: res.etag || feed.etag || '',
-        lastModified: res.lastModified || feed.lastModified || '',
+        title: feed.customTitle ? feed.title : (parsed.title || feed.title || feed.url),
+        siteUrl: parsed.siteUrl || feed.siteUrl || '',
+        icon: getFaviconUrl(parsed.siteUrl || feed.siteUrl, feed.url, parsed.icon || feed.icon),
+        etag: res.etag || '',
+        lastModified: res.lastModified || '',
         lastFetched: Date.now(),
         lastError: '',
       });
-      finalArticles.push(...existingForFeed);
-      continue;
+
+      const existingById = new Map(existingForFeed.map((a) => [a.id, a]));
+      const seenIds = new Set();
+      const mergedForFeed = [];
+
+      for (const item of parsed.items) {
+        if (seenIds.has(item.id)) continue;
+        seenIds.add(item.id);
+
+        const nextExcerpt = makeExcerpt(item.summary || item.content);
+        const prev = existingById.get(item.id);
+        if (prev) {
+          const nextTitle = item.title || prev.title;
+          const nextLink = item.link || prev.link;
+          const nextAuthor = item.author || prev.author;
+          const nextImage = item.image || prev.image;
+          const nextEx = nextExcerpt || prev.excerpt;
+          const contentChanged = nextTitle !== prev.title || nextEx !== prev.excerpt;
+          if (
+            contentChanged
+            || nextLink !== prev.link
+            || nextAuthor !== prev.author
+            || nextImage !== prev.image
+          ) {
+            articlesMutated = true;
+          }
+          if (contentChanged && item.content) {
+            candidateBodies[item.id] = item.content;
+          }
+          mergedForFeed.push({
+            ...prev,
+            title: nextTitle,
+            link: nextLink,
+            excerpt: nextEx,
+            author: nextAuthor,
+            image: nextImage,
+          });
+        } else {
+          newCount += 1;
+          articlesMutated = true;
+          if (item.content) candidateBodies[item.id] = item.content;
+          const nextArt = {
+            id: item.id,
+            feedId: feed.id,
+            title: item.title,
+            link: item.link,
+            excerpt: nextExcerpt,
+            author: item.author || '',
+            publishedAt: item.publishedAt || Date.now(),
+            image: item.image || '',
+            read: false,
+            starred: false,
+          };
+          const outcome = applyIngestionRules(nextArt, compiledRules);
+          if (!nextArt.read && !outcome.hidden) {
+            visibleNewCount += 1;
+          }
+          mergedForFeed.push(nextArt);
+        }
+      }
+
+      for (const old of existingForFeed) {
+        if (!seenIds.has(old.id)) {
+          mergedForFeed.push(old);
+        }
+      }
+
+      mergedForFeed.sort((a, b) => (b.publishedAt || 0) - (a.publishedAt || 0));
+      const starred = [];
+      const nonStarred = [];
+      for (const a of mergedForFeed) {
+        if (a.starred) starred.push(a);
+        else if (nonStarred.length < maxPerFeed) nonStarred.push(a);
+      }
+      if (starred.length + nonStarred.length !== existingForFeed.length) {
+        articlesMutated = true;
+      }
+      finalArticles.push(...starred, ...nonStarred);
     }
 
-    const parsed = res.parsed;
-    finalFeeds.push({
-      ...feed,
-      title: feed.customTitle ? feed.title : (parsed.title || feed.title || feed.url),
-      siteUrl: parsed.siteUrl || feed.siteUrl || '',
-      icon: getFaviconUrl(parsed.siteUrl || feed.siteUrl, feed.url, parsed.icon || feed.icon),
-      etag: res.etag || '',
-      lastModified: res.lastModified || '',
-      lastFetched: Date.now(),
-      lastError: '',
-    });
-
-    const existingById = new Map(existingForFeed.map((a) => [a.id, a]));
-    const seenIds = new Set();
-    const mergedForFeed = [];
-
-    for (const item of parsed.items) {
-      if (seenIds.has(item.id)) continue;
-      seenIds.add(item.id);
-      if (item.content) newBodies[item.id] = item.content;
-
-      const prev = existingById.get(item.id);
-      if (prev) {
-        mergedForFeed.push({
-          ...prev,
-          title: item.title || prev.title,
-          excerpt: makeExcerpt(item.summary || item.content) || prev.excerpt,
-          author: item.author || prev.author,
-          image: item.image || prev.image,
-        });
-      } else {
-        totalNew += 1;
-        mergedForFeed.push({
-          id: item.id,
-          feedId: feed.id,
-          title: item.title,
-          link: item.link,
-          excerpt: makeExcerpt(item.summary || item.content),
-          author: item.author || '',
-          publishedAt: item.publishedAt || Date.now(),
-          image: item.image || '',
-          read: false,
-          starred: false,
-        });
+    const activeFeedIds = new Set(finalFeeds.map((f) => f.id));
+    for (const art of freshState.articles) {
+      if (!activeFeedIds.has(art.feedId) && art.starred) {
+        finalArticles.push(art);
       }
     }
 
-    for (const old of existingForFeed) {
-      if (!seenIds.has(old.id)) {
-        mergedForFeed.push(old);
-      }
+    if (articlesMutated) {
+      finalArticles.sort((a, b) => (b.publishedAt || 0) - (a.publishedAt || 0));
+      await saveFeedsAndArticles(finalFeeds, finalArticles, candidateBodies, true, freshState.filterRules);
+    } else if (feedsMutated) {
+      await saveFeedsOnly(finalFeeds);
     }
 
-    mergedForFeed.sort((a, b) => (b.publishedAt || 0) - (a.publishedAt || 0));
-    const starred = mergedForFeed.filter((a) => a.starred);
-    const nonStarred = mergedForFeed.filter((a) => !a.starred).slice(0, maxPerFeed);
-    finalArticles.push(...starred, ...nonStarred);
-  }
+    return {
+      totalNew: newCount,
+      notifyCount: visibleNewCount,
+      shouldNotify: isBackground && visibleNewCount > 0 && freshState.settings.notifyNew,
+    };
+  });
 
-  const activeFeedIds = new Set(finalFeeds.map((f) => f.id));
-  for (const art of freshState.articles) {
-    if (!activeFeedIds.has(art.feedId) && art.starred) {
-      finalArticles.push(art);
-    }
-  }
-
-  finalArticles.sort((a, b) => (b.publishedAt || 0) - (a.publishedAt || 0));
-  await saveFeedsAndArticles(finalFeeds, finalArticles, newBodies, true);
-
-  if (isBackground && totalNew > 0 && freshState.settings.notifyNew) {
+  if (shouldNotify) {
     try {
       await extApi.notifications.create({
         type: 'basic',
         iconUrl: extApi.runtime.getURL('icons/icon128.png'),
         title: t('newArticlesNotifTitle'),
-        message: t('newArticlesNotifBody', { count: totalNew }),
+        message: t('newArticlesNotifBody', { count: notifyCount }),
       });
     } catch (_) {
       // Ignore notification permission errors
     }
   }
 
-  return { newCount: totalNew, errors };
+  return { newCount: totalNew, errors, skipped: targetFeeds.length - fetchResults.size };
 }
 
 function refreshFeeds(targetFeedId = null, isBackground = false) {
   if (!targetFeedId && activeFullRefresh) {
     return activeFullRefresh;
   }
-  const job = refreshQueue.then(
-    () => runRefreshFeeds(targetFeedId, isBackground),
-    () => runRefreshFeeds(targetFeedId, isBackground)
-  );
-  refreshQueue = job.catch(() => {});
+  const job = runRefreshFeeds(targetFeedId, isBackground);
   if (!targetFeedId) {
     activeFullRefresh = job.finally(() => {
       activeFullRefresh = null;
@@ -381,98 +562,274 @@ function refreshFeeds(targetFeedId = null, isBackground = false) {
 }
 
 async function importFeedList(entries) {
-  const state = await getStorageState();
-  const existingUrls = new Set(state.feeds.map((f) => f.url.toLowerCase()));
-  let added = 0;
+  const added = await enqueueStateMutation(async () => {
+    const state = await getStorageState();
+    const existingUrls = new Set(state.feeds.map((f) => f.url.toLowerCase()));
+    let count = 0;
 
-  for (const entry of entries) {
-    const cleanUrl = (entry.url || '').trim();
-    if (!cleanUrl || !/^https?:\/\//i.test(cleanUrl)) continue;
-    if (existingUrls.has(cleanUrl.toLowerCase())) continue;
-    existingUrls.add(cleanUrl.toLowerCase());
+    for (const entry of entries) {
+      const cleanUrl = (entry.url || '').trim();
+      if (!cleanUrl || !/^https?:\/\//i.test(cleanUrl)) continue;
+      if (existingUrls.has(cleanUrl.toLowerCase())) continue;
+      existingUrls.add(cleanUrl.toLowerCase());
 
-    state.feeds.push({
-      id: makeFeedId(cleanUrl),
-      url: cleanUrl,
-      title: (entry.title || cleanUrl).trim(),
-      customTitle: Boolean(entry.title),
-      siteUrl: entry.siteUrl || '',
-      folder: (entry.folder || '').trim(),
-      icon: getFaviconUrl(entry.siteUrl, cleanUrl, ''),
-      etag: '',
-      lastModified: '',
-      lastFetched: 0,
-      lastError: '',
-    });
-    added += 1;
-  }
+      state.feeds.push({
+        id: makeFeedId(cleanUrl),
+        url: cleanUrl,
+        title: (entry.title || cleanUrl).trim(),
+        customTitle: Boolean(entry.title),
+        siteUrl: entry.siteUrl || '',
+        folder: (entry.folder || '').trim(),
+        icon: getFaviconUrl(entry.siteUrl, cleanUrl, ''),
+        etag: '',
+        lastModified: '',
+        lastFetched: 0,
+        lastError: '',
+      });
+      count += 1;
+    }
+
+    if (count > 0) {
+      await saveFeedsOnly(state.feeds);
+    }
+    return count;
+  });
 
   if (added > 0) {
-    await saveFeedsAndArticles(state.feeds, state.articles);
     refreshFeeds(null, false).catch(() => {});
   }
   return { added };
 }
 
-async function initBackground() {
-  const raw = await extApi.storage.local.get(['settings', 'articles']);
-  const mergedSettings = { ...DEFAULT_SETTINGS, ...(raw.settings || {}) };
-  if (!raw.settings || Object.keys(raw.settings).length < Object.keys(DEFAULT_SETTINGS).length) {
-    await extApi.storage.local.set({ settings: mergedSettings });
-  }
-  await configureAlarm(mergedSettings.refreshInterval);
-  await updateUnreadBadge(Array.isArray(raw.articles) ? raw.articles : []);
+function setArticleFlags({ articleId, read, starred }) {
+  return enqueueStateMutation(async () => {
+    const { articles, filterRules } = await getArticlesOnly();
+    const art = articles.find((a) => a.id === articleId);
+    if (!art) return { changed: false };
+    let changed = false;
+    if (typeof read === 'boolean' && art.read !== read) {
+      art.read = read;
+      changed = true;
+    }
+    if (typeof starred === 'boolean' && art.starred !== starred) {
+      art.starred = starred;
+      changed = true;
+    }
+    if (changed) {
+      await saveArticlesOnly(articles, filterRules);
+    }
+    return { changed };
+  });
 }
 
-extApi.runtime.onInstalled.addListener(initBackground);
-extApi.runtime.onStartup?.addListener(initBackground);
+function markArticlesRead(articleIds) {
+  return enqueueStateMutation(async () => {
+    const idSet = new Set(Array.isArray(articleIds) ? articleIds : []);
+    if (idSet.size === 0) return { changed: 0 };
+    const { articles, filterRules } = await getArticlesOnly();
+    let changed = 0;
+    for (const a of articles) {
+      if (idSet.has(a.id) && !a.read) {
+        a.read = true;
+        changed += 1;
+      }
+    }
+    if (changed > 0) {
+      await saveArticlesOnly(articles, filterRules);
+    }
+    return { changed };
+  });
+}
 
-extApi.alarms.onAlarm.addListener(async (alarm) => {
-  if (alarm.name === ALARM_NAME) {
-    await refreshFeeds(null, true);
+function updateFeedMeta({ feedId, title, folder }) {
+  return enqueueStateMutation(async () => {
+    const state = await getStorageState();
+    const feed = state.feeds.find((f) => f.id === feedId);
+    if (!feed) return { updated: false };
+    const nextTitle = (title || '').trim();
+    if (nextTitle) {
+      feed.title = nextTitle;
+      feed.customTitle = true;
+    }
+    feed.folder = (folder || '').trim();
+    await saveFeedsOnly(state.feeds);
+    return { updated: true };
+  });
+}
+
+function deleteFeed(feedId) {
+  return enqueueStateMutation(async () => {
+    const state = await getStorageState();
+    const nextFeeds = state.feeds.filter((f) => f.id !== feedId);
+    const nextArticles = state.articles.filter((a) => a.feedId !== feedId || a.starred);
+    const nextRules = state.filterRules.filter((r) => r.feedId !== feedId);
+    if (nextRules.length !== state.filterRules.length) {
+      await saveFilterRules(nextRules);
+    }
+    await saveFeedsAndArticles(nextFeeds, nextArticles, null, true, nextRules);
+    return { deleted: nextFeeds.length < state.feeds.length };
+  });
+}
+
+function clearReadArticles() {
+  return enqueueStateMutation(async () => {
+    const state = await getStorageState();
+    const before = state.articles.length;
+    const nextArticles = state.articles.filter((a) => !a.read || a.starred);
+    const removed = before - nextArticles.length;
+    if (removed > 0) {
+      await saveFeedsAndArticles(state.feeds, nextArticles, null, true, state.filterRules);
+    }
+    return { removed };
+  });
+}
+
+function updateFilterRules({ rules, applyToExisting = false }) {
+  return enqueueStateMutation(async () => {
+    const nextRules = await saveFilterRules(rules || []);
+    const { articles } = await getArticlesOnly();
+    let articlesChanged = false;
+
+    if (applyToExisting) {
+      const compiled = compileFilterRules(nextRules);
+      if (compiled.hasIngestionRules) {
+        for (const art of articles) {
+          const outcome = applyIngestionRules(art, compiled);
+          if (outcome.readChanged || outcome.starredChanged) {
+            articlesChanged = true;
+          }
+        }
+      }
+    }
+
+    if (articlesChanged) {
+      await saveArticlesOnly(articles, nextRules);
+    } else {
+      await updateUnreadBadge(articles, nextRules);
+    }
+
+    return { filterRules: nextRules, articlesChanged };
+  });
+}
+
+async function initBackground() {
+  try {
+    const raw = await extApi.storage.local.get(['settings', 'articles', 'filterRules']);
+    // Normalise once at boot so every later read (UI, alarms, badge) sees valid shapes.
+    const settings = sanitizeSettings(raw.settings);
+    if (JSON.stringify(settings) !== JSON.stringify(raw.settings)) {
+      await extApi.storage.local.set({ settings });
+    }
+    const filterRules = sanitizeFilterRules(raw.filterRules);
+    if (JSON.stringify(filterRules) !== JSON.stringify(raw.filterRules)) {
+      await extApi.storage.local.set({ filterRules });
+    }
+    await configureAlarm(settings.refreshInterval);
+    await updateUnreadBadge(Array.isArray(raw.articles) ? raw.articles : [], filterRules);
+  } catch (_) {
+    // Prevent unhandled rejection during worker bootstrap
+  }
+}
+
+extApi.runtime.onInstalled.addListener(() => {
+  initBackground();
+});
+extApi.runtime.onStartup?.addListener(() => {
+  initBackground();
+});
+
+extApi.alarms.onAlarm.addListener((alarm) => {
+  if (alarm?.name === ALARM_NAME) {
+    refreshFeeds(null, true).catch(() => {});
   }
 });
 
-extApi.notifications?.onClicked?.addListener(async () => {
-  await openReaderPage();
+extApi.notifications?.onClicked?.addListener(() => {
+  openReaderPage().catch(() => {});
 });
 
-extApi.runtime.onMessage.addListener((message, _sender, sendResponse) => {
+extApi.runtime.onMessage.addListener((message, sender, sendResponse) => {
+  if (sender?.id && extApi.runtime?.id && sender.id !== extApi.runtime.id) {
+    return false;
+  }
+  if (!message || message.type === 'SELECT_ARTICLE') {
+    return false;
+  }
+
+  // The UI may close while a long operation runs; replying on a dead port must not throw.
+  const reply = (payload) => {
+    try {
+      sendResponse(payload);
+    } catch (_) {
+      // Port already closed - nothing to deliver.
+    }
+  };
+
   (async () => {
     try {
-      switch (message?.type) {
+      switch (message.type) {
         case 'ADD_FEED': {
-          const res = await addFeed(message.payload);
-          sendResponse({ ok: true, ...res });
+          const res = await addFeed(message.payload || {});
+          reply({ ok: true, ...res });
           break;
         }
         case 'REFRESH_FEEDS': {
           const res = await refreshFeeds(message.feedId || null, false);
-          sendResponse({ ok: true, ...res });
+          reply({ ok: true, ...res });
           break;
         }
         case 'IMPORT_FEEDS': {
           const res = await importFeedList(message.entries || []);
-          sendResponse({ ok: true, ...res });
+          reply({ ok: true, ...res });
           break;
         }
         case 'LOAD_STARTER_FEEDS': {
           const res = await importFeedList(STARTER_FEEDS);
-          sendResponse({ ok: true, ...res });
+          reply({ ok: true, ...res });
           break;
         }
         case 'UPDATE_SETTINGS': {
           const next = await saveSettings(message.settings || {});
           await configureAlarm(next.refreshInterval);
-          sendResponse({ ok: true, settings: next });
+          reply({ ok: true, settings: next });
+          break;
+        }
+        case 'SAVE_FILTER_RULES': {
+          const res = await updateFilterRules(message);
+          reply({ ok: true, ...res });
+          break;
+        }
+        case 'SET_ARTICLE_FLAGS': {
+          const res = await setArticleFlags(message);
+          reply({ ok: true, ...res });
+          break;
+        }
+        case 'MARK_ARTICLES_READ': {
+          const res = await markArticlesRead(message.articleIds);
+          reply({ ok: true, ...res });
+          break;
+        }
+        case 'UPDATE_FEED': {
+          const res = await updateFeedMeta(message);
+          reply({ ok: true, ...res });
+          break;
+        }
+        case 'DELETE_FEED': {
+          const res = await deleteFeed(message.feedId);
+          reply({ ok: true, ...res });
+          break;
+        }
+        case 'CLEAR_READ_ARTICLES': {
+          const res = await clearReadArticles();
+          reply({ ok: true, ...res });
           break;
         }
         default:
-          sendResponse({ ok: false, error: 'Unknown message type' });
+          reply({ ok: false, error: 'Unknown message type' });
       }
     } catch (err) {
-      sendResponse({ ok: false, error: err?.message || String(err) });
+      reply({ ok: false, error: err?.message || String(err) });
     }
-  })();
+  })().catch(() => {});
   return true;
 });

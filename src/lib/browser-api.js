@@ -51,14 +51,6 @@ export function getThemeI18nKey(theme = 'system') {
   return 'themeSystem';
 }
 
-export function watchSystemTheme(getCurrentTheme) {
-  if (typeof window === 'undefined' || !window.matchMedia) return;
-  const mq = window.matchMedia('(prefers-color-scheme: dark)');
-  mq.addEventListener?.('change', () => {
-    if (getCurrentTheme() === 'system') applyTheme('system');
-  });
-}
-
 export function createToast(el, durationMs = 2400) {
   let timer = null;
   return (msg) => {
@@ -70,18 +62,53 @@ export function createToast(el, durationMs = 2400) {
   };
 }
 
-export async function openReaderPage(queryParams = '') {
-  const url = extApi.runtime.getURL(`reader.html${queryParams}`);
-  const tabs = await extApi.tabs.query({ url: extApi.runtime.getURL('reader.html*') });
-  if (tabs && tabs.length > 0) {
-    const existing = tabs[0];
-    await extApi.tabs.update(existing.id, { active: true, url });
-    if (existing.windowId !== undefined) {
-      await extApi.windows.update(existing.windowId, { focused: true }).catch(() => {});
-    }
-    return existing;
+/**
+ * Open (or focus) the full reader page, optionally jumping straight to one article.
+ * Never throws: any tab/window API failure degrades to opening a fresh tab, because a
+ * throw here would abort the popup's `window.close()` and leave the popup stuck open.
+ */
+export async function openReaderPage(articleId = '') {
+  const baseUrl = extApi.runtime.getURL('reader.html');
+  const url = articleId ? `${baseUrl}?article=${encodeURIComponent(articleId)}` : baseUrl;
+
+  let existing = null;
+  try {
+    const tabs = await extApi.tabs.query({ url: `${baseUrl}*` });
+    if (Array.isArray(tabs) && tabs.length > 0) existing = tabs[0];
+  } catch (_) {
+    existing = null;
   }
-  return await extApi.tabs.create({ url });
+
+  if (existing && existing.id !== undefined) {
+    try {
+      let switched = false;
+      if (articleId) {
+        try {
+          const res = await extApi.tabs.sendMessage(existing.id, { type: 'SELECT_ARTICLE', articleId });
+          switched = Boolean(res?.ok);
+        } catch (_) {
+          switched = false;
+        }
+      }
+      await extApi.tabs.update(existing.id, switched ? { active: true } : { active: true, url });
+      if (typeof existing.windowId === 'number') {
+        try {
+          await extApi.windows.update(existing.windowId, { focused: true });
+        } catch (_) {
+          // Window may already be focused or gone; not fatal.
+        }
+      }
+      return existing;
+    } catch (_) {
+      // Tab vanished or was not reachable -> fall through and open a new one.
+    }
+  }
+
+  try {
+    return await extApi.tabs.create({ url });
+  } catch (_) {
+    return null;
+  }
 }
 
 export async function detectActiveTabFeeds() {
@@ -93,28 +120,27 @@ export async function detectActiveTabFeeds() {
     const results = await extApi.scripting.executeScript({
       target: { tabId: tab.id },
       func: () => {
-        const selectors = [
-          'link[rel~="alternate"][type="application/rss+xml"]',
-          'link[rel~="alternate"][type="application/atom+xml"]',
-          'link[rel~="alternate"][type="application/feed+json"]',
-          'link[rel~="alternate"][type="application/json"]',
-          'link[rel~="alternate"][type="text/xml"]',
-          'link[rel~="alternate"][type="application/xml"]',
-        ];
-        const nodes = document.querySelectorAll(selectors.join(','));
+        const feedTypes = new Set([
+          'application/rss+xml',
+          'application/atom+xml',
+          'application/feed+json',
+        ]);
+        const nodes = document.querySelectorAll('link[rel~="alternate"][href]');
         const seen = new Set();
         const found = [];
         for (const el of nodes) {
+          const type = (el.getAttribute('type') || '').toLowerCase().split(';')[0].trim();
+          if (!feedTypes.has(type)) continue;
           const href = el.getAttribute('href');
           if (!href) continue;
           try {
             const abs = new URL(href, document.baseURI).href;
-            if (seen.has(abs)) continue;
+            if (!/^https?:\/\//i.test(abs) || seen.has(abs)) continue;
             seen.add(abs);
             found.push({
               url: abs,
               title: (el.getAttribute('title') || document.title || abs).trim(),
-              type: el.getAttribute('type') || 'rss',
+              type,
             });
           } catch (_) {
             // Ignore malformed URLs

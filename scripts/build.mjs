@@ -52,7 +52,7 @@ function collectFiles(dir, baseDir = dir) {
 }
 
 /**
- * Pure Node.js ZIP archive writer (deflate, UTF-8 filenames).
+ * Pure Node.js ZIP archive writer (auto store/deflate, UTF-8 filenames).
  */
 function zipDirectory(sourceDir, outZipPath) {
   const files = collectFiles(sourceDir);
@@ -63,7 +63,11 @@ function zipDirectory(sourceDir, outZipPath) {
   for (const { full, rel } of files) {
     const nameBuf = Buffer.from(rel, 'utf8');
     const raw = fs.readFileSync(full);
-    const compressed = zlib.deflateRawSync(raw, { level: 9 });
+    const deflated = zlib.deflateRawSync(raw, { level: 9 });
+    // Use STORE (method 0) if deflate does not reduce size (e.g. PNG icons)
+    const useDeflate = deflated.length < raw.length;
+    const method = useDeflate ? 8 : 0;
+    const data = useDeflate ? deflated : raw;
     const checksum = crc32(raw);
 
     // Local file header (30 bytes + filename)
@@ -71,16 +75,16 @@ function zipDirectory(sourceDir, outZipPath) {
     lfh.writeUInt32LE(0x04034b50, 0);     // signature
     lfh.writeUInt16LE(20, 4);             // version needed
     lfh.writeUInt16LE(0x0800, 6);         // UTF-8 flag
-    lfh.writeUInt16LE(8, 8);              // compression: deflate
+    lfh.writeUInt16LE(method, 8);         // compression: deflate or store
     lfh.writeUInt16LE(0, 10);             // mod time
     lfh.writeUInt16LE(0x5421, 12);        // mod date (deterministic)
     lfh.writeUInt32LE(checksum, 14);
-    lfh.writeUInt32LE(compressed.length, 18);
+    lfh.writeUInt32LE(data.length, 18);
     lfh.writeUInt32LE(raw.length, 22);
     lfh.writeUInt16LE(nameBuf.length, 26);
     lfh.writeUInt16LE(0, 28);             // extra len
 
-    localParts.push(lfh, nameBuf, compressed);
+    localParts.push(lfh, nameBuf, data);
 
     // Central directory header (46 bytes + filename)
     const cdh = Buffer.alloc(46);
@@ -88,11 +92,11 @@ function zipDirectory(sourceDir, outZipPath) {
     cdh.writeUInt16LE(20, 4);             // version made by
     cdh.writeUInt16LE(20, 6);             // version needed
     cdh.writeUInt16LE(0x0800, 8);         // UTF-8 flag
-    cdh.writeUInt16LE(8, 10);             // compression: deflate
+    cdh.writeUInt16LE(method, 10);        // compression: deflate or store
     cdh.writeUInt16LE(0, 12);             // mod time
     cdh.writeUInt16LE(0x5421, 14);        // mod date
     cdh.writeUInt32LE(checksum, 16);
-    cdh.writeUInt32LE(compressed.length, 20);
+    cdh.writeUInt32LE(data.length, 20);
     cdh.writeUInt32LE(raw.length, 24);
     cdh.writeUInt16LE(nameBuf.length, 28);
     cdh.writeUInt16LE(0, 30);             // extra len
@@ -103,7 +107,7 @@ function zipDirectory(sourceDir, outZipPath) {
     cdh.writeUInt32LE(offset, 42);        // local header offset
 
     centralParts.push(cdh, nameBuf);
-    offset += lfh.length + nameBuf.length + compressed.length;
+    offset += lfh.length + nameBuf.length + data.length;
   }
 
   const centralBuf = Buffer.concat(centralParts);

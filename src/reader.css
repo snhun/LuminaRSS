@@ -111,6 +111,7 @@ html, body {
 .feed-tree {
   flex: 1;
   overflow-y: auto;
+  scrollbar-width: thin;
   padding: 4px 8px 12px;
 }
 
@@ -191,11 +192,13 @@ html, body {
   gap: 2px;
 }
 
-.feed-row:hover .feed-actions {
+.feed-row:hover .feed-actions,
+.feed-row:focus-within .feed-actions {
   display: inline-flex;
 }
 
-.feed-row:hover .feed-badge {
+.feed-row:hover .feed-badge,
+.feed-row:focus-within .feed-badge {
   display: none;
 }
 
@@ -266,12 +269,19 @@ html, body {
 .list-controls {
   display: flex;
   flex-direction: column;
-  gap: 8px;
+  gap: 6px;
+}
+
+.search-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
 }
 
 .search-input {
-  width: 100%;
-  padding: 7px 10px;
+  flex: 1;
+  min-width: 0;
+  padding: 6px 10px;
   border-radius: var(--radius-sm);
   border: 1px solid var(--border-color);
   background: var(--bg-app);
@@ -282,6 +292,12 @@ html, body {
 .search-input:focus {
   border-color: var(--accent);
   background: var(--bg-surface);
+}
+
+.filter-btn {
+  flex-shrink: 0;
+  gap: 4px;
+  padding: 5px 8px;
 }
 
 .filter-pills {
@@ -308,9 +324,39 @@ html, body {
   font-weight: 600;
 }
 
+.filter-subbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.time-select {
+  flex: 1;
+  min-width: 0;
+  padding: 4px 8px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-color);
+  background: var(--bg-app);
+  color: var(--text-secondary);
+  font-size: 12px;
+  outline: none;
+  cursor: pointer;
+}
+
+.time-select:focus {
+  border-color: var(--accent);
+}
+
+.sort-btn {
+  color: var(--text-secondary);
+  flex-shrink: 0;
+}
+
 .article-list {
   flex: 1;
   overflow-y: auto;
+  scrollbar-width: thin;
   padding: 6px;
   display: flex;
   flex-direction: column;
@@ -323,11 +369,17 @@ html, body {
   background: var(--bg-surface);
   border: 1px solid transparent;
   cursor: pointer;
+  contain: content;
   transition: background 0.12s ease, border-color 0.12s ease;
 }
 
 .article-card:hover {
   border-color: var(--border-strong);
+}
+
+.article-card.is-highlighted {
+  border-left: 3px solid var(--star);
+  background: var(--bg-active);
 }
 
 .article-card.selected {
@@ -408,8 +460,26 @@ html, body {
 }
 
 .load-more-btn {
-  margin: 6px 0 8px;
+  margin: 6px 0 4px;
   width: 100%;
+}
+
+.hidden-notice {
+  margin: 6px 0 8px;
+  padding: 6px 10px;
+  width: 100%;
+  border: 1px dashed var(--border-strong);
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--text-muted);
+  font-size: 12px;
+  text-align: center;
+  cursor: pointer;
+}
+
+.hidden-notice:hover {
+  border-color: var(--accent);
+  color: var(--accent);
 }
 
 .list-empty {
@@ -488,6 +558,7 @@ html, body {
   flex: 1;
   min-height: 0;
   overflow-y: auto;
+  scrollbar-width: thin;
   padding: 32px 40px 64px;
 }
 
@@ -591,7 +662,9 @@ html, body {
 }
 
 .reader-body table {
-  width: 100%;
+  display: block;
+  max-width: 100%;
+  overflow-x: auto;
   border-collapse: collapse;
   margin: 16px 0;
   font-size: 0.92em;
@@ -629,6 +702,10 @@ html, body {
   overflow: hidden;
 }
 
+.modal-card-wide {
+  max-width: 560px;
+}
+
 .modal-header {
   display: flex;
   align-items: center;
@@ -655,6 +732,7 @@ html, body {
   gap: 5px;
   font-size: 13px;
   font-weight: 500;
+  min-width: 0;
 }
 
 .field input, .field select {
@@ -663,6 +741,7 @@ html, body {
   border: 1px solid var(--border-color);
   background: var(--bg-app);
   outline: none;
+  min-width: 0;
 }
 
 .field input:focus, .field select:focus {
@@ -696,6 +775,101 @@ html, body {
   justify-content: flex-end;
   gap: 8px;
   padding-top: 8px;
+}
+
+/* Filter Rules Modal */
+.filter-form {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding-bottom: 12px;
+  border-bottom: 1px solid var(--border-color);
+}
+
+.filter-form-row {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.filter-form-actions {
+  display: flex;
+  justify-content: flex-end;
+}
+
+.filter-rules-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  max-height: 260px;
+  overflow-y: auto;
+  scrollbar-width: thin;
+}
+
+.filter-rules-empty {
+  text-align: center;
+  padding: 20px 10px;
+  color: var(--text-muted);
+  font-size: 12.5px;
+}
+
+.filter-rule-item {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 8px 10px;
+  border-radius: var(--radius-sm);
+  background: var(--bg-subtle);
+  border: 1px solid var(--border-color);
+}
+
+.filter-rule-item.is-disabled {
+  opacity: 0.55;
+}
+
+.filter-rule-info {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.filter-rule-pattern {
+  font-size: 13px;
+  font-weight: 600;
+  font-family: var(--font-mono);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.filter-rule-tags {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+.rule-tag {
+  padding: 1px 6px;
+  border-radius: 4px;
+  font-size: 11px;
+  background: var(--bg-surface);
+  color: var(--text-secondary);
+  border: 1px solid var(--border-color);
+}
+
+.rule-tag-hide {
+  color: var(--danger);
+  background: var(--danger-soft);
+  border-color: transparent;
+}
+
+.rule-tag-highlight,
+.rule-tag-star {
+  color: var(--accent-text);
+  background: var(--accent-soft);
+  border-color: transparent;
 }
 
 @media (max-width: 960px) {

@@ -73,17 +73,32 @@
           <button id="markAllReadBtn" class="btn btn-ghost btn-xs" data-i18n="markAllRead">全部已读</button>
         </div>
         <div class="list-controls">
-          <input
-            id="searchInput"
-            type="search"
-            class="search-input"
-            data-i18n-placeholder="searchPlaceholder"
-            placeholder="搜索文章标题、摘要或作者..."
-          />
+          <div class="search-row">
+            <input
+              id="searchInput"
+              type="search"
+              class="search-input"
+              data-i18n-placeholder="searchPlaceholder"
+              placeholder="搜索文章标题、摘要或作者..."
+            />
+            <button id="filterRulesBtn" class="btn btn-xs filter-btn" data-i18n-title="filterRules" title="过滤规则">
+              <span data-i18n="filterRules">过滤规则</span>
+              <span id="filterRuleCount" class="badge badge-accent" hidden>0</span>
+            </button>
+          </div>
           <div class="filter-pills">
             <button class="pill active" data-filter="all" data-i18n="filterAll">全部</button>
             <button class="pill" data-filter="unread" data-i18n="filterUnread">未读</button>
             <button class="pill" data-filter="starred" data-i18n="filterStarred">收藏</button>
+          </div>
+          <div class="filter-subbar">
+            <select id="timeFilterSelect" class="time-select" aria-label="Time Filter">
+              <option value="all" data-i18n="timeAll">全部时间</option>
+              <option value="today" data-i18n="timeToday">24 小时内</option>
+              <option value="7d" data-i18n="time7d">近 7 天</option>
+              <option value="30d" data-i18n="time30d">近 30 天</option>
+            </select>
+            <button id="sortOrderBtn" class="btn btn-ghost btn-xs sort-btn" data-i18n-title="sortNewest" title="最新优先"><span id="sortOrderIcon">↓</span> <span id="sortOrderLabel" data-i18n="sortNewest">最新优先</span></button>
           </div>
         </div>
       </div>
@@ -160,6 +175,53 @@
     </div>
   </div>
 
+  <!-- Filter Rules Modal -->
+  <div id="filterModal" class="modal-backdrop" hidden>
+    <div class="modal-card modal-card-wide">
+      <div class="modal-header">
+        <h3 data-i18n="filterRulesTitle">文章过滤规则</h3>
+        <button class="btn btn-ghost btn-icon modal-close" data-close="filterModal">✕</button>
+      </div>
+      <div class="modal-body">
+        <form id="filterRuleForm" class="filter-form">
+          <label class="field">
+            <span data-i18n="filterPatternLabel">关键词或正则（如 广告 或 /促销|推广/i）</span>
+            <input id="filterPatternInput" type="text" required maxlength="200" data-i18n-placeholder="filterPatternPlaceholder" placeholder="输入关键词或 /正则表达式/" />
+          </label>
+          <div class="filter-form-row">
+            <label class="field">
+              <span data-i18n="filterFieldLabel">匹配范围</span>
+              <select id="filterFieldSelect">
+                <option value="all" data-i18n="filterFieldAll">标题 / 摘要 / 作者</option>
+                <option value="title" data-i18n="filterFieldTitle">仅标题</option>
+                <option value="author" data-i18n="filterFieldAuthor">仅作者</option>
+              </select>
+            </label>
+            <label class="field">
+              <span data-i18n="filterScopeLabel">生效订阅源</span>
+              <select id="filterScopeSelect">
+                <option value="" data-i18n="filterScopeAll">全部订阅源</option>
+              </select>
+            </label>
+            <label class="field">
+              <span data-i18n="filterActionLabel">匹配动作</span>
+              <select id="filterActionSelect">
+                <option value="hide" data-i18n="filterActionHide">屏蔽隐藏</option>
+                <option value="markRead" data-i18n="filterActionMarkRead">自动标为已读</option>
+                <option value="star" data-i18n="filterActionStar">自动收藏</option>
+                <option value="highlight" data-i18n="filterActionHighlight">高亮标记</option>
+              </select>
+            </label>
+          </div>
+          <div class="filter-form-actions">
+            <button type="submit" class="btn btn-primary btn-sm" data-i18n="filterAddBtn">添加规则</button>
+          </div>
+        </form>
+        <div id="filterRulesList" class="filter-rules-list"></div>
+      </div>
+    </div>
+  </div>
+
   <!-- Settings Modal -->
   <div id="settingsModal" class="modal-backdrop" hidden>
     <div class="modal-card">
@@ -167,7 +229,7 @@
         <h3 data-i18n="settingsTitle">阅读器设置</h3>
         <button class="btn btn-ghost btn-icon modal-close" data-close="settingsModal">✕</button>
       </div>
-      <div class="modal-body settings-grid">
+      <div class="modal-body">
         <label class="field">
           <span data-i18n="languageLabel">界面语言</span>
           <select id="settingLang">

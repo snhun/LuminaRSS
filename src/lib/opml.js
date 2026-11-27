@@ -1,7 +1,7 @@
 /**
  * OPML 2.0 Importer and Exporter (pure JS, no DOMParser dependency).
  */
-import { decodeXmlEntities } from './parser.js';
+import { parseAttributes, stripXmlComments } from './parser.js';
 
 function escapeXml(str) {
   return String(str || '')
@@ -12,25 +12,16 @@ function escapeXml(str) {
     .replace(/'/g, '&apos;');
 }
 
-function parseOutlineAttrs(attrStr) {
-  const attrs = {};
-  const re = /([a-zA-Z0-9_:-]+)\s*=\s*(?:"([^"]*)"|'([^']*)')/g;
-  let m;
-  while ((m = re.exec(attrStr)) !== null) {
-    attrs[m[1].toLowerCase()] = decodeXmlEntities(m[2] ?? m[3] ?? '');
-  }
-  return attrs;
-}
-
 export function parseOpml(xmlText, defaultFolder = '默认分组') {
   if (!xmlText || typeof xmlText !== 'string') return [];
+  const cleaned = stripXmlComments(xmlText.replace(/^\uFEFF/, ''));
   const results = [];
   const seen = new Set();
 
   const tokenRe = /<(\/?)outline\b([^>]*?)(\/?)>/gi;
   const folderStack = [];
   let m;
-  while ((m = tokenRe.exec(xmlText)) !== null) {
+  while ((m = tokenRe.exec(cleaned)) !== null) {
     const isClose = m[1] === '/';
     const attrStr = m[2] || '';
     const isSelfClosing = m[3] === '/';
@@ -40,13 +31,14 @@ export function parseOpml(xmlText, defaultFolder = '默认分组') {
       continue;
     }
 
-    const attrs = parseOutlineAttrs(attrStr);
+    const attrs = parseAttributes(attrStr);
     const xmlUrl = (attrs.xmlurl || '').trim();
     const title = (attrs.title || attrs.text || '').trim();
 
     if (xmlUrl) {
-      if (!seen.has(xmlUrl)) {
-        seen.add(xmlUrl);
+      const normalizedKey = xmlUrl.toLowerCase();
+      if (/^https?:\/\//i.test(xmlUrl) && !seen.has(normalizedKey)) {
+        seen.add(normalizedKey);
         results.push({
           url: xmlUrl,
           title: title || xmlUrl,

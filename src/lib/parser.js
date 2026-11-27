@@ -18,21 +18,55 @@ const NAMED_ENTITIES = {
   rsquo: '’',
   ldquo: '“',
   rdquo: '”',
+  laquo: '«',
+  raquo: '»',
   hellip: '…',
+  bull: '•',
+  middot: '·',
   copy: '©',
+  reg: '®',
+  trade: '™',
+  times: '×',
+  divide: '÷',
+  euro: '€',
+  pound: '£',
+  yen: '¥',
 };
+
+const TAG_REGEX_CACHE = new Map();
+const ENTITY_RE = /&(#x[0-9a-fA-F]+|#\d+|[a-zA-Z]+);/g;
+const ATTR_RE = /([a-zA-Z0-9_:-]+)\s*=\s*(?:"([^"]*)"|'([^']*)')/g;
+const CDATA_OR_COMMENT_RE = /<!\[CDATA\[[\s\S]*?\]\]>|<!--[\s\S]*?-->/g;
+const CDATA_SPLIT_RE = /(<!\[CDATA\[[\s\S]*?\]\]>)/g;
+const FEED_MIME_TYPES = new Set([
+  'application/rss+xml',
+  'application/atom+xml',
+  'application/feed+json',
+]);
+// Hard ceiling on items materialised per fetch. Keeps a pathological feed (tens of
+// thousands of entries, each with a body) from blowing the worker's memory budget;
+// `maxArticlesPerFeed` never exceeds 500 in the UI, so 1000 is always enough.
+export const MAX_ITEMS_PER_FEED = 1000;
 
 export function decodeXmlEntities(str) {
   if (!str) return '';
-  return String(str).replace(/&(#x[0-9a-fA-F]+|#\d+|[a-zA-Z]+);/g, (match, code) => {
+  const s = String(str);
+  if (!s.includes('&')) return s;
+  return s.replace(ENTITY_RE, (match, code) => {
     if (code[0] === '#') {
       const isHex = code[1] === 'x' || code[1] === 'X';
       const num = parseInt(code.slice(isHex ? 2 : 1), isHex ? 16 : 10);
-      return Number.isFinite(num) && num >= 0 && num <= 0x10ffff
-        ? String.fromCodePoint(num)
-        : match;
+      if (
+        Number.isFinite(num)
+        && num > 0
+        && num <= 0x10ffff
+        && (num < 0xd800 || num > 0xdfff)
+      ) {
+        return String.fromCodePoint(num);
+      }
+      return match;
     }
-    return NAMED_ENTITIES[code] ?? match;
+    return NAMED_ENTITIES[code] ?? NAMED_ENTITIES[code.toLowerCase()] ?? match;
   });
 }
 
@@ -46,35 +80,55 @@ function escapePlainText(str) {
 function stripCdata(raw) {
   if (!raw) return '';
   const trimmed = raw.trim();
-  if (trimmed.includes('<![CDATA[')) {
-    return trimmed.replace(/<!\[CDATA\[([\s\S]*?)\]\]>/g, '$1').trim();
+  if (!trimmed.includes('<![CDATA[')) {
+    return decodeXmlEntities(trimmed);
   }
-  return decodeXmlEntities(trimmed);
+  return trimmed
+    .split(CDATA_SPLIT_RE)
+    .map((part) => {
+      if (part.startsWith('<![CDATA[') && part.endsWith(']]>')) {
+        return part.slice(9, -3);
+      }
+      return decodeXmlEntities(part);
+    })
+    .join('')
+    .trim();
 }
 
-function stripXmlComments(xml) {
-  return xml.replace(/<!\[CDATA\[[\s\S]*?\]\]>|<!--[\s\S]*?-->/g, (m) =>
+export function stripXmlComments(xml) {
+  if (!xml || !xml.includes('<!--')) return xml || '';
+  return xml.replace(CDATA_OR_COMMENT_RE, (m) =>
     m.startsWith('<![CDATA[') ? m : ''
   );
 }
 
-function parseAttributes(attrStr) {
+export function parseAttributes(attrStr) {
   const attrs = {};
   if (!attrStr) return attrs;
-  const re = /([a-zA-Z0-9_:-]+)\s*=\s*(?:"([^"]*)"|'([^']*)')/g;
+  ATTR_RE.lastIndex = 0;
   let m;
-  while ((m = re.exec(attrStr)) !== null) {
+  while ((m = ATTR_RE.exec(attrStr)) !== null) {
     attrs[m[1].toLowerCase()] = decodeXmlEntities(m[2] ?? m[3] ?? '');
   }
   return attrs;
 }
 
+function getTagRegex(tagName) {
+  let re = TAG_REGEX_CACHE.get(tagName);
+  if (!re) {
+    const escaped = tagName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    re = new RegExp(
+      `<${escaped}(?:\\s+([^>]*?))?(?:\\/>|>([\\s\\S]*?)<\\/${escaped}\\s*>)`,
+      'gi'
+    );
+    TAG_REGEX_CACHE.set(tagName, re);
+  }
+  re.lastIndex = 0;
+  return re;
+}
+
 function extractTags(xml, tagName) {
-  const escaped = tagName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-  const re = new RegExp(
-    `<${escaped}(?:\\s+([^>]*?))?(?:\\/>|>([\\s\\S]*?)<\\/${escaped}\\s*>)`,
-    'gi'
-  );
+  const re = getTagRegex(tagName);
   const results = [];
   let m;
   while ((m = re.exec(xml)) !== null) {
@@ -134,7 +188,8 @@ function buildItemId(feedUrl, guid, link, title, publishedAt, index) {
 
 function extractImageFromHtml(html) {
   if (!html) return '';
-  const m = html.match(/<img[^>]+src=["']([^"']+)["']/i);
+  const m = html.match(/<img\b[^>]*?(?:^|[\s/])src\s*=\s*["']([^"']+)["']/i)
+    || html.match(/<img\b[^>]*?\bdata-src\s*=\s*["']([^"']+)["']/i);
   return m ? decodeXmlEntities(m[1]) : '';
 }
 
@@ -145,37 +200,37 @@ export function discoverFeedsFromHtml(html, baseUrl) {
   if (!html || typeof html !== 'string') return [];
   const headMatch = html.match(/<head\b[^>]*>([\s\S]*?)<\/head>/i);
   const scope = headMatch ? headMatch[1] : html.slice(0, 32_768);
-  const links = [];
   const linkRe = /<link\b([^>]*?)\/?>/gi;
-  let lm;
-  while ((lm = linkRe.exec(scope)) !== null) {
-    links.push({ attrs: parseAttributes(lm[1] || '') });
-  }
-  const feedTypes = new Set([
-    'application/rss+xml',
-    'application/atom+xml',
-    'application/feed+json',
-  ]);
   const seen = new Set();
   const found = [];
 
-  for (const link of links) {
-    const rel = (link.attrs.rel || '').toLowerCase().split(/\s+/);
-    const type = (link.attrs.type || '').toLowerCase().split(';')[0].trim();
-    if (!rel.includes('alternate') || !feedTypes.has(type) || !link.attrs.href) continue;
-    const abs = resolveUrl(link.attrs.href, baseUrl);
+  let lm;
+  while ((lm = linkRe.exec(scope)) !== null) {
+    const attrs = parseAttributes(lm[1] || '');
+    const rel = (attrs.rel || '').toLowerCase().split(/\s+/);
+    const type = (attrs.type || '').toLowerCase().split(';')[0].trim();
+    if (!rel.includes('alternate') || !FEED_MIME_TYPES.has(type) || !attrs.href) continue;
+    const abs = resolveUrl(attrs.href, baseUrl);
     if (!/^https?:\/\//i.test(abs) || seen.has(abs)) continue;
     seen.add(abs);
-    found.push({ url: abs, title: link.attrs.title || '', type });
+    found.push({ url: abs, title: attrs.title || '', type });
   }
   return found;
 }
 
-function parseJsonFeed(text, feedUrl) {
+function parseJsonFeed(text, feedUrl, maxItems) {
   const data = JSON.parse(text);
+  if (
+    !data
+    || typeof data !== 'object'
+    || Array.isArray(data)
+    || (!Array.isArray(data.items) && !String(data.version || '').toLowerCase().includes('jsonfeed'))
+  ) {
+    throw new Error('Invalid JSON Feed');
+  }
   const siteUrl = resolveUrl(data.home_page_url || '', feedUrl);
   const feedTitle = (data.title || siteUrl || feedUrl).trim();
-  const items = Array.isArray(data.items) ? data.items : [];
+  const items = Array.isArray(data.items) ? data.items.slice(0, maxItems) : [];
 
   return {
     title: feedTitle,
@@ -186,9 +241,11 @@ function parseJsonFeed(text, feedUrl) {
       const link = resolveUrl(item.url || item.external_url || '', siteUrl || feedUrl);
       const content = item.content_html
         || (item.content_text ? `<p>${escapePlainText(item.content_text)}</p>` : '')
-        || item.summary
-        || '';
-      const author = item.author?.name || item.authors?.[0]?.name || '';
+        || (item.summary ? `<p>${escapePlainText(item.summary)}</p>` : '');
+      const author = item.author?.name
+        || (Array.isArray(item.authors)
+          ? item.authors.map((a) => a?.name).filter(Boolean).join(', ')
+          : '');
       const publishedAt = parseDateMs(item.date_published || item.date_modified);
       return {
         id: buildItemId(feedUrl, item.id, link, item.title, publishedAt, idx),
@@ -210,12 +267,16 @@ function formatAtomContent(tag) {
   if (type === 'text') {
     return `<p>${escapePlainText(tag.text.trim())}</p>`;
   }
+  if (type === 'xhtml') {
+    return tag.inner.trim();
+  }
   return tag.text.trim();
 }
 
-function parseAtom(xml, feedUrl) {
+function parseAtom(xml, feedUrl, maxItems) {
   const cleaned = stripXmlComments(xml);
-  const headerXml = cleaned.replace(/<entry\b[\s\S]*?<\/entry>/gi, '');
+  const firstEntryIdx = cleaned.search(/<entry\b/i);
+  const headerXml = firstEntryIdx >= 0 ? cleaned.slice(0, firstEntryIdx) : cleaned;
   const feedTitle = firstTagText(headerXml, ['title']) || feedUrl;
   const description = firstTagText(headerXml, ['subtitle', 'tagline']);
 
@@ -228,7 +289,7 @@ function parseAtom(xml, feedUrl) {
   const items = [];
   let m;
   let idx = 0;
-  while ((m = entryRe.exec(cleaned)) !== null) {
+  while (items.length < maxItems && (m = entryRe.exec(cleaned)) !== null) {
     const block = m[1];
     const title = firstTagText(block, ['title']) || 'Untitled';
     const guid = firstTagText(block, ['id']);
@@ -245,7 +306,7 @@ function parseAtom(xml, feedUrl) {
     const publishedAt = parseDateMs(firstTagText(block, ['published', 'updated', 'dc:date']));
 
     const mediaThumb = extractTags(block, 'media:thumbnail')[0]?.attrs?.url
-      || extractTags(block, 'media:content')[0]?.attrs?.url
+      || extractTags(block, 'media:content').find((e) => !e.attrs.type || e.attrs.type.startsWith('image/'))?.attrs?.url
       || '';
 
     items.push({
@@ -263,9 +324,10 @@ function parseAtom(xml, feedUrl) {
   return { title: feedTitle, siteUrl, description, icon, items };
 }
 
-function parseRss(xml, feedUrl) {
+function parseRss(xml, feedUrl, maxItems) {
   const cleaned = stripXmlComments(xml);
-  const headerXml = cleaned.replace(/<item\b[\s\S]*?<\/item>/gi, '');
+  const firstItemIdx = cleaned.search(/<item\b/i);
+  const headerXml = firstItemIdx >= 0 ? cleaned.slice(0, firstItemIdx) : cleaned;
   const feedTitle = firstTagText(headerXml, ['title']) || feedUrl;
   const siteUrl = resolveUrl(firstTagText(headerXml, ['link']), feedUrl);
   const description = firstTagText(headerXml, ['description']);
@@ -277,11 +339,12 @@ function parseRss(xml, feedUrl) {
   const items = [];
   let m;
   let idx = 0;
-  while ((m = itemRe.exec(cleaned)) !== null) {
+  while (items.length < maxItems && (m = itemRe.exec(cleaned)) !== null) {
     const block = m[1];
     const title = firstTagText(block, ['title']) || 'Untitled';
     const guid = firstTagText(block, ['guid']);
-    const link = resolveUrl(firstTagText(block, ['link', 'guid']), siteUrl || feedUrl);
+    const rawLink = firstTagText(block, ['link']) || (/^https?:\/\//i.test(guid) ? guid : '');
+    const link = resolveUrl(rawLink, siteUrl || feedUrl);
     const encoded = firstTagText(block, ['content:encoded']);
     const desc = firstTagText(block, ['description', 'summary', 'itunes:summary', 'media:description']);
     const content = encoded || desc;
@@ -309,19 +372,22 @@ function parseRss(xml, feedUrl) {
   return { title: feedTitle, siteUrl, description, icon, items };
 }
 
-export function parseFeed(rawText, feedUrl = '') {
+export function parseFeed(rawText, feedUrl = '', maxItems = MAX_ITEMS_PER_FEED) {
   if (!rawText || typeof rawText !== 'string') {
     throw new Error('Empty feed content');
   }
+  const limit = Number.isFinite(maxItems) && maxItems > 0
+    ? Math.floor(maxItems)
+    : MAX_ITEMS_PER_FEED;
   const trimmed = rawText.replace(/^\uFEFF/, '').trim();
   if (trimmed.startsWith('{')) {
-    return parseJsonFeed(trimmed, feedUrl);
+    return parseJsonFeed(trimmed, feedUrl, limit);
   }
   if (/<feed[\s>]/i.test(trimmed)) {
-    return parseAtom(trimmed, feedUrl);
+    return parseAtom(trimmed, feedUrl, limit);
   }
   if (/<rss[\s>]|<rdf:RDF[\s>]|<channel[\s>]/i.test(trimmed)) {
-    return parseRss(trimmed, feedUrl);
+    return parseRss(trimmed, feedUrl, limit);
   }
   throw new Error('Unsupported feed format (expected RSS, Atom, or JSON Feed)');
 }

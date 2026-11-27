@@ -4,13 +4,13 @@ import {
   nextTheme,
   getThemeIcon,
   getThemeI18nKey,
-  watchSystemTheme,
   createToast,
   sendMessage,
   openReaderPage,
   detectActiveTabFeeds,
 } from './lib/browser-api.js';
 import { getStorageState } from './lib/storage.js';
+import { compileFilterRules, isArticleHidden } from './lib/filters.js';
 import {
   setLanguage,
   getLanguage,
@@ -38,8 +38,9 @@ const els = {
 };
 
 const showToast = createToast(els.toast, 2400);
-let state = { feeds: [], articles: [], settings: {} };
+let state = { feeds: [], articles: [], settings: {}, filterRules: [] };
 let detectedFeeds = [];
+let reloadPending = null;
 
 function updateThemeButton() {
   const mode = state.settings.theme || 'system';
@@ -53,11 +54,19 @@ function renderAll() {
   updateThemeButton();
 
   const feedMap = new Map(state.feeds.map((f) => [f.id, f]));
-  const unread = state.articles.filter((a) => !a.read);
+  const compiledRules = compileFilterRules(state.filterRules);
+  const topUnread = [];
+  let unreadCount = 0;
+  for (const a of state.articles) {
+    if (!a.read && !isArticleHidden(a, compiledRules)) {
+      unreadCount += 1;
+      if (topUnread.length < 8) topUnread.push(a);
+    }
+  }
 
-  if (unread.length > 0) {
+  if (unreadCount > 0) {
     els.unreadBadge.hidden = false;
-    els.unreadBadge.textContent = unread.length > 99 ? '99+' : String(unread.length);
+    els.unreadBadge.textContent = unreadCount > 99 ? '99+' : String(unreadCount);
   } else {
     els.unreadBadge.hidden = true;
   }
@@ -97,7 +106,6 @@ function renderAll() {
   }
 
   // Render latest unread articles
-  const topUnread = unread.slice(0, 8);
   if (topUnread.length === 0) {
     els.articleList.replaceChildren();
     els.emptyState.hidden = false;
@@ -136,11 +144,22 @@ function renderAll() {
   }
 }
 
-async function reloadState() {
-  state = await getStorageState();
-  setLanguage(state.settings.lang);
-  applyTheme(state.settings.theme);
-  renderAll();
+function reloadState() {
+  if (!reloadPending) {
+    reloadPending = (async () => {
+      try {
+        state = await getStorageState();
+        setLanguage(state.settings.lang);
+        applyTheme(state.settings.theme);
+        renderAll();
+      } catch (err) {
+        console.error('[Lumina RSS]', err);
+      } finally {
+        reloadPending = null;
+      }
+    })();
+  }
+  return reloadPending;
 }
 
 // Event delegation for detected feeds
@@ -158,6 +177,9 @@ els.detectedList.addEventListener('click', async (e) => {
   if (res?.ok) {
     showToast(t('feedAddedSuccess', { title: res.feed.title }));
     await reloadState();
+  } else if (res?.error === 'ALREADY_EXISTS') {
+    showToast(t('feedAlreadyExists'));
+    await reloadState();
   } else {
     btn.disabled = false;
     btn.textContent = t('subscribe');
@@ -169,12 +191,20 @@ els.detectedList.addEventListener('click', async (e) => {
 els.articleList.addEventListener('click', async (e) => {
   const item = e.target.closest('.article-item[data-article-id]');
   if (!item) return;
-  await openReaderPage(`?article=${encodeURIComponent(item.dataset.articleId)}`);
+  try {
+    await openReaderPage(item.dataset.articleId);
+  } catch (_) {
+    // Tab APIs unavailable: still close the popup so the user is not stuck.
+  }
   window.close();
 });
 
 els.openReaderBtn.addEventListener('click', async () => {
-  await openReaderPage();
+  try {
+    await openReaderPage();
+  } catch (_) {
+    // Ignore: the reader may already be open but not focusable.
+  }
   window.close();
 });
 
@@ -201,7 +231,14 @@ els.refreshBtn.addEventListener('click', async () => {
   const res = await sendMessage({ type: 'REFRESH_FEEDS' });
   els.refreshBtn.disabled = false;
   if (res?.ok) {
-    showToast(res.newCount > 0 ? t('refreshComplete', { count: res.newCount }) : t('refreshNoNew'));
+    const failed = res.errors?.length || 0;
+    if (failed > 0 && res.newCount === 0 && failed === state.feeds.length) {
+      showToast(t('feedFetchFailed', { error: res.errors[0].error }));
+    } else if (failed > 0) {
+      showToast(t('refreshPartialError', { count: res.newCount, failed }));
+    } else {
+      showToast(res.newCount > 0 ? t('refreshComplete', { count: res.newCount }) : t('refreshNoNew'));
+    }
     await reloadState();
   } else {
     showToast(t('feedFetchFailed', { error: res?.error || 'Error' }));
@@ -244,19 +281,21 @@ els.starterBtn.addEventListener('click', async () => {
   }
 });
 
-watchSystemTheme(() => state.settings.theme || 'system');
-
 extApi.storage.onChanged.addListener((changes, area) => {
   if (area !== 'local') return;
-  if (changes.feeds || changes.articles || changes.settings) {
+  if (changes.feeds || changes.articles || changes.settings || changes.filterRules) {
     reloadState();
   }
 });
 
 (async () => {
-  const [detected] = await Promise.all([detectActiveTabFeeds(), reloadState()]);
-  if (detected.length > 0) {
-    detectedFeeds = detected;
-    renderAll();
+  try {
+    const [detected] = await Promise.all([detectActiveTabFeeds(), reloadState()]);
+    if (detected.length > 0) {
+      detectedFeeds = detected;
+      renderAll();
+    }
+  } catch (err) {
+    console.error('[Lumina RSS]', err);
   }
 })();

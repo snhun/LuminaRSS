@@ -45,6 +45,32 @@ export const MESSAGES = {
     filterAll: '全部',
     filterUnread: '未读',
     filterStarred: '收藏',
+    timeAll: '全部时间',
+    timeToday: '24 小时内',
+    time7d: '近 7 天',
+    time30d: '近 30 天',
+    sortNewest: '最新优先',
+    sortOldest: '最早优先',
+    filterRules: '过滤规则',
+    filterRulesTitle: '文章过滤规则',
+    filterPatternLabel: '关键词或正则（如 广告 或 /促销|推广/i）',
+    filterPatternPlaceholder: '输入关键词或 /正则表达式/',
+    filterFieldLabel: '匹配范围',
+    filterFieldAll: '标题 / 摘要 / 作者',
+    filterFieldTitle: '仅标题',
+    filterFieldAuthor: '仅作者',
+    filterScopeLabel: '生效订阅源',
+    filterScopeAll: '全部订阅源',
+    filterActionLabel: '匹配动作',
+    filterActionHide: '屏蔽隐藏',
+    filterActionMarkRead: '自动标为已读',
+    filterActionStar: '自动收藏',
+    filterActionHighlight: '高亮标记',
+    filterAddBtn: '添加规则',
+    filterEmptyList: '暂无过滤规则，可在上方添加关键词或正则规则。',
+    filterRuleAdded: '已添加过滤规则',
+    filterRuleDeleted: '已删除过滤规则',
+    filterHiddenNotice: '已按规则隐藏 {n} 篇文章',
     markAllRead: '全部已读',
     markRead: '标为已读',
     markUnread: '标为未读',
@@ -64,6 +90,7 @@ export const MESSAGES = {
     opmlImportSuccess: '成功导入 {count} 个订阅源',
     opmlImportEmpty: '未在 OPML 文件中找到新的订阅源',
     opmlImportError: 'OPML 文件解析失败，请确认文件格式正确',
+    opmlFileTooLarge: 'OPML 文件过大（超过 5MB）',
     settings: '设置',
     settingsTitle: '阅读器设置',
     languageLabel: '界面语言',
@@ -90,6 +117,7 @@ export const MESSAGES = {
     feedAlreadyExists: '该订阅源已在列表中',
     feedFetchFailed: '获取订阅源失败：{error}',
     refreshComplete: '刷新完成，新增 {count} 篇文章',
+    refreshPartialError: '刷新完成，新增 {count} 篇（{failed} 个源失败）',
     refreshNoNew: '已是最新，暂无新文章',
     newArticlesNotifTitle: '流光 RSS 有新内容',
     newArticlesNotifBody: '本次刷新共获取到 {count} 篇新文章',
@@ -98,6 +126,7 @@ export const MESSAGES = {
     hoursAgo: '{n} 小时前',
     daysAgo: '{n} 天前',
     errorInvalidUrl: '请输入有效的 http:// 或 https:// 订阅源链接',
+    genericError: '操作失败，请稍后重试',
     clearReadOld: '清理已读旧文章',
     clearReadDone: '已清理 {count} 篇已读未收藏文章',
   },
@@ -140,6 +169,32 @@ export const MESSAGES = {
     filterAll: 'All',
     filterUnread: 'Unread',
     filterStarred: 'Starred',
+    timeAll: 'Any time',
+    timeToday: 'Last 24h',
+    time7d: 'Last 7 days',
+    time30d: 'Last 30 days',
+    sortNewest: 'Newest first',
+    sortOldest: 'Oldest first',
+    filterRules: 'Filter Rules',
+    filterRulesTitle: 'Article Filter Rules',
+    filterPatternLabel: 'Keyword or Regex (e.g. sponsored or /promo|deal/i)',
+    filterPatternPlaceholder: 'Enter keyword or /regex/',
+    filterFieldLabel: 'Match In',
+    filterFieldAll: 'Title / Summary / Author',
+    filterFieldTitle: 'Title only',
+    filterFieldAuthor: 'Author only',
+    filterScopeLabel: 'Apply To',
+    filterScopeAll: 'All feeds',
+    filterActionLabel: 'Action',
+    filterActionHide: 'Hide',
+    filterActionMarkRead: 'Auto-mark read',
+    filterActionStar: 'Auto-star',
+    filterActionHighlight: 'Highlight',
+    filterAddBtn: 'Add Rule',
+    filterEmptyList: 'No filter rules yet. Add a keyword or regex rule above.',
+    filterRuleAdded: 'Filter rule added',
+    filterRuleDeleted: 'Filter rule deleted',
+    filterHiddenNotice: '{n} article(s) hidden by rules',
     markAllRead: 'Mark All Read',
     markRead: 'Mark Read',
     markUnread: 'Mark Unread',
@@ -159,6 +214,7 @@ export const MESSAGES = {
     opmlImportSuccess: 'Imported {count} new feed(s)',
     opmlImportEmpty: 'No new feeds found in OPML file',
     opmlImportError: 'Failed to parse OPML file. Please check the file format.',
+    opmlFileTooLarge: 'OPML file is too large (>5MB)',
     settings: 'Settings',
     settingsTitle: 'Reader Settings',
     languageLabel: 'Interface Language',
@@ -185,6 +241,7 @@ export const MESSAGES = {
     feedAlreadyExists: 'This feed is already in your list',
     feedFetchFailed: 'Failed to fetch feed: {error}',
     refreshComplete: 'Refreshed: {count} new article(s)',
+    refreshPartialError: 'Refreshed: {count} new ({failed} feed(s) failed)',
     refreshNoNew: 'Up to date — no new articles',
     newArticlesNotifTitle: 'New articles in Lumina RSS',
     newArticlesNotifBody: '{count} new article(s) fetched',
@@ -193,6 +250,7 @@ export const MESSAGES = {
     hoursAgo: '{n}h ago',
     daysAgo: '{n}d ago',
     errorInvalidUrl: 'Please enter a valid http:// or https:// feed URL',
+    genericError: 'Something went wrong. Please try again.',
     clearReadOld: 'Clean up read articles',
     clearReadDone: 'Removed {count} read unstarred article(s)',
   },
@@ -234,6 +292,33 @@ export function applyI18nToDOM(root = document) {
   });
 }
 
+const DATE_FMT_CACHE = new Map();
+const DATETIME_FMT_CACHE = new Map();
+
+function getDateFormatter(locale) {
+  let fmt = DATE_FMT_CACHE.get(locale);
+  if (!fmt) {
+    fmt = new Intl.DateTimeFormat(locale, { year: 'numeric', month: 'short', day: 'numeric' });
+    DATE_FMT_CACHE.set(locale, fmt);
+  }
+  return fmt;
+}
+
+function getDateTimeFormatter(locale) {
+  let fmt = DATETIME_FMT_CACHE.get(locale);
+  if (!fmt) {
+    fmt = new Intl.DateTimeFormat(locale, {
+      year: 'numeric',
+      month: 'short',
+      day: 'numeric',
+      hour: '2-digit',
+      minute: '2-digit',
+    });
+    DATETIME_FMT_CACHE.set(locale, fmt);
+  }
+  return fmt;
+}
+
 export function formatRelativeTime(timestamp) {
   if (!timestamp) return '';
   const diffSec = Math.max(0, Math.floor((Date.now() - timestamp) / 1000));
@@ -245,21 +330,11 @@ export function formatRelativeTime(timestamp) {
   const diffDay = Math.floor(diffHr / 24);
   if (diffDay < 30) return t('daysAgo', { n: diffDay });
   const locale = currentLang === 'zh_CN' ? 'zh-CN' : 'en-US';
-  return new Date(timestamp).toLocaleDateString(locale, {
-    year: 'numeric',
-    month: 'short',
-    day: 'numeric',
-  });
+  return getDateFormatter(locale).format(timestamp);
 }
 
 export function formatFullDateTime(timestamp) {
   if (!timestamp) return '';
   const locale = currentLang === 'zh_CN' ? 'zh-CN' : 'en-US';
-  return new Date(timestamp).toLocaleString(locale, {
-    year: 'numeric',
-    month: 'short',
-    day: 'numeric',
-    hour: '2-digit',
-    minute: '2-digit',
-  });
+  return getDateTimeFormatter(locale).format(timestamp);
 }

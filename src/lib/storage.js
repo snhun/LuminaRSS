@@ -6,9 +6,21 @@
  */
 import { extApi } from './browser-api.js';
 import { DEFAULT_LANG } from './i18n.js';
+import { sanitizeFilterRules, compileFilterRules, isArticleHidden } from './filters.js';
 
 const MAX_BODY_CHARS = 150_000;
+const QUOTA_BODY_CHARS = 40_000;
 const BODY_KEY_PREFIX = 'body:';
+const VALID_THEMES = new Set(['system', 'light', 'dark']);
+const VALID_FONT_SIZES = new Set(['small', 'medium', 'large']);
+
+let writeQueue = Promise.resolve();
+
+function enqueueStorageWrite(fn) {
+  const next = writeQueue.then(fn, fn);
+  writeQueue = next.catch(() => {});
+  return next;
+}
 
 export const DEFAULT_SETTINGS = {
   lang: DEFAULT_LANG, // Default Chinese ('zh_CN'), supports 'en'
@@ -43,25 +55,98 @@ export const STARTER_FEEDS = [
   },
 ];
 
-function capBody(html) {
+export function sanitizeSettings(raw) {
+  const merged = { ...DEFAULT_SETTINGS, ...(raw || {}) };
+  const interval = Number(merged.refreshInterval);
+  const maxArt = Number(merged.maxArticlesPerFeed);
+  return {
+    lang: merged.lang === 'en' ? 'en' : 'zh_CN',
+    theme: VALID_THEMES.has(merged.theme) ? merged.theme : 'system',
+    fontSize: VALID_FONT_SIZES.has(merged.fontSize) ? merged.fontSize : 'medium',
+    refreshInterval: Number.isFinite(interval) && interval >= 5 ? Math.round(interval) : 0,
+    notifyNew: Boolean(merged.notifyNew),
+    autoMarkRead: Boolean(merged.autoMarkRead),
+    maxArticlesPerFeed: Number.isFinite(maxArt)
+      ? Math.max(20, Math.min(500, Math.round(maxArt)))
+      : DEFAULT_SETTINGS.maxArticlesPerFeed,
+  };
+}
+
+function capBody(html, limit = MAX_BODY_CHARS) {
   if (!html) return '';
   const str = String(html);
-  return str.length > MAX_BODY_CHARS ? str.slice(0, MAX_BODY_CHARS) : str;
+  return str.length > limit ? str.slice(0, limit) : str;
 }
 
 function bodyKey(articleId) {
   return `${BODY_KEY_PREFIX}${articleId}`;
 }
 
+function isNonEmptyString(value) {
+  return typeof value === 'string' && value.length > 0;
+}
+
 /**
- * Load lightweight state (feeds, article metadata, settings).
+ * Drop structurally broken rows (legacy or partially written records) so a single bad
+ * entry can never produce `undefined` map keys or a crashing render pass.
+ * Returns the original array untouched when every row is valid (avoids needless copies
+ * that would defeat the WeakMap caches used by the filter engine).
+ */
+function normalizeFeeds(raw) {
+  if (!Array.isArray(raw)) return [];
+  let changed = false;
+  const out = [];
+  for (const feed of raw) {
+    if (!feed || typeof feed !== 'object' || !isNonEmptyString(feed.id) || !isNonEmptyString(feed.url)) {
+      changed = true;
+      continue;
+    }
+    out.push(feed);
+  }
+  return changed ? out : raw;
+}
+
+function normalizeArticles(raw) {
+  if (!Array.isArray(raw)) return [];
+  let changed = false;
+  const out = [];
+  for (const article of raw) {
+    if (
+      !article
+      || typeof article !== 'object'
+      || !isNonEmptyString(article.id)
+      || !isNonEmptyString(article.feedId)
+    ) {
+      changed = true;
+      continue;
+    }
+    out.push(article);
+  }
+  return changed ? out : raw;
+}
+
+/**
+ * Load lightweight state (feeds, article metadata, settings, filterRules).
  */
 export async function getStorageState() {
-  const data = await extApi.storage.local.get(['feeds', 'articles', 'settings']);
+  const data = await extApi.storage.local.get(['feeds', 'articles', 'settings', 'filterRules']);
   return {
-    feeds: Array.isArray(data.feeds) ? data.feeds : [],
-    articles: Array.isArray(data.articles) ? data.articles : [],
-    settings: { ...DEFAULT_SETTINGS, ...(data.settings || {}) },
+    feeds: normalizeFeeds(data.feeds),
+    articles: normalizeArticles(data.articles),
+    settings: sanitizeSettings(data.settings),
+    filterRules: sanitizeFilterRules(data.filterRules),
+  };
+}
+
+/**
+ * Read only the article list plus the rules needed for the unread badge.
+ * Used by the read/star hot path, which must not rewrite feeds or article bodies.
+ */
+export async function getArticlesOnly() {
+  const data = await extApi.storage.local.get(['articles', 'filterRules']);
+  return {
+    articles: normalizeArticles(data.articles),
+    filterRules: sanitizeFilterRules(data.filterRules),
   };
 }
 
@@ -75,11 +160,31 @@ export async function getArticleBody(articleId) {
   return typeof data[key] === 'string' ? data[key] : '';
 }
 
-export async function saveSettings(partial) {
-  const { settings } = await getStorageState();
-  const next = { ...settings, ...partial };
-  await extApi.storage.local.set({ settings: next });
-  return next;
+export function saveSettings(partial) {
+  return enqueueStorageWrite(async () => {
+    // Settings are toggled often (theme / font / language): never pull the article list for this.
+    const data = await extApi.storage.local.get('settings');
+    const next = sanitizeSettings({ ...sanitizeSettings(data.settings), ...partial });
+    await extApi.storage.local.set({ settings: next });
+    return next;
+  });
+}
+
+export function saveFilterRules(rules) {
+  return enqueueStorageWrite(async () => {
+    const cleaned = sanitizeFilterRules(rules);
+    await extApi.storage.local.set({ filterRules: cleaned });
+    return cleaned;
+  });
+}
+
+/**
+ * Persist feed metadata only (avoids rewriting the full articles array when articles did not change).
+ */
+export function saveFeedsOnly(feeds) {
+  return enqueueStorageWrite(async () => {
+    await extApi.storage.local.set({ feeds });
+  });
 }
 
 async function getAllStorageKeys() {
@@ -105,53 +210,108 @@ async function pruneOrphanBodies(articles) {
   return stale.length;
 }
 
-/**
- * Persist feeds, article metadata, and optional newly fetched body entries (`{ [articleId]: html }`).
- * Automatically recovers from QuotaExceededError by pruning oldest read unstarred articles.
- */
-export async function saveFeedsAndArticles(feeds, articles, newBodies = null, prune = false) {
+function buildPayload(feeds, articles, newBodies, bodyLimit = MAX_BODY_CHARS) {
   const payload = { feeds, articles };
   if (newBodies && typeof newBodies === 'object') {
+    const keptIds = new Set(articles.map((a) => a.id));
     for (const [id, html] of Object.entries(newBodies)) {
-      if (html) payload[bodyKey(id)] = capBody(html);
-    }
-  }
-
-  try {
-    await extApi.storage.local.set(payload);
-  } catch (err) {
-    if (!/quota/i.test(String(err?.message || err))) throw err;
-    // Quota recovery: drop read unstarred articles first, then retry
-    const trimmedArticles = articles.filter((a) => !a.read || a.starred);
-    await pruneOrphanBodies(trimmedArticles);
-    const retryPayload = { feeds, articles: trimmedArticles };
-    if (newBodies && typeof newBodies === 'object') {
-      const keptIds = new Set(trimmedArticles.map((a) => a.id));
-      for (const [id, html] of Object.entries(newBodies)) {
-        if (keptIds.has(id) && html) retryPayload[bodyKey(id)] = capBody(html);
+      if (keptIds.has(id) && html) {
+        payload[bodyKey(id)] = capBody(html, bodyLimit);
       }
     }
-    await extApi.storage.local.set(retryPayload);
-    articles = trimmedArticles;
   }
-
-  if (prune) {
-    await pruneOrphanBodies(articles);
-  }
-  await updateUnreadBadge(articles);
+  return payload;
 }
 
-export async function updateUnreadBadge(articlesArg = null) {
+/**
+ * Persist feeds, article metadata, and optional newly fetched body entries (`{ [articleId]: html }`).
+ * Serialized and automatically recovers from QuotaExceededError in progressive stages.
+ */
+export function saveFeedsAndArticles(feeds, articles, newBodies = null, prune = false, filterRules = null) {
+  return enqueueStorageWrite(async () => {
+    let savedArticles = articles;
+    let prunedAlready = false;
+
+    try {
+      await extApi.storage.local.set(buildPayload(feeds, savedArticles, newBodies, MAX_BODY_CHARS));
+    } catch (err) {
+      if (!/quota/i.test(String(err?.message || err))) throw err;
+
+      // Stage 1: drop read unstarred articles + prune orphan bodies + tighter body cap
+      savedArticles = articles.filter((a) => !a.read || a.starred);
+      await pruneOrphanBodies(savedArticles);
+      prunedAlready = true;
+
+      try {
+        await extApi.storage.local.set(buildPayload(feeds, savedArticles, newBodies, QUOTA_BODY_CHARS));
+      } catch (err2) {
+        if (!/quota/i.test(String(err2?.message || err2))) throw err2;
+
+        // Stage 2: keep all starred + newest half of unread unstarred, skip new bodies
+        const starred = savedArticles.filter((a) => a.starred);
+        const unread = savedArticles.filter((a) => !a.starred);
+        savedArticles = [...starred, ...unread.slice(0, Math.max(20, Math.floor(unread.length / 2)))]
+          .sort((a, b) => (b.publishedAt || 0) - (a.publishedAt || 0));
+        await pruneOrphanBodies(savedArticles);
+        await extApi.storage.local.set({ feeds, articles: savedArticles });
+      }
+    }
+
+    if (prune && !prunedAlready) {
+      await pruneOrphanBodies(savedArticles);
+    }
+    await updateUnreadBadge(savedArticles, filterRules);
+    return savedArticles;
+  });
+}
+
+let lastBadgeText = null;
+
+export async function updateUnreadBadge(articlesArg = null, filterRulesArg = null) {
   try {
-    const articles = articlesArg || (await getStorageState()).articles;
-    const unread = articles.reduce((sum, a) => sum + (a.read ? 0 : 1), 0);
+    let articles = articlesArg;
+    let filterRules = filterRulesArg;
+    if (!articles || !filterRules) {
+      const state = await getStorageState();
+      if (!articles) articles = state.articles;
+      if (!filterRules) filterRules = state.filterRules;
+    }
+    const compiled = compileFilterRules(filterRules);
+    let unread = 0;
+    for (const a of articles) {
+      if (!a.read && !isArticleHidden(a, compiled)) unread += 1;
+    }
     const text = unread > 999 ? '999+' : unread > 0 ? String(unread) : '';
+    if (text === lastBadgeText) return;
     await extApi.action.setBadgeText({ text });
-    await extApi.action.setBadgeBackgroundColor({ color: '#EA580C' });
-    await extApi.action.setBadgeTextColor?.({ color: '#FFFFFF' });
+    lastBadgeText = text;
+    if (text) {
+      await extApi.action.setBadgeBackgroundColor({ color: '#EA580C' });
+      await extApi.action.setBadgeTextColor?.({ color: '#FFFFFF' });
+    }
   } catch (_) {
     // Ignore badge errors in restricted environments
   }
+}
+
+/**
+ * Persist only the article array (read/star toggles). Keeps the write payload small and
+ * folds the quota-recovery path down to the one key that can actually overflow.
+ */
+export function saveArticlesOnly(articles, filterRules = null) {
+  return enqueueStorageWrite(async () => {
+    let saved = articles;
+    try {
+      await extApi.storage.local.set({ articles: saved });
+    } catch (err) {
+      if (!/quota/i.test(String(err?.message || err))) throw err;
+      saved = saved.filter((a) => !a.read || a.starred);
+      await pruneOrphanBodies(saved);
+      await extApi.storage.local.set({ articles: saved });
+    }
+    await updateUnreadBadge(saved, filterRules);
+    return saved;
+  });
 }
 
 export function makeFeedId(url) {
@@ -168,7 +328,10 @@ export function getFaviconUrl(siteUrl, feedUrl, explicitIcon) {
   const target = siteUrl || feedUrl;
   try {
     const u = new URL(target);
-    return `${u.origin}/favicon.ico`;
+    if (u.protocol === 'http:' || u.protocol === 'https:') {
+      return `${u.origin}/favicon.ico`;
+    }
+    return '';
   } catch (_) {
     return '';
   }
