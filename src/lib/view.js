@@ -1,0 +1,172 @@
+/**
+ * Pure derivations behind the reader UI: which articles are visible, how they are
+ * counted, and the change signatures that decide whether a render can be skipped.
+ *
+ * Deliberately DOM-free so the rules that drive the UI (filtering semantics, badge
+ * counts, "did anything I paint actually change?") are unit-tested directly instead
+ * of through a browser.
+ */
+import {
+  isArticleHidden,
+  isArticleHighlighted,
+  getTimeRangeCutoff,
+  getArticleSearchText,
+} from './filters.js';
+
+/** Articles rendered per page before the "load more" button appears. */
+export const PAGE_SIZE = 100;
+
+// Signatures are compared by string equality; a control character keeps field
+// boundaries unambiguous (titles legitimately contain spaces, pipes and newlines).
+const SIGNATURE_SEP = '\u0001';
+
+/** Feed id addressed by a `feed:<id>` view, or null for the global views. */
+export function viewFeedId(view) {
+  return typeof view === 'string' && view.startsWith('feed:') ? view.slice(5) : null;
+}
+
+function isInScope(article, ui, feedId) {
+  if (ui.view === 'unread' && article.read) return false;
+  if (ui.view === 'starred' && !article.starred) return false;
+  if (feedId && article.feedId !== feedId) return false;
+  if (ui.filter === 'unread' && article.read) return false;
+  if (ui.filter === 'starred' && !article.starred) return false;
+  return true;
+}
+
+/**
+ * Apply view / filter / time-range / search to the article list (newest first,
+ * reversed for `oldest`), and report how many rows filter rules suppressed.
+ *
+ * @param {Array<object>} articles article metadata, already newest-first
+ * @param {{view:string, filter:string, timeRange:string, sortOrder:string, search:string}} ui
+ * @param {object|null} compiledRules result of compileFilterRules()
+ * @param {number} [now] injectable clock, for deterministic tests
+ */
+export function selectArticles(articles, ui, compiledRules, now = Date.now()) {
+  const query = (ui.search || '').trim().toLowerCase();
+  const feedId = viewFeedId(ui.view);
+  const cutoff = getTimeRangeCutoff(ui.timeRange, now);
+  const items = [];
+  let hiddenCount = 0;
+
+  for (const article of articles) {
+    if (!isInScope(article, ui, feedId)) continue;
+    if (cutoff > 0 && (article.publishedAt || 0) < cutoff) continue;
+    // Counted before the text search so the "hidden by rules" hint stays stable
+    // while the user types.
+    if (isArticleHidden(article, compiledRules)) {
+      hiddenCount += 1;
+      continue;
+    }
+    if (query && !getArticleSearchText(article).includes(query)) continue;
+    items.push(article);
+  }
+
+  if (ui.sortOrder === 'oldest') items.reverse();
+  return { items, hiddenCount };
+}
+
+/** Sidebar counters, computed over every article that filter rules do not hide. */
+export function countArticles(articles, compiledRules) {
+  let visibleTotal = 0;
+  let unreadCount = 0;
+  let starredCount = 0;
+  const unreadByFeed = new Map();
+
+  for (const article of articles) {
+    if (isArticleHidden(article, compiledRules)) continue;
+    visibleTotal += 1;
+    if (!article.read) {
+      unreadCount += 1;
+      unreadByFeed.set(article.feedId, (unreadByFeed.get(article.feedId) || 0) + 1);
+    }
+    if (article.starred) starredCount += 1;
+  }
+  return { visibleTotal, unreadCount, starredCount, unreadByFeed };
+}
+
+/**
+ * Unread counter plus the newest `limit` unread rows, for the popup preview.
+ * Shares the hidden-rule handling with `countArticles` so badge and popup agree.
+ */
+export function collectUnread(articles, compiledRules, limit = 8) {
+  const top = [];
+  let unreadCount = 0;
+  for (const article of articles) {
+    if (article.read || isArticleHidden(article, compiledRules)) continue;
+    unreadCount += 1;
+    if (top.length < limit) top.push(article);
+  }
+  return { unreadCount, top };
+}
+
+/** Query state whose change means "this is a different list" (scroll resets). */
+export function listContextKey(ui) {
+  return [ui.view, ui.filter, ui.timeRange, ui.sortOrder, ui.search].join(SIGNATURE_SEP);
+}
+
+/** Everything a feed row paints; an unchanged key means the DOM can be kept as-is. */
+export function buildFeedSignature(feeds, lang) {
+  const parts = [lang];
+  for (const feed of feeds) {
+    parts.push(feed.id, feed.title || '', feed.folder || '', feed.icon || '', feed.lastError || '');
+  }
+  return parts.join(SIGNATURE_SEP);
+}
+
+/** Ids of the visible articles matched by a `highlight` rule. */
+export function highlightIdsFor(visible, compiledRules) {
+  const ids = new Set();
+  if (!compiledRules || !compiledRules.hasHighlight) return ids;
+  for (const article of visible) {
+    if (isArticleHighlighted(article, compiledRules)) ids.add(article.id);
+  }
+  return ids;
+}
+
+/**
+ * Everything the rendered cards paint. Any change forces a re-render; an unchanged
+ * signature lets the caller skip DOM work entirely (keeping scroll and focus).
+ *
+ * @param {object} input
+ * @param {string} input.lang current UI language
+ * @param {object} input.ui reader query state
+ * @param {Array<object>} input.visible cards that would be rendered
+ * @param {Set<string>} input.highlightIds ids matched by highlight rules
+ * @param {number} input.total total matches (drives the "load more" button)
+ * @param {number} input.hiddenCount rows suppressed by filter rules
+ * @param {string|null} input.selectedId currently selected article
+ * @param {(feedId: string) => string} input.feedTitleOf feed title lookup
+ */
+export function buildListSignature({
+  lang,
+  ui,
+  visible,
+  highlightIds,
+  total,
+  hiddenCount,
+  selectedId,
+  feedTitleOf,
+}) {
+  const parts = [
+    lang,
+    listContextKey(ui),
+    String(ui.visibleLimit),
+    String(total),
+    String(hiddenCount),
+    selectedId || '',
+  ];
+  for (const article of visible) {
+    parts.push(
+      article.id,
+      article.read ? '1' : '0',
+      article.starred ? '1' : '0',
+      article.title || '',
+      article.excerpt || '',
+      feedTitleOf(article.feedId) || '',
+      highlightIds.has(article.id) ? '1' : '0'
+    );
+  }
+  return parts.join(SIGNATURE_SEP);
+}

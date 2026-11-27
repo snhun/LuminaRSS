@@ -39,6 +39,7 @@ function crc32(buf) {
 function collectFiles(dir, baseDir = dir) {
   const entries = [];
   for (const name of fs.readdirSync(dir).sort()) {
+    if (name.startsWith('.')) continue; // editor/OS droppings (.DS_Store, .swp, ...)
     const full = path.join(dir, name);
     const stat = fs.statSync(full);
     if (stat.isDirectory()) {
@@ -124,6 +125,102 @@ function zipDirectory(sourceDir, outZipPath) {
   fs.writeFileSync(outZipPath, Buffer.concat([...localParts, centralBuf, eocd]));
 }
 
+/**
+ * Collect every file path a manifest points at (icons, popup, background entry,
+ * default locale). `__MSG_*` placeholders are not paths, so they are ignored.
+ */
+function collectManifestRefs(manifest) {
+  const refs = new Set();
+  const add = (value) => {
+    if (typeof value === 'string' && value && !value.startsWith('__MSG_')) refs.add(value);
+  };
+  const addIconMap = (value) => {
+    if (typeof value === 'string') {
+      add(value);
+    } else if (value && typeof value === 'object') {
+      for (const icon of Object.values(value)) add(icon);
+    }
+  };
+
+  addIconMap(manifest.icons);
+  if (manifest.action) {
+    add(manifest.action.default_popup);
+    addIconMap(manifest.action.default_icon);
+  }
+  if (manifest.background) {
+    add(manifest.background.service_worker);
+    add(manifest.background.page);
+    if (Array.isArray(manifest.background.scripts)) {
+      for (const script of manifest.background.scripts) add(script);
+    }
+  }
+  if (manifest.default_locale) add(`_locales/${manifest.default_locale}/messages.json`);
+  return [...refs];
+}
+
+/**
+ * Fail the build when a manifest points at a file that is not in the package.
+ * Shipping a bundle with a missing icon or background entry is silently broken
+ * in the browser, so this is cheaper to catch here than after publishing.
+ */
+export function validateManifest(manifest, outDir) {
+  const missing = collectManifestRefs(manifest).filter((rel) => !fs.existsSync(path.join(outDir, rel)));
+  if (missing.length > 0) {
+    throw new Error(`manifest references missing file(s): ${missing.join(', ')}`);
+  }
+  return true;
+}
+
+/**
+ * Fail the build when an HTML page references a local asset that is not packaged.
+ */
+export function validateHtmlAssets(dir) {
+  const problems = [];
+  for (const page of fs.readdirSync(dir).filter((name) => name.endsWith('.html'))) {
+    const html = fs.readFileSync(path.join(dir, page), 'utf8');
+    const refs = [...html.matchAll(/\b(?:src|href)="([^"]+)"/g)].map((m) => m[1]);
+    for (const ref of refs) {
+      if (/^(?:[a-z]+:|#|\/\/)/i.test(ref)) continue;
+      const clean = ref.split(/[?#]/)[0];
+      if (!clean) continue;
+      if (!fs.existsSync(path.join(dir, clean))) problems.push(`${page} -> ${ref}`);
+    }
+  }
+  if (problems.length > 0) {
+    throw new Error(`HTML references missing asset(s): ${problems.join(', ')}`);
+  }
+  return true;
+}
+
+/**
+ * Fail the build when a packaged module imports a relative file that is not in the
+ * package (a renamed/removed module otherwise only shows up as a blank extension page).
+ */
+export function validateModuleImports(dir) {
+  const problems = [];
+  const walk = (current) => {
+    for (const name of fs.readdirSync(current).sort()) {
+      const full = path.join(current, name);
+      if (fs.statSync(full).isDirectory()) {
+        walk(full);
+        continue;
+      }
+      if (!name.endsWith('.js') && !name.endsWith('.mjs')) continue;
+      const code = fs.readFileSync(full, 'utf8');
+      for (const match of code.matchAll(/(?:\bimport|\bexport)\b[^'"]*\bfrom\s*['"](\.[^'"]+)['"]/g)) {
+        if (!fs.existsSync(path.resolve(path.dirname(full), match[1]))) {
+          problems.push(`${path.relative(dir, full)} -> ${match[1]}`);
+        }
+      }
+    }
+  };
+  walk(dir);
+  if (problems.length > 0) {
+    throw new Error(`module imports missing file(s): ${problems.join(', ')}`);
+  }
+  return true;
+}
+
 function parseVersionArg(argv) {
   let version = '1.0.0';
   for (let i = 0; i < argv.length; i++) {
@@ -160,6 +257,11 @@ export function buildAll(version = '1.0.0') {
     const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
     manifest.version = version;
     fs.writeFileSync(path.join(outDir, 'manifest.json'), `${JSON.stringify(manifest, null, 2)}\n`, 'utf8');
+
+    // Fail fast on dangling references instead of shipping a broken package.
+    validateManifest(manifest, outDir);
+    validateHtmlAssets(outDir);
+    validateModuleImports(outDir);
 
     const zipName = `lumina-rss-reader-${target.name}-v${version}.zip`;
     const zipPath = path.join(DIST_DIR, zipName);

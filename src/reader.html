@@ -147,10 +147,10 @@
 
   <!-- Add / Edit Feed Modal -->
   <div id="feedModal" class="modal-backdrop" hidden>
-    <div class="modal-card">
+    <div class="modal-card" role="dialog" aria-modal="true" aria-labelledby="feedModalTitle">
       <div class="modal-header">
         <h3 id="feedModalTitle" data-i18n="addFeedTitle">添加 RSS / Atom 订阅源</h3>
-        <button class="btn btn-ghost btn-icon modal-close" data-close="feedModal">✕</button>
+        <button class="btn btn-ghost btn-icon modal-close" data-close="feedModal" data-i18n-title="close">✕</button>
       </div>
       <form id="feedForm" class="modal-body">
         <input type="hidden" id="editFeedId" />
@@ -177,10 +177,10 @@
 
   <!-- Filter Rules Modal -->
   <div id="filterModal" class="modal-backdrop" hidden>
-    <div class="modal-card modal-card-wide">
+    <div class="modal-card modal-card-wide" role="dialog" aria-modal="true" aria-labelledby="filterModalTitle">
       <div class="modal-header">
-        <h3 data-i18n="filterRulesTitle">文章过滤规则</h3>
-        <button class="btn btn-ghost btn-icon modal-close" data-close="filterModal">✕</button>
+        <h3 id="filterModalTitle" data-i18n="filterRulesTitle">文章过滤规则</h3>
+        <button class="btn btn-ghost btn-icon modal-close" data-close="filterModal" data-i18n-title="close">✕</button>
       </div>
       <div class="modal-body">
         <form id="filterRuleForm" class="filter-form">
@@ -224,10 +224,10 @@
 
   <!-- Settings Modal -->
   <div id="settingsModal" class="modal-backdrop" hidden>
-    <div class="modal-card">
+    <div class="modal-card" role="dialog" aria-modal="true" aria-labelledby="settingsModalTitle">
       <div class="modal-header">
-        <h3 data-i18n="settingsTitle">阅读器设置</h3>
-        <button class="btn btn-ghost btn-icon modal-close" data-close="settingsModal">✕</button>
+        <h3 id="settingsModalTitle" data-i18n="settingsTitle">阅读器设置</h3>
+        <button class="btn btn-ghost btn-icon modal-close" data-close="settingsModal" data-i18n-title="close">✕</button>
       </div>
       <div class="modal-body">
         <label class="field">
@@ -297,7 +297,7 @@
     </div>
   </div>
 
-  <div id="toast" class="toast"></div>
+  <div id="toast" class="toast" role="status" aria-live="polite"></div>
   <script type="module" src="reader.js"></script>
 </body>
 </html>

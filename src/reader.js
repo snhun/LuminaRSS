@@ -8,13 +8,16 @@ import {
   sendMessage,
 } from './lib/browser-api.js';
 import { getStorageState, getArticleBody } from './lib/storage.js';
+import { compileFilterRules, isArticleHidden } from './lib/filters.js';
 import {
-  compileFilterRules,
-  isArticleHidden,
-  isArticleHighlighted,
-  getTimeRangeCutoff,
-  getArticleSearchText,
-} from './lib/filters.js';
+  PAGE_SIZE,
+  selectArticles,
+  countArticles,
+  listContextKey,
+  buildFeedSignature,
+  buildListSignature,
+  highlightIdsFor,
+} from './lib/view.js';
 import {
   setLanguage,
   getLanguage,
@@ -31,7 +34,6 @@ import {
 } from './lib/sanitizer.js';
 import { parseOpml, generateOpml } from './lib/opml.js';
 
-const PAGE_SIZE = 100;
 const BODY_CACHE_LIMIT = 32;
 // Soft ceiling on cached article HTML so a long reading session cannot pin tens of MB.
 const BODY_CACHE_MAX_CHARS = 4_000_000;
@@ -54,7 +56,8 @@ function scrubDomSubtree(root) {
     }
     for (const attr of Array.from(node.attributes)) {
       const name = attr.name.toLowerCase();
-      if (name.startsWith('on') || UNSAFE_ATTRIBUTES.has(name)) {
+      // `data-i18n*` would let feed content rewrite itself (or our chrome) on a language switch.
+      if (name.startsWith('on') || name.startsWith('data-i18n') || UNSAFE_ATTRIBUTES.has(name)) {
         node.removeAttribute(attr.name);
         continue;
       }
@@ -194,7 +197,7 @@ let renderBodyToken = 0;
 let lastI18nLang = '';
 let feedSignature = '';
 let listSignature = '';
-let listContextKey = '';
+let lastListContextKey = '';
 
 function rebuildIndexes() {
   feedById = new Map(state.feeds.map((f) => [f.id, f]));
@@ -215,7 +218,7 @@ function rebuildIndexes() {
 function updateThemeButton() {
   const mode = state.settings.theme || 'system';
   els.themeQuickBtn.textContent = getThemeIcon(mode);
-  els.themeQuickBtn.title = `${t('themeLabel')}: ${t(getThemeI18nKey(mode))}`;
+  setLabel(els.themeQuickBtn, `${t('themeLabel')}: ${t(getThemeI18nKey(mode))}`);
 }
 
 function updateSortButton() {
@@ -223,7 +226,7 @@ function updateSortButton() {
   const label = isNewest ? t('sortNewest') : t('sortOldest');
   els.sortOrderIcon.textContent = isNewest ? '↓' : '↑';
   els.sortOrderLabel.textContent = label;
-  els.sortOrderBtn.title = label;
+  setLabel(els.sortOrderBtn, label);
 }
 
 function updateFilterRuleBadge() {
@@ -255,6 +258,12 @@ function on(target, type, handler) {
       showToast(t('genericError'));
     }
   });
+}
+
+/** Title + accessible name for an icon-only button. */
+function setLabel(el, text) {
+  el.title = text;
+  el.setAttribute('aria-label', text);
 }
 
 function applyI18nIfNeeded() {
@@ -329,62 +338,15 @@ async function flushPendingReads() {
   }
 }
 
+/** Filter the article list for the current view; thin wrapper over the pure helper. */
 function getFilteredArticlesWithStats() {
-  const q = ui.search.trim().toLowerCase();
-  const targetFeedId = ui.view.startsWith('feed:') ? ui.view.slice(5) : null;
-  const cutoff = getTimeRangeCutoff(ui.timeRange);
-  const items = [];
-  let hiddenCount = 0;
-
-  for (const a of state.articles) {
-    if (ui.view === 'unread' && a.read) continue;
-    if (ui.view === 'starred' && !a.starred) continue;
-    if (targetFeedId && a.feedId !== targetFeedId) continue;
-
-    if (ui.filter === 'unread' && a.read) continue;
-    if (ui.filter === 'starred' && !a.starred) continue;
-
-    if (cutoff > 0 && (a.publishedAt || 0) < cutoff) continue;
-
-    if (isArticleHidden(a, compiledRules)) {
-      hiddenCount += 1;
-      continue;
-    }
-
-    if (q) {
-      if (!getArticleSearchText(a).includes(q)) continue;
-    }
-    items.push(a);
-  }
-
-  if (ui.sortOrder === 'oldest') {
-    items.reverse();
-  }
-  return { items, hiddenCount };
+  return selectArticles(state.articles, ui, compiledRules);
 }
 
 function computeCounts() {
-  let visibleTotal = 0;
-  let unreadCount = 0;
-  let starredCount = 0;
-  const unreadByFeed = new Map();
-
-  for (const a of state.articles) {
-    if (isArticleHidden(a, compiledRules)) continue;
-    visibleTotal += 1;
-    if (!a.read) {
-      unreadCount += 1;
-      unreadByFeed.set(a.feedId, (unreadByFeed.get(a.feedId) || 0) + 1);
-    }
-    if (a.starred) starredCount += 1;
-  }
-  return { visibleTotal, unreadCount, starredCount, unreadByFeed };
+  return countArticles(state.articles, compiledRules);
 }
 
-/**
- * Swap unread badges in place so a read/star toggle never has to rebuild feed rows
- * (which would re-request every favicon and reset the sidebar scroll position).
- */
 function applyFeedBadges(unreadByFeed) {
   for (const row of els.feedTree.querySelectorAll('.feed-row[data-feed-id]')) {
     const fUnread = unreadByFeed.get(row.dataset.feedId) || 0;
@@ -424,21 +386,12 @@ function updateActiveNavSelection() {
   });
 }
 
-/** Everything the feed rows actually paint; unchanged means the DOM can be kept as-is. */
-function buildFeedSignature() {
-  const parts = [getLanguage()];
-  for (const f of state.feeds) {
-    parts.push(f.id, f.title || '', f.folder || '', f.icon || '', f.lastError || '');
-  }
-  return parts.join('\u0001');
-}
-
 function renderSidebar() {
   const counts = computeCounts();
   updateSidebarCounts(counts);
   updateActiveNavSelection();
 
-  const signature = buildFeedSignature();
+  const signature = buildFeedSignature(state.feeds, getLanguage());
   if (signature === feedSignature) return;
   feedSignature = signature;
 
@@ -516,19 +469,19 @@ function renderSidebar() {
       refBtn.className = 'mini-btn';
       refBtn.dataset.feedAction = 'refresh';
       refBtn.textContent = '↻';
-      refBtn.title = t('refreshFeed');
+      setLabel(refBtn, t('refreshFeed'));
 
       const editBtn = document.createElement('button');
       editBtn.className = 'mini-btn';
       editBtn.dataset.feedAction = 'edit';
       editBtn.textContent = '✎';
-      editBtn.title = t('edit');
+      setLabel(editBtn, t('edit'));
 
       const delBtn = document.createElement('button');
       delBtn.className = 'mini-btn';
       delBtn.dataset.feedAction = 'delete';
       delBtn.textContent = '✕';
-      delBtn.title = t('delete');
+      setLabel(delBtn, t('delete'));
 
       actions.append(refBtn, editBtn, delBtn);
       right.appendChild(actions);
@@ -543,35 +496,6 @@ function renderSidebar() {
   const prevScroll = els.feedTree.scrollTop;
   els.feedTree.replaceChildren(frag);
   els.feedTree.scrollTop = prevScroll;
-}
-
-/** Query state whose change means "this is a different list" (scroll resets). */
-function currentListContextKey() {
-  return [ui.view, ui.filter, ui.timeRange, ui.sortOrder, ui.search].join('\u0001');
-}
-
-/** Everything the rendered cards actually paint. */
-function buildListSignature(visible, highlightIds, total, hiddenCount) {
-  const parts = [
-    getLanguage(),
-    currentListContextKey(),
-    String(ui.visibleLimit),
-    String(total),
-    String(hiddenCount),
-    ui.selectedArticleId || '',
-  ];
-  for (const art of visible) {
-    parts.push(
-      art.id,
-      art.read ? '1' : '0',
-      art.starred ? '1' : '0',
-      art.title || '',
-      art.excerpt || '',
-      feedById.get(art.feedId)?.title || '',
-      highlightIds.has(art.id) ? '1' : '0'
-    );
-  }
-  return parts.join('\u0001');
 }
 
 function renderArticleList() {
@@ -591,17 +515,23 @@ function renderArticleList() {
   const visible = filtered.slice(0, ui.visibleLimit);
   // Evaluate highlight rules once per visible article and reuse the result for both
   // the change signature and the cards themselves.
-  const highlightIds = new Set();
-  for (const art of visible) {
-    if (isArticleHighlighted(art, compiledRules)) highlightIds.add(art.id);
-  }
-  const signature = buildListSignature(visible, highlightIds, filtered.length, hiddenCount);
+  const highlightIds = highlightIdsFor(visible, compiledRules);
+  const signature = buildListSignature({
+    lang: getLanguage(),
+    ui,
+    visible,
+    highlightIds,
+    total: filtered.length,
+    hiddenCount,
+    selectedId: ui.selectedArticleId,
+    feedTitleOf: (feedId) => feedById.get(feedId)?.title || '',
+  });
   if (signature === listSignature) return;
   listSignature = signature;
 
-  const contextKey = currentListContextKey();
-  const keepScroll = contextKey === listContextKey;
-  listContextKey = contextKey;
+  const contextKey = listContextKey(ui);
+  const keepScroll = contextKey === lastListContextKey;
+  lastListContextKey = contextKey;
   const prevScroll = els.articleList.scrollTop;
 
   const frag = document.createDocumentFragment();
@@ -641,7 +571,7 @@ function renderArticleList() {
       starBtn.className = `card-star-btn${art.starred ? ' starred' : ''}`;
       starBtn.dataset.cardAction = 'star';
       starBtn.textContent = art.starred ? '★' : '☆';
-      starBtn.title = art.starred ? t('unstar') : t('star');
+      setLabel(starBtn, art.starred ? t('unstar') : t('star'));
 
       top.append(meta, starBtn);
 
@@ -823,7 +753,7 @@ async function toggleArticleStar(articleId) {
   if (starBtn) {
     starBtn.classList.toggle('starred', art.starred);
     starBtn.textContent = art.starred ? '★' : '☆';
-    starBtn.title = art.starred ? t('unstar') : t('star');
+    setLabel(starBtn, art.starred ? t('unstar') : t('star'));
   }
   updateSidebarCounts();
   renderReaderPane(false).catch(() => {});
@@ -956,7 +886,7 @@ function renderFilterRulesList() {
     delBtn.className = 'mini-btn';
     delBtn.dataset.ruleAction = 'delete';
     delBtn.textContent = '✕';
-    delBtn.title = t('delete');
+    setLabel(delBtn, t('delete'));
 
     item.append(toggle, info, delBtn);
     frag.appendChild(item);
@@ -987,11 +917,24 @@ function openFilterModal() {
   els.filterPatternInput.focus();
 }
 
+/** Keep a non-standard stored interval visible (and re-savable) instead of silently resetting it. */
+function syncIntervalOptions(minutes) {
+  const value = String(minutes);
+  const exists = Array.from(els.settingInterval.options).some((opt) => opt.value === value);
+  if (!exists) {
+    const opt = document.createElement('option');
+    opt.value = value;
+    opt.textContent = t('intervalCustom', { n: minutes });
+    els.settingInterval.appendChild(opt);
+  }
+  els.settingInterval.value = value;
+}
+
 function openSettingsModal() {
   els.settingLang.value = state.settings.lang;
   els.settingTheme.value = state.settings.theme;
   els.settingFontSize.value = state.settings.fontSize;
-  els.settingInterval.value = String(state.settings.refreshInterval);
+  syncIntervalOptions(state.settings.refreshInterval);
   els.settingMaxArticles.value = String(state.settings.maxArticlesPerFeed || 80);
   els.settingAutoMarkRead.checked = Boolean(state.settings.autoMarkRead);
   els.settingNotifyNew.checked = Boolean(state.settings.notifyNew);
@@ -1184,9 +1127,17 @@ on(els.filterRulesList, 'change', async (e) => {
   }
 });
 
+// Resolve close targets once: article content could otherwise inject an element with
+// the same id and shadow getElementById().
+const MODALS = {
+  feedModal: els.feedModal,
+  filterModal: els.filterModal,
+  settingsModal: els.settingsModal,
+};
+
 document.querySelectorAll('[data-close]').forEach((btn) => {
   on(btn, 'click', () => {
-    const target = document.getElementById(btn.dataset.close);
+    const target = MODALS[btn.dataset.close];
     if (target) target.hidden = true;
   });
 });

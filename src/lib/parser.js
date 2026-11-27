@@ -48,6 +48,17 @@ const FEED_MIME_TYPES = new Set([
 // `maxArticlesPerFeed` never exceeds 500 in the UI, so 1000 is always enough.
 export const MAX_ITEMS_PER_FEED = 1000;
 
+/**
+ * Coerce an arbitrary feed field to text. JSON Feed producers do emit numbers,
+ * nulls and even nested objects where the spec says string; a single bad field
+ * must never abort the whole feed.
+ */
+function asText(value) {
+  if (typeof value === 'string') return value;
+  if (typeof value === 'number' || typeof value === 'boolean') return String(value);
+  return '';
+}
+
 export function decodeXmlEntities(str) {
   if (!str) return '';
   const s = String(str);
@@ -157,7 +168,7 @@ function firstTagText(xml, tagNames) {
 
 function resolveUrl(href, baseUrl) {
   if (!href) return '';
-  const cleaned = href.trim();
+  const cleaned = asText(href).trim();
   try {
     return new URL(cleaned, baseUrl || undefined).href;
   } catch (_) {
@@ -167,7 +178,7 @@ function resolveUrl(href, baseUrl) {
 
 function parseDateMs(dateStr) {
   if (!dateStr) return Date.now();
-  const s = dateStr.trim();
+  const s = asText(dateStr).trim();
   let parsed = Date.parse(s);
   if (!Number.isFinite(parsed) && /^\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}/.test(s)) {
     parsed = Date.parse(s.replace(/\s+/, 'T'));
@@ -176,7 +187,7 @@ function parseDateMs(dateStr) {
 }
 
 function buildItemId(feedUrl, guid, link, title, publishedAt, index) {
-  const key = (guid || link || title || `${publishedAt}:${index}`).trim();
+  const key = asText(guid || link || title || `${publishedAt}:${index}`).trim();
   let hash = 2166136261;
   const full = `${feedUrl}::${key}`;
   for (let i = 0; i < full.length; i++) {
@@ -188,7 +199,7 @@ function buildItemId(feedUrl, guid, link, title, publishedAt, index) {
 
 function extractImageFromHtml(html) {
   if (!html) return '';
-  const m = html.match(/<img\b[^>]*?(?:^|[\s/])src\s*=\s*["']([^"']+)["']/i)
+  const m = String(html).match(/<img\b[^>]*?(?:^|[\s/])src\s*=\s*["']([^"']+)["']/i)
     || html.match(/<img\b[^>]*?\bdata-src\s*=\s*["']([^"']+)["']/i);
   return m ? decodeXmlEntities(m[1]) : '';
 }
@@ -229,30 +240,31 @@ function parseJsonFeed(text, feedUrl, maxItems) {
     throw new Error('Invalid JSON Feed');
   }
   const siteUrl = resolveUrl(data.home_page_url || '', feedUrl);
-  const feedTitle = (data.title || siteUrl || feedUrl).trim();
-  const items = Array.isArray(data.items) ? data.items.slice(0, maxItems) : [];
+  const feedTitle = asText(data.title || siteUrl || feedUrl).trim();
+  const items = Array.isArray(data.items) ? data.items.filter((it) => it && typeof it === 'object') : [];
 
   return {
     title: feedTitle,
     siteUrl,
-    description: (data.description || '').trim(),
+    description: asText(data.description).trim(),
     icon: resolveUrl(data.icon || data.favicon || '', siteUrl || feedUrl),
-    items: items.map((item, idx) => {
+    items: items.slice(0, maxItems).map((item, idx) => {
       const link = resolveUrl(item.url || item.external_url || '', siteUrl || feedUrl);
-      const content = item.content_html
-        || (item.content_text ? `<p>${escapePlainText(item.content_text)}</p>` : '')
-        || (item.summary ? `<p>${escapePlainText(item.summary)}</p>` : '');
-      const author = item.author?.name
+      const summary = asText(item.summary).trim();
+      const content = asText(item.content_html)
+        || (item.content_text ? `<p>${escapePlainText(asText(item.content_text))}</p>` : '')
+        || (summary ? `<p>${escapePlainText(summary)}</p>` : '');
+      const author = asText(item.author?.name)
         || (Array.isArray(item.authors)
-          ? item.authors.map((a) => a?.name).filter(Boolean).join(', ')
+          ? item.authors.map((a) => asText(a?.name)).filter(Boolean).join(', ')
           : '');
       const publishedAt = parseDateMs(item.date_published || item.date_modified);
       return {
         id: buildItemId(feedUrl, item.id, link, item.title, publishedAt, idx),
-        title: (item.title || link || 'Untitled').trim(),
+        title: asText(item.title || link || 'Untitled').trim(),
         link,
         content,
-        summary: (item.summary || '').trim(),
+        summary,
         author: author.trim(),
         publishedAt,
         image: resolveUrl(item.image || item.banner_image || extractImageFromHtml(content), link || siteUrl),

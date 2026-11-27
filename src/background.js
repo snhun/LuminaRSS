@@ -12,6 +12,7 @@
  */
 import { extApi, openReaderPage } from './lib/browser-api.js';
 import { parseFeed, discoverFeedsFromHtml } from './lib/parser.js';
+import { decodeResponseBytes, readResponseWithLimit, MAX_FEED_BYTES } from './lib/http.js';
 import { makeExcerpt } from './lib/sanitizer.js';
 import { setLanguage, t } from './lib/i18n.js';
 import { compileFilterRules, applyIngestionRules, sanitizeFilterRules } from './lib/filters.js';
@@ -32,7 +33,6 @@ import {
 
 const ALARM_NAME = 'lumina_rss_refresh';
 const FETCH_TIMEOUT_MS = 15_000;
-const MAX_FEED_BYTES = 5 * 1024 * 1024;
 const MAX_CONCURRENCY = 4;
 const MAX_DISCOVER_CANDIDATES = 3;
 // Stop starting new requests after this long so a huge subscription list can still
@@ -61,92 +61,6 @@ async function configureAlarm(intervalMinutes) {
   }
   await extApi.alarms.clear(ALARM_NAME);
   await extApi.alarms.create(ALARM_NAME, { periodInMinutes: mins });
-}
-
-/**
- * Decode a Uint8Array/ArrayBuffer using BOM, HTTP Content-Type charset,
- * XML prolog encoding, or HTML <meta charset>, falling back to UTF-8.
- */
-function decodeResponseBytes(bytes, contentType = '') {
-  if (bytes.byteLength >= 3 && bytes[0] === 0xef && bytes[1] === 0xbb && bytes[2] === 0xbf) {
-    return new TextDecoder('utf-8').decode(bytes);
-  }
-  if (bytes.byteLength >= 2 && bytes[0] === 0xff && bytes[1] === 0xfe) {
-    return new TextDecoder('utf-16le').decode(bytes);
-  }
-  if (bytes.byteLength >= 2 && bytes[0] === 0xfe && bytes[1] === 0xff) {
-    return new TextDecoder('utf-16be').decode(bytes);
-  }
-
-  let charset = '';
-  const ctMatch = contentType.match(/charset\s*=\s*["']?([^"';\s]+)/i);
-  if (ctMatch) charset = ctMatch[1].trim();
-
-  if (!charset) {
-    const headView = bytes.subarray(0, Math.min(bytes.byteLength, 1024));
-    const headAscii = new TextDecoder('ascii', { fatal: false }).decode(headView);
-    const xmlEnc = headAscii.match(/<\?xml[^>]+encoding\s*=\s*["']([^"']+)["']/i);
-    if (xmlEnc) {
-      charset = xmlEnc[1].trim();
-    } else {
-      const metaEnc = headAscii.match(/<meta[^>]+charset\s*=\s*["']?([^"';\s/>]+)/i);
-      if (metaEnc) charset = metaEnc[1].trim();
-    }
-  }
-
-  if (charset) {
-    try {
-      return new TextDecoder(charset).decode(bytes);
-    } catch (_) {
-      // Unsupported charset label -> fall back to UTF-8
-    }
-  }
-  try {
-    return new TextDecoder('utf-8', { fatal: true }).decode(bytes);
-  } catch (_) {
-    try {
-      return new TextDecoder('gb18030').decode(bytes);
-    } catch (_2) {
-      return new TextDecoder('utf-8').decode(bytes);
-    }
-  }
-}
-
-async function readResponseWithLimit(res, controller) {
-  if (!res.body || typeof res.body.getReader !== 'function') {
-    const buf = await res.arrayBuffer();
-    if (buf.byteLength > MAX_FEED_BYTES) {
-      throw new Error('Feed too large (>5MB)');
-    }
-    return new Uint8Array(buf);
-  }
-
-  const reader = res.body.getReader();
-  const chunks = [];
-  let total = 0;
-  try {
-    while (true) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      total += value.byteLength;
-      if (total > MAX_FEED_BYTES) {
-        reader.cancel().catch(() => {});
-        controller.abort();
-        throw new Error('Feed too large (>5MB)');
-      }
-      chunks.push(value);
-    }
-  } finally {
-    reader.releaseLock?.();
-  }
-
-  const merged = new Uint8Array(total);
-  let offset = 0;
-  for (const chunk of chunks) {
-    merged.set(chunk, offset);
-    offset += chunk.byteLength;
-  }
-  return merged;
 }
 
 async function fetchFeedRaw(url, { etag, lastModified } = {}) {

@@ -10,7 +10,8 @@ import {
   detectActiveTabFeeds,
 } from './lib/browser-api.js';
 import { getStorageState } from './lib/storage.js';
-import { compileFilterRules, isArticleHidden } from './lib/filters.js';
+import { compileFilterRules } from './lib/filters.js';
+import { collectUnread } from './lib/view.js';
 import {
   setLanguage,
   getLanguage,
@@ -45,7 +46,9 @@ let reloadPending = null;
 function updateThemeButton() {
   const mode = state.settings.theme || 'system';
   els.themeToggleBtn.textContent = getThemeIcon(mode);
-  els.themeToggleBtn.title = `${t('themeLabel')}: ${t(getThemeI18nKey(mode))}`;
+  const themeLabel = `${t('themeLabel')}: ${t(getThemeI18nKey(mode))}`;
+  els.themeToggleBtn.title = themeLabel;
+  els.themeToggleBtn.setAttribute('aria-label', themeLabel);
 }
 
 function renderAll() {
@@ -54,15 +57,11 @@ function renderAll() {
   updateThemeButton();
 
   const feedMap = new Map(state.feeds.map((f) => [f.id, f]));
-  const compiledRules = compileFilterRules(state.filterRules);
-  const topUnread = [];
-  let unreadCount = 0;
-  for (const a of state.articles) {
-    if (!a.read && !isArticleHidden(a, compiledRules)) {
-      unreadCount += 1;
-      if (topUnread.length < 8) topUnread.push(a);
-    }
-  }
+  const { unreadCount, top: topUnread } = collectUnread(
+    state.articles,
+    compileFilterRules(state.filterRules),
+    8
+  );
 
   if (unreadCount > 0) {
     els.unreadBadge.hidden = false;

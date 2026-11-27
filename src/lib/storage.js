@@ -72,10 +72,19 @@ export function sanitizeSettings(raw) {
   };
 }
 
-function capBody(html, limit = MAX_BODY_CHARS) {
+/**
+ * Hard-cap an article body. Truncation lands on a tag boundary when possible so the
+ * stored HTML never ends mid-`<tag attr="...` (which would render as stray text).
+ */
+export function capBody(html, limit = MAX_BODY_CHARS) {
   if (!html) return '';
   const str = String(html);
-  return str.length > limit ? str.slice(0, limit) : str;
+  if (str.length <= limit) return str;
+  const window = str.slice(0, limit);
+  const lastGt = window.lastIndexOf('>');
+  // Only trust the boundary if it keeps at least the last 10% of the payload.
+  if (lastGt > 0 && lastGt >= limit * 0.9) return window.slice(0, lastGt + 1);
+  return window;
 }
 
 function bodyKey(articleId) {

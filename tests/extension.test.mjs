@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
@@ -28,7 +29,8 @@ import {
   getTimeRangeCutoff,
   getArticleSearchText,
 } from '../src/lib/filters.js';
-import { buildAll } from '../scripts/build.mjs';
+import { buildAll, validateManifest, validateHtmlAssets, validateModuleImports } from '../scripts/build.mjs';
+import { decodeResponseBytes, readResponseWithLimit, MAX_FEED_BYTES } from '../src/lib/http.js';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 
@@ -319,11 +321,13 @@ const jsFiles = [
   'src/reader.js',
   'src/lib/browser-api.js',
   'src/lib/filters.js',
+  'src/lib/http.js',
   'src/lib/i18n.js',
   'src/lib/opml.js',
   'src/lib/parser.js',
   'src/lib/sanitizer.js',
   'src/lib/storage.js',
+  'src/lib/view.js',
   'scripts/build.mjs',
 ];
 for (const rel of jsFiles) {
@@ -460,4 +464,305 @@ for (const artifact of rebuilt.artifacts) {
 }
 fs.rmSync(path.join(ROOT, 'dist'), { recursive: true, force: true });
 
-console.log('ALL TESTS PASSED: parser (incl. item cap), HTML discovery, strict XSS sanitizer (shared deny-lists), bounded excerpts, filter rules + ReDoS guard, storage (quota recovery, articles-only writes, badge dedupe, row normalisation), OPML, i18n, CSS regression, JS syntax, manifest contract, and build stamping verified.');
+// 19. Reader view derivation: filtering semantics, counts, and change signatures
+const {
+  selectArticles,
+  countArticles,
+  listContextKey,
+  buildFeedSignature,
+  buildListSignature,
+  highlightIdsFor,
+  viewFeedId,
+  PAGE_SIZE,
+} = await import('../src/lib/view.js');
+
+const viewNow = 1_700_000_000_000;
+const DAY_MS = 24 * 3_600_000;
+const viewArticles = [
+  { id: 'v1', feedId: 'fA', title: 'Alpha Rust', excerpt: 'intro', author: 'Ann', read: false, starred: false, publishedAt: viewNow - 1_000 },
+  { id: 'v2', feedId: 'fA', title: 'Beta', excerpt: 'hidden ad', author: 'Bob', read: true, starred: false, publishedAt: viewNow - 2_000 },
+  { id: 'v3', feedId: 'fB', title: 'Gamma', excerpt: '', author: 'Cid', read: false, starred: true, publishedAt: viewNow - 90 * 60_000 },
+  { id: 'v4', feedId: 'fB', title: 'Delta', excerpt: '', author: '', read: false, starred: false, publishedAt: viewNow - 40 * DAY_MS },
+];
+const viewRules = compileFilterRules([
+  { id: 'hide-ad', pattern: 'ad', field: 'all', action: 'hide', enabled: true },
+  { id: 'hl-rust', pattern: 'Rust', field: 'all', action: 'highlight', enabled: true },
+]);
+const uiBase = { view: 'all', filter: 'all', timeRange: 'all', sortOrder: 'newest', search: '' };
+const idsOf = (result) => result.items.map((art) => art.id);
+const run = (patch) => selectArticles(viewArticles, { ...uiBase, ...patch }, viewRules, viewNow);
+
+assert.equal(PAGE_SIZE, 100);
+assert.equal(viewFeedId('feed:fA'), 'fA');
+assert.equal(viewFeedId('all'), null);
+
+assert.deepEqual(idsOf(run({})), ['v1', 'v3', 'v4']);
+assert.equal(run({}).hiddenCount, 1, 'rule-hidden rows are counted, not returned');
+assert.deepEqual(idsOf(run({ view: 'unread' })), ['v1', 'v3', 'v4']);
+assert.deepEqual(idsOf(run({ view: 'starred' })), ['v3']);
+assert.deepEqual(idsOf(run({ view: 'feed:fA' })), ['v1']);
+assert.equal(run({ view: 'feed:fA' }).hiddenCount, 1);
+assert.deepEqual(idsOf(run({ view: 'starred', filter: 'unread' })), ['v3']);
+assert.deepEqual(idsOf(run({ timeRange: 'today' })), ['v1', 'v3']);
+assert.deepEqual(idsOf(run({ timeRange: '7d' })), ['v1', 'v3']);
+assert.deepEqual(idsOf(run({ search: 'rust' })), ['v1'], 'search is case-insensitive over title/excerpt/author');
+assert.deepEqual(idsOf(run({ search: 'ANN' })), ['v1'], 'search covers the author field');
+assert.deepEqual(idsOf(run({ search: 'zzz' })), []);
+assert.equal(run({ search: 'zzz' }).hiddenCount, 1, 'hidden rows are counted before the text search');
+assert.deepEqual(idsOf(run({ sortOrder: 'oldest' })), ['v4', 'v3', 'v1']);
+
+const untouched = [...viewArticles];
+selectArticles(untouched, { ...uiBase, sortOrder: 'oldest' }, viewRules, viewNow);
+assert.equal(untouched[0].id, 'v1', 'selecting must not reorder the caller array');
+
+const viewCounts = countArticles(viewArticles, viewRules);
+assert.equal(viewCounts.visibleTotal, 3);
+assert.equal(viewCounts.unreadCount, 3);
+assert.equal(viewCounts.starredCount, 1);
+assert.deepEqual([...viewCounts.unreadByFeed.entries()].sort(), [['fA', 1], ['fB', 2]]);
+assert.deepEqual(highlightIdsFor(viewArticles, viewRules), new Set(['v1']));
+assert.equal(highlightIdsFor(viewArticles, compileFilterRules([])).size, 0);
+
+assert.equal(listContextKey(uiBase), listContextKey({ ...uiBase }));
+assert.notEqual(listContextKey(uiBase), listContextKey({ ...uiBase, view: 'unread' }));
+assert.notEqual(listContextKey(uiBase), listContextKey({ ...uiBase, search: 'x' }));
+assert.notEqual(listContextKey(uiBase), listContextKey({ ...uiBase, sortOrder: 'oldest' }));
+
+// Change signatures must react to every field the UI paints (otherwise a stale card stays on screen)
+const feedTitles = { fA: 'Feed A', fB: 'Feed B' };
+const sigBase = {
+  lang: 'zh_CN',
+  ui: { ...uiBase, visibleLimit: PAGE_SIZE },
+  visible: [viewArticles[0]],
+  highlightIds: new Set(['v1']),
+  total: 3,
+  hiddenCount: 1,
+  selectedId: 'v1',
+  feedTitleOf: (id) => feedTitles[id] || '',
+};
+const sigVariant = (patch = {}, visiblePatch = null) => ({
+  lang: sigBase.lang,
+  ui: { ...sigBase.ui },
+  visible: [{ ...viewArticles[0], ...(visiblePatch || {}) }],
+  highlightIds: new Set(sigBase.highlightIds),
+  total: sigBase.total,
+  hiddenCount: sigBase.hiddenCount,
+  selectedId: sigBase.selectedId,
+  feedTitleOf: sigBase.feedTitleOf,
+  ...patch,
+});
+const baseSig = buildListSignature(sigBase);
+assert.equal(buildListSignature(sigVariant()), baseSig, 'identical state must produce an identical signature');
+const sigChanges = [
+  ['language', sigVariant({ lang: 'en' })],
+  ['view', sigVariant({ ui: { ...sigBase.ui, view: 'unread' } })],
+  ['filter', sigVariant({ ui: { ...sigBase.ui, filter: 'starred' } })],
+  ['time range', sigVariant({ ui: { ...sigBase.ui, timeRange: '7d' } })],
+  ['sort order', sigVariant({ ui: { ...sigBase.ui, sortOrder: 'oldest' } })],
+  ['search', sigVariant({ ui: { ...sigBase.ui, search: 'rust' } })],
+  ['page size', sigVariant({ ui: { ...sigBase.ui, visibleLimit: PAGE_SIZE + 100 } })],
+  ['total', sigVariant({ total: 4 })],
+  ['hidden count', sigVariant({ hiddenCount: 0 })],
+  ['selection', sigVariant({ selectedId: 'v2' })],
+  ['highlights', sigVariant({ highlightIds: new Set() })],
+  ['read flag', sigVariant({}, { read: true })],
+  ['star flag', sigVariant({}, { starred: true })],
+  ['title', sigVariant({}, { title: 'Changed' })],
+  ['excerpt', sigVariant({}, { excerpt: 'changed' })],
+  ['feed title', sigVariant({}, { feedId: 'fB' })],
+];
+for (const [label, variant] of sigChanges) {
+  assert.notEqual(buildListSignature(variant), baseSig, `signature must change when ${label} changes`);
+}
+
+const sampleFeed = { id: 'fA', title: 'Feed A', folder: 'Group', icon: 'https://a.example.com/f.ico', lastError: '' };
+assert.equal(buildFeedSignature([sampleFeed], 'zh_CN'), buildFeedSignature([{ ...sampleFeed }], 'zh_CN'));
+assert.notEqual(buildFeedSignature([sampleFeed], 'en'), buildFeedSignature([sampleFeed], 'zh_CN'));
+for (const patch of [{ title: 'X' }, { folder: 'Y' }, { icon: 'https://b.example.com/g.ico' }, { lastError: 'HTTP 500' }]) {
+  assert.notEqual(
+    buildFeedSignature([{ ...sampleFeed, ...patch }], 'zh_CN'),
+    buildFeedSignature([sampleFeed], 'zh_CN'),
+    `feed signature must change for ${Object.keys(patch)[0]}`
+  );
+}
+
+// 20. Body truncation keeps HTML on a tag boundary
+assert.equal(storageMod.capBody('<p>short</p>', 1000), '<p>short</p>');
+const tagBody = ('<div>' + 'x'.repeat(90) + '</div>').repeat(50);
+const capped = storageMod.capBody(tagBody, 1000);
+assert.ok(capped.length <= 1000);
+assert.ok(capped.endsWith('>'), 'truncation must not leave a half-open tag');
+assert.equal(storageMod.capBody('y'.repeat(5000), 1000).length, 1000, 'plain text still hard-caps');
+
+// 21. JSON Feed producers that violate the spec types must not break a whole feed
+const malformedJsonFeed = JSON.stringify({
+  version: 'https://jsonfeed.org/version/1.1',
+  title: 12345,
+  home_page_url: null,
+  items: [
+    { id: 7, url: 42, title: 999, content_text: 3.14, summary: null, date_published: 1700000000, authors: [{ name: 5 }, null] },
+    null,
+    'not-an-item',
+  ],
+});
+const coerced = parseFeed(malformedJsonFeed, 'https://typed.example.com/feed.json');
+assert.equal(coerced.title, '12345');
+assert.equal(coerced.items.length, 1);
+assert.equal(coerced.items[0].title, '999');
+assert.equal(coerced.items[0].author, '5');
+assert.ok(coerced.items[0].content.includes('3.14'));
+
+// 22. Build-time validation catches dangling references before packaging
+assert.equal(validateManifest({ icons: { 16: 'src/icons/icon16.png' } }, ROOT), true);
+assert.throws(() => validateManifest({ icons: { 16: 'icons/does-not-exist.png' } }, ROOT), /missing file/);
+assert.throws(
+  () => validateManifest({ background: { service_worker: 'ghost.js' } }, ROOT),
+  /ghost\.js/
+);
+assert.throws(
+  () => validateManifest({ default_locale: 'tlh' }, ROOT),
+  /_locales\/tlh\/messages\.json/
+);
+for (const artifact of buildAll('4.5.6').artifacts) {
+  assert.equal(validateManifest(JSON.parse(fs.readFileSync(path.join(artifact.dir, 'manifest.json'), 'utf8')), artifact.dir), true);
+  assert.equal(validateHtmlAssets(artifact.dir), true);
+  assert.equal(validateModuleImports(artifact.dir), true);
+}
+
+const brokenDir = fs.mkdtempSync(path.join(os.tmpdir(), 'lumina-imports-'));
+try {
+  fs.writeFileSync(path.join(brokenDir, 'main.js'), "import { x } from './missing.js';\nexport const y = x;\n");
+  assert.throws(() => validateModuleImports(brokenDir), /main\.js -> \.\/missing\.js/);
+} finally {
+  fs.rmSync(brokenDir, { recursive: true, force: true });
+}
+fs.rmSync(path.join(ROOT, 'dist'), { recursive: true, force: true });
+
+// 23. Charset detection order: BOM -> Content-Type -> XML prolog -> <meta> -> UTF-8/GB18030
+const utf8Bytes = new TextEncoder().encode('<rss><channel><title>你好</title></channel></rss>');
+const gbkBytes = (() => {
+  // "你好" encoded as GBK
+  const head = new TextEncoder().encode('<?xml version="1.0" encoding="GBK"?><rss><title>');
+  const tail = new TextEncoder().encode('</title></rss>');
+  return Uint8Array.from([...head, 0xc4, 0xe3, 0xba, 0xc3, ...tail]);
+})();
+const gbkMetaBytes = Uint8Array.from([
+  ...new TextEncoder().encode('<html><head><meta charset="gbk"></head><body>'),
+  0xc4, 0xe3, 0xba, 0xc3,
+  ...new TextEncoder().encode('</body></html>'),
+]);
+
+assert.ok(decodeResponseBytes(utf8Bytes).includes('你好'), 'plain UTF-8 decodes');
+assert.ok(
+  decodeResponseBytes(Uint8Array.from([0xef, 0xbb, 0xbf, ...utf8Bytes])).startsWith('<rss'),
+  'UTF-8 BOM is stripped by the decoder'
+);
+assert.ok(decodeResponseBytes(gbkBytes).includes('你好'), 'XML prolog encoding is honoured');
+assert.ok(
+  decodeResponseBytes(gbkMetaBytes).includes('你好'),
+  'HTML <meta charset> is honoured'
+);
+assert.ok(
+  decodeResponseBytes(gbkBytes, 'application/rss+xml; charset="gbk"').includes('你好'),
+  'HTTP Content-Type charset wins'
+);
+const utf16leBytes = [0xff, 0xfe]; // BOM + real UTF-16LE code units
+for (const ch of '<rss>ok</rss>') {
+  const code = ch.codePointAt(0);
+  utf16leBytes.push(code & 0xff, (code >> 8) & 0xff);
+}
+const utf16le = Uint8Array.from(utf16leBytes);
+assert.ok(decodeResponseBytes(utf16le).includes('<rss>ok</rss>'), 'UTF-16LE BOM is honoured');
+assert.ok(
+  decodeResponseBytes(utf8Bytes, 'text/xml; charset=not-a-real-charset').includes('你好'),
+  'unknown charset labels fall back to the heuristics'
+);
+
+// Streaming read honours the byte ceiling and aborts the request
+function streamOf(chunks) {
+  let index = 0;
+  return {
+    body: {
+      getReader() {
+        return {
+          async read() {
+            if (index >= chunks.length) return { done: true, value: undefined };
+            return { done: false, value: chunks[index++] };
+          },
+          cancel: async () => {},
+          releaseLock() {},
+        };
+      },
+    },
+  };
+}
+const joined = await readResponseWithLimit(streamOf([
+  new Uint8Array([1, 2, 3]),
+  new Uint8Array([4, 5]),
+]));
+assert.deepEqual([...joined], [1, 2, 3, 4, 5]);
+
+let aborted = false;
+await assert.rejects(
+  () => readResponseWithLimit(
+    streamOf([new Uint8Array(10), new Uint8Array(10)]),
+    { abort: () => { aborted = true; } },
+    15
+  ),
+  /too large/
+);
+assert.equal(aborted, true, 'exceeding the ceiling must abort the request');
+assert.ok(MAX_FEED_BYTES >= 1024 * 1024);
+await assert.rejects(
+  () => readResponseWithLimit({ body: null, arrayBuffer: async () => new ArrayBuffer(64) }, null, 32),
+  /too large/
+);
+
+// 24. Popup preview and sidebar badge share one unread definition
+const { collectUnread } = await import('../src/lib/view.js');
+const preview = collectUnread(viewArticles, viewRules, 2);
+assert.equal(preview.unreadCount, 3, 'rule-hidden articles are not counted as unread');
+assert.deepEqual(preview.top.map((a) => a.id), ['v1', 'v3']);
+assert.equal(collectUnread(viewArticles, viewRules, 10).top.length, 3);
+assert.equal(countArticles(viewArticles, viewRules).unreadCount, preview.unreadCount);
+
+// 25. MV3 CSP hygiene: no inline scripts or inline event handlers in extension pages
+const pageFiles = ['src/popup.html', 'src/reader.html'];
+for (const rel of pageFiles) {
+  const html = fs.readFileSync(path.join(ROOT, rel), 'utf8');
+  assert.ok(!/\son[a-z]+\s*=\s*"/i.test(html), `${rel} must not contain inline event handlers`);
+  assert.ok(!/<script\b(?![^>]*\bsrc=)[^>]*>/i.test(html), `${rel} must not contain inline <script>`);
+}
+
+// 26. i18n wiring: every key referenced by markup or code exists in both languages
+for (const rel of pageFiles) {
+  const html = fs.readFileSync(path.join(ROOT, rel), 'utf8');
+  const keys = [...html.matchAll(/data-i18n(?:-placeholder|-title)?="([^"]+)"/g)].map((m) => m[1]);
+  assert.ok(keys.length > 0, `${rel} should use data-i18n attributes`);
+  for (const key of keys) {
+    assert.ok(MESSAGES.zh_CN[key], `${rel} references missing i18n key "${key}"`);
+    assert.ok(MESSAGES.en[key], `${rel} references missing English i18n key "${key}"`);
+  }
+}
+for (const rel of ['src/reader.js', 'src/popup.js', 'src/background.js']) {
+  const code = fs.readFileSync(path.join(ROOT, rel), 'utf8');
+  for (const match of code.matchAll(/\bt\(\s*'([A-Za-z0-9_]+)'/g)) {
+    assert.ok(MESSAGES.zh_CN[match[1]], `${rel} calls t('${match[1]}') which is not defined`);
+    assert.ok(MESSAGES.en[match[1]], `${rel} calls t('${match[1]}') without an English translation`);
+  }
+}
+
+// 27. Accessibility hooks that are easy to regress
+const readerHtml = fs.readFileSync(path.join(ROOT, 'src/reader.html'), 'utf8');
+assert.match(readerHtml, /id="toast"[^>]*role="status"[^>]*aria-live="polite"/);
+assert.equal((readerHtml.match(/role="dialog"/g) || []).length, 3, 'each modal needs dialog semantics');
+assert.equal((readerHtml.match(/aria-modal="true"/g) || []).length, 3);
+for (const id of ['feedModalTitle', 'filterModalTitle', 'settingsModalTitle']) {
+  assert.ok(readerHtml.includes(`id="${id}"`), `missing ${id} used by aria-labelledby`);
+}
+const reducedMotionCss = fs.readFileSync(path.join(ROOT, 'src/styles/theme.css'), 'utf8');
+assert.match(reducedMotionCss, /@media\s*\(prefers-reduced-motion:\s*reduce\)/i);
+const touchCss = fs.readFileSync(path.join(ROOT, 'src/reader.css'), 'utf8');
+assert.match(touchCss, /@media\s*\(hover:\s*none\)/i, 'touch devices must still reach feed actions');
+
+console.log('ALL TESTS PASSED: parser (item cap + type coercion), HTML discovery, strict XSS sanitizer (shared deny-lists), bounded excerpts, filter rules + ReDoS guard, reader view derivation (filter/count/change signatures), HTTP charset + byte-ceiling helpers, storage (quota recovery, articles-only writes, badge dedupe, row normalisation, tag-safe body cap), OPML, i18n, CSS regression, JS syntax, manifest contract, build validation, and build stamping verified.');

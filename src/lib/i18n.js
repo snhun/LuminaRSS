@@ -27,6 +27,7 @@ export const MESSAGES = {
     subscribed: '已订阅',
     subscribing: '正在订阅...',
     cancel: '取消',
+    close: '关闭',
     save: '保存',
     delete: '删除',
     edit: '编辑',
@@ -109,6 +110,7 @@ export const MESSAGES = {
     interval30: '每 30 分钟',
     interval60: '每 1 小时',
     interval120: '每 2 小时',
+    intervalCustom: '每 {n} 分钟',
     notifyNewLabel: '新文章桌面通知',
     notifyNewDesc: '后台抓取到新文章时弹出浏览器通知',
     autoMarkReadLabel: '打开文章自动标为已读',
@@ -151,6 +153,7 @@ export const MESSAGES = {
     subscribed: 'Subscribed',
     subscribing: 'Subscribing...',
     cancel: 'Cancel',
+    close: 'Close',
     save: 'Save',
     delete: 'Delete',
     edit: 'Edit',
@@ -233,6 +236,7 @@ export const MESSAGES = {
     interval30: 'Every 30 minutes',
     interval60: 'Every 1 hour',
     interval120: 'Every 2 hours',
+    intervalCustom: 'Every {n} minutes',
     notifyNewLabel: 'Desktop Notifications',
     notifyNewDesc: 'Show a browser notification when new articles arrive',
     autoMarkReadLabel: 'Mark as read when opened',
@@ -288,7 +292,10 @@ export function applyI18nToDOM(root = document) {
     el.setAttribute('placeholder', t(el.getAttribute('data-i18n-placeholder')));
   });
   root.querySelectorAll('[data-i18n-title]').forEach((el) => {
-    el.setAttribute('title', t(el.getAttribute('data-i18n-title')));
+    const label = t(el.getAttribute('data-i18n-title'));
+    el.setAttribute('title', label);
+    // Mirror to aria-label so icon-only buttons keep an accessible name.
+    el.setAttribute('aria-label', label);
   });
 }
 

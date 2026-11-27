@@ -35,12 +35,36 @@
 | `activeTab`、`scripting` | 点击图标时读取当前页 `<link rel="alternate">` 以嗅探订阅源 |
 | `host_permissions: <all_urls>` | 抓取任意站点的订阅源（不读取页面内容，仅按需注入嗅探脚本） |
 
+## 项目结构 / Layout
+
+```
+src/
+├─ background.js        # 后台：定时刷新、抓取解析、状态写队列、消息路由
+├─ popup.html/js        # 工具栏弹窗：未读预览、订阅源嗅探、快速订阅
+├─ reader.html/js/css   # 三栏全屏阅读器
+├─ lib/
+│  ├─ parser.js         # RSS 2.0 / RSS 1.0 / Atom / JSON Feed 解析
+│  ├─ sanitizer.js      # 正文清洗（正则 + DOM 双层）与摘要生成
+│  ├─ http.js           # 流式限长读取、BOM/Content-Type/XML/HTML 字符集识别
+│  ├─ filters.js        # 过滤规则引擎（关键词 / 正则 / ReDoS 防护）
+│  ├─ view.js           # 纯逻辑：列表筛选、未读计数、渲染差量签名
+│  ├─ storage.js        # 存储读写、配额降级、角标去重
+│  ├─ opml.js           # OPML 2.0 导入导出
+│  ├─ i18n.js           # 中英文文案与时间格式化
+│  └─ browser-api.js    # Chromium / Firefox API 兼容层
+├─ styles/theme.css     # 设计令牌、主题、动效偏好
+└─ _locales/            # 扩展名称与描述的多语言
+```
+
+`src/lib/view.js` 与 `src/lib/http.js` 不依赖任何浏览器 API，因此 `npm test` 可以直接覆盖
+列表筛选、未读计数、渲染差量签名、字符集识别与限长读取等关键逻辑。
+
 ## 本地构建与安装 / Local Build & Install
 
 需要 Node.js 18+（零第三方 npm 依赖）：
 
 ```bash
-# 运行单元测试与语法检查
+# 运行单元测试、语法检查、manifest 与构建产物校验
 npm test
 
 # 构建默认版本 (1.0.0) 或指定版本
