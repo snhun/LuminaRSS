@@ -737,7 +737,9 @@ function renderArticleList() {
       const sep = document.createElement('span');
       sep.textContent = '·';
       const timeSpan = document.createElement('span');
+      timeSpan.className = 'card-time';
       timeSpan.textContent = formatRelativeTime(art.publishedAt);
+      timeSpan.title = formatFullDateTime(art.publishedAt);
       meta.append(feedSpan, sep, timeSpan);
 
       const starBtn = document.createElement('button');
@@ -827,6 +829,7 @@ async function renderReaderPane(forceBodyRefresh = false) {
 
   els.readerFeedName.textContent = feed?.title || '';
   els.readerFeedName.hidden = !feed?.title;
+  if (feed) setLabel(els.readerFeedName, `${t('filterByFeed')} · ${feed.title}`);
   els.readerAuthor.textContent = art.author || '';
   els.readerAuthor.hidden = !art.author;
   els.readerDate.textContent = formatFullDateTime(art.publishedAt);
@@ -850,6 +853,17 @@ async function renderReaderPane(forceBodyRefresh = false) {
     const safeHtml = sanitizeHtml(rawBody, baseUrl);
     mountSafeArticleHtml(els.readerBody, safeHtml, art.excerpt || '');
     els.articleReader.scrollTop = 0;
+  }
+}
+
+/** Rewrite "3 minutes ago" labels in place after the tab was in the background. */
+function refreshRelativeTimes() {
+  for (const card of els.articleList.querySelectorAll('.article-card[data-article-id]')) {
+    const art = articleById.get(card.dataset.articleId);
+    const timeSpan = card.querySelector('.card-time');
+    if (!art || !timeSpan) continue;
+    timeSpan.textContent = formatRelativeTime(art.publishedAt);
+    timeSpan.title = formatFullDateTime(art.publishedAt);
   }
 }
 
@@ -1400,6 +1414,15 @@ on(els.toggleStarBtn, 'click', async () => {
   if (ui.selectedArticleId) await toggleArticleStar(ui.selectedArticleId);
 });
 
+on(els.readerFeedName, 'click', async () => {
+  const art = articleById.get(ui.selectedArticleId);
+  if (!art || !feedById.has(art.feedId)) return;
+  ui.view = `feed:${art.feedId}`;
+  ui.visibleLimit = PAGE_SIZE;
+  updateActiveNavSelection();
+  renderArticleList();
+});
+
 on(els.copyLinkBtn, 'click', async () => {
   const art = articleById.get(ui.selectedArticleId);
   if (!isSafeHttpUrl(art?.link)) return;
@@ -1448,6 +1471,12 @@ on(els.listSummary, 'click', async () => {
 });
 
 setupResizers();
+
+// Timestamps are recomputed lazily: a visible tab that slept through hours should not
+// keep claiming "3 minutes ago" until the next interaction.
+on(document, 'visibilitychange', () => {
+  if (document.visibilityState === 'visible') refreshRelativeTimes();
+});
 
 // Re-clamp on window resize so the reading pane never collapses on a small window.
 let resizeFrame = null;

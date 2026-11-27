@@ -67,17 +67,28 @@ export function createToast(el, durationMs = 2400) {
  * Never throws: any tab/window API failure degrades to opening a fresh tab, because a
  * throw here would abort the popup's `window.close()` and leave the popup stuck open.
  */
+/**
+ * Find an already-open reader tab.
+ *
+ * Listing every tab and matching `tab.url` ourselves is deliberately preferred over
+ * `tabs.query({ url: ... })`: the URL *filter* needs the "tabs" permission in some
+ * browsers, while the URL of the extension's own pages is always readable. A failed
+ * lookup would otherwise open a second reader tab on every click.
+ */
+async function findReaderTab(baseUrl) {
+  try {
+    const tabs = await extApi.tabs.query({});
+    if (!Array.isArray(tabs)) return null;
+    return tabs.find((tab) => typeof tab.url === 'string' && tab.url.startsWith(baseUrl)) || null;
+  } catch (_) {
+    return null;
+  }
+}
+
 export async function openReaderPage(articleId = '') {
   const baseUrl = extApi.runtime.getURL('reader.html');
   const url = articleId ? `${baseUrl}?article=${encodeURIComponent(articleId)}` : baseUrl;
-
-  let existing = null;
-  try {
-    const tabs = await extApi.tabs.query({ url: `${baseUrl}*` });
-    if (Array.isArray(tabs) && tabs.length > 0) existing = tabs[0];
-  } catch (_) {
-    existing = null;
-  }
+  const existing = await findReaderTab(baseUrl);
 
   if (existing && existing.id !== undefined) {
     try {

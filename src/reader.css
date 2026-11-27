@@ -677,6 +677,14 @@ html, body {
   background: var(--accent-soft);
   color: var(--accent-text);
   font-weight: 600;
+  border: none;
+  font-size: inherit;
+  cursor: pointer;
+}
+
+.source-pill:hover {
+  background: var(--accent);
+  color: #ffffff;
 }
 
 .meta-text {
