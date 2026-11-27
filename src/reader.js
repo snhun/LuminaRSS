@@ -273,7 +273,7 @@ function applyContentWidth(width) {
 function applyListCollapsed(collapsed) {
   const isCollapsed = collapsed !== false;
   els.listControls.hidden = isCollapsed;
-  els.controlsToggle.textContent = isCollapsed ? '▸' : '▾';
+  els.controlsToggle.textContent = isCollapsed ? '▶' : '▼';
   els.controlsToggle.setAttribute('aria-expanded', String(!isCollapsed));
   updateListSummary();
 }
@@ -281,7 +281,7 @@ function applyListCollapsed(collapsed) {
 function updateListSummary() {
   if (!els.listSummary) return;
   const collapsed = state.settings.listCollapsed !== false;
-  const parts = describeActiveFilters();
+  const parts = describeActiveFilters(ui);
   if (!collapsed || parts.length === 0) {
     els.listSummary.hidden = true;
     els.listSummary.textContent = '';
@@ -878,6 +878,9 @@ function renderAll(forceBodyRefresh = false) {
   updateSortButton();
   updateFilterRuleBadge();
   applyFontSize(state.settings.fontSize);
+  applyContentWidth(state.settings.contentWidth);
+  applyListCollapsed(state.settings.listCollapsed);
+  if (!resizing) applyColumnWidths(state.settings.columnWidths);
   renderSidebar();
   renderArticleList();
   renderReaderPane(forceBodyRefresh).catch(() => {});

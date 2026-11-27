@@ -462,8 +462,18 @@ for (const [label, manifest] of [['chromium', chromiumManifest], ['firefox', fir
 }
 assert.ok(chromiumManifest.background.service_worker, 'chromium must use a service worker');
 assert.ok(Array.isArray(firefoxManifest.background.scripts), 'firefox must use background scripts');
-assert.equal(firefoxManifest.background.type, 'module', 'firefox event page is an ES module (FF 112+)');
-assert.ok(Number(firefoxManifest.browser_specific_settings.gecko.strict_min_version.split('.')[0]) >= 112);
+assert.equal(firefoxManifest.background.type, 'module', 'firefox event page is an ES module');
+const gecko = firefoxManifest.browser_specific_settings.gecko;
+assert.ok(
+  Number(gecko.strict_min_version.split('.')[0]) >= 128,
+  'AMO requires a currently supported minimum (128 ESR or newer)'
+);
+// AMO rejects new submissions without a data-collection declaration.
+assert.deepEqual(
+  gecko.data_collection_permissions,
+  { required: ['none'] },
+  'the extension must declare that it collects no data'
+);
 
 // 18. Built packages inherit the manifest contract and the shared runtime modules
 const rebuilt = buildAll('3.0.0');

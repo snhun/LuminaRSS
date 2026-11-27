@@ -61,6 +61,7 @@ html, body {
   padding: 12px 14px;
   border-bottom: 1px solid var(--border-color);
   gap: 8px;
+  min-width: 0;
 }
 
 .brand-icon {
@@ -73,13 +74,15 @@ html, body {
   font-size: 15px;
   font-weight: 700;
   white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .sidebar-header-actions {
   display: flex;
   align-items: center;
-  flex-wrap: wrap;
   gap: 4px;
+  flex-shrink: 0;
 }
 
 .nav-section {
@@ -128,9 +131,9 @@ html, body {
 }
 
 .nav-icon {
-  width: 16px;
+  width: 18px;
   text-align: center;
-  font-size: 13px;
+  font-size: 14px;
 }
 
 .feeds-header {
@@ -241,10 +244,10 @@ html, body {
   background: transparent;
   color: var(--text-muted);
   cursor: pointer;
-  padding: 2px 4px;
+  padding: 3px 5px;
   border-radius: 4px;
-  font-size: 12px;
-  line-height: 1;
+  font-size: 13px;
+  line-height: 1.2;
 }
 
 .mini-btn:hover {
@@ -321,9 +324,10 @@ html, body {
 }
 
 .controls-toggle {
-  width: 26px;
-  height: 26px;
-  padding: 4px;
+  width: 30px;
+  height: 30px;
+  padding: 0;
+  /* Solid triangles read better than the small ▸/▾ pair at this box size. */
   font-size: 12px;
   line-height: 1;
 }
@@ -499,8 +503,8 @@ html, body {
   background: transparent;
   cursor: pointer;
   color: var(--border-strong);
-  font-size: 14px;
-  padding: 0 2px;
+  font-size: 16px;
+  padding: 0 3px;
   line-height: 1;
 }
 

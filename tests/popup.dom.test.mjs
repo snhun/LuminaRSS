@@ -1,0 +1,131 @@
+/**
+ * Popup smoke test: executes src/popup.js against the minimal DOM shim so its render
+ * pass and click handlers are covered too. Any handler rejection fails the run.
+ */
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { installGlobals } from './dom-shim.mjs';
+
+const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+const html = fs.readFileSync(path.join(ROOT, 'src/popup.html'), 'utf8');
+
+const failures = [];
+process.on('unhandledRejection', (err) => failures.push(err));
+
+const store = new Map([
+  ['settings', { lang: 'zh_CN', theme: 'system', refreshInterval: 30, maxArticlesPerFeed: 80 }],
+  ['feeds', [{ id: 'f1', url: 'https://a.test/rss', title: 'A 订阅源', folder: '', icon: '' }]],
+  ['articles', [
+    { id: 'a1', feedId: 'f1', title: '未读一', read: false, starred: false, publishedAt: Date.now() - 60_000 },
+    { id: 'a2', feedId: 'f1', title: '未读二', read: false, starred: false, publishedAt: Date.now() - 120_000 },
+    { id: 'a3', feedId: 'f1', title: '已读', read: true, starred: false, publishedAt: Date.now() - 180_000 },
+  ]],
+  ['filterRules', []],
+]);
+
+const sent = [];
+let createdTabs = 0;
+globalThis.chrome = {
+  runtime: {
+    id: 'test-extension',
+    getURL: (p) => `chrome-extension://test/${p}`,
+    sendMessage: async (message) => {
+      sent.push(message);
+      if (message?.type === 'ADD_FEED') return { ok: true, feed: { title: '新订阅源' } };
+      if (message?.type === 'REFRESH_FEEDS') return { ok: true, newCount: 0, errors: [], skipped: 0 };
+      return { ok: true, settings: store.get('settings') };
+    },
+    onMessage: { addListener() {} },
+  },
+  storage: {
+    local: {
+      async get(keys) {
+        if (keys === null || keys === undefined) return Object.fromEntries(store);
+        const list = Array.isArray(keys) ? keys : [keys];
+        const out = {};
+        for (const key of list) if (store.has(key)) out[key] = store.get(key);
+        return out;
+      },
+      async set(obj) { for (const [k, v] of Object.entries(obj)) store.set(k, v); },
+      async remove(keys) { for (const key of Array.isArray(keys) ? keys : [keys]) store.delete(key); },
+      async getKeys() { return [...store.keys()]; },
+      async getBytesInUse() { return 512; },
+    },
+    onChanged: { addListener() {} },
+  },
+  action: {
+    setBadgeText: async () => {},
+    setBadgeBackgroundColor: async () => {},
+    setBadgeTextColor: async () => {},
+    setPopup: async () => {},
+  },
+  tabs: {
+    query: async () => [],
+    update: async () => ({}),
+    create: async () => { createdTabs += 1; return { id: 7 }; },
+    sendMessage: async () => ({ ok: true }),
+  },
+  windows: { update: async () => ({}) },
+  scripting: { executeScript: async () => [] },
+};
+
+const { doc } = installGlobals({ html, url: 'chrome-extension://test/popup.html' });
+const tick = (ms = 0) => new Promise((resolve) => setTimeout(resolve, ms));
+
+await import('../src/popup.js');
+await tick(30);
+
+const byId = (id) => doc.getElementById(id);
+const toast = byId('toast');
+const expectNoError = (label) => {
+  assert.notEqual(toast.textContent, '操作失败，请稍后重试', `${label} must not surface an error toast`);
+  assert.equal(failures.length, 0, `${label} rejected: ${failures.map(String).join(' | ')}`);
+};
+
+// initial render
+assert.equal(byId('unreadBadge').textContent, '2');
+assert.equal(byId('unreadBadge').hidden, false);
+assert.equal(byId('articleList').querySelectorAll('.article-item[data-article-id]').length, 2);
+assert.equal(byId('emptyState').hidden, true);
+assert.equal(byId('detectedSection').hidden, true);
+expectNoError('initial render');
+
+byId('themeToggleBtn').dispatchEvent({ type: 'click' });
+await tick(10);
+assert.notEqual(toast.textContent, '');
+expectNoError('theme toggle');
+
+byId('langToggleBtn').dispatchEvent({ type: 'click' });
+await tick(10);
+assert.equal(byId('langToggleBtn').textContent, '中文', 'language toggle flips its label');
+expectNoError('language toggle');
+
+byId('refreshBtn').dispatchEvent({ type: 'click' });
+await tick(20);
+assert.ok(sent.some((m) => m.type === 'REFRESH_FEEDS'), 'refresh asks the background');
+expectNoError('refresh');
+
+byId('quickAddInput').value = 'https://new.example.com/feed.xml';
+byId('quickAddForm').dispatchEvent({ type: 'submit' });
+await tick(20);
+assert.ok(sent.some((m) => m.type === 'ADD_FEED'), 'quick add sends ADD_FEED');
+expectNoError('quick add');
+
+const item = byId('articleList').querySelector('.article-item[data-article-id]');
+item.dispatchEvent({ type: 'click', target: item });
+await tick(20);
+assert.equal(createdTabs, 1, 'opening an article must create the reader tab');
+expectNoError('open reader from an article');
+
+// Reuse path: an already-open reader tab must be focused instead of duplicated
+globalThis.chrome.tabs.query = async () => ([
+  { id: 9, url: 'chrome-extension://test/reader.html', windowId: 1 },
+]);
+byId('openReaderBtn').dispatchEvent({ type: 'click' });
+await tick(20);
+assert.equal(createdTabs, 1, 'an existing reader tab must be reused, not duplicated');
+expectNoError('open reader (reuse)');
+
+console.log(`POPUP DOM SMOKE PASSED: render, theme/language toggles, refresh, quick add (${sent.length} background messages).`);

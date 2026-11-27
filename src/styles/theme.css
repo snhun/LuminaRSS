@@ -141,7 +141,10 @@ a:hover {
   display: flex;
   align-items: center;
   gap: 8px;
+  /* Must be able to shrink: English labels are noticeably longer than the Chinese ones. */
+  flex: 1 1 auto;
   min-width: 0;
+  overflow: hidden;
 }
 
 .btn {
@@ -214,9 +217,13 @@ a:hover {
 }
 
 .btn-icon {
-  padding: 6px;
+  /* Square box with a centred, readable glyph: 13px glyphs inside 30px read as tiny. */
+  padding: 0;
   width: 30px;
   height: 30px;
+  font-size: 16px;
+  line-height: 1;
+  flex-shrink: 0;
 }
 
 .badge {

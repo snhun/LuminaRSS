@@ -1,0 +1,192 @@
+/**
+ * Reader smoke test: executes src/reader.js against a minimal DOM shim so UI wiring,
+ * render passes and click handlers are actually exercised (they are not reachable from
+ * the pure-module tests). Fails on any handler error, which surfaces as a toast.
+ */
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { installGlobals } from './dom-shim.mjs';
+
+const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+const html = fs.readFileSync(path.join(ROOT, 'src/reader.html'), 'utf8');
+
+// ---------------------------------------------------------------- storage mock
+const store = new Map();
+const now = Date.now();
+store.set('settings', {
+  lang: 'zh_CN',
+  theme: 'system',
+  fontSize: 'medium',
+  contentWidth: 'medium',
+  clickAction: 'popup',
+  listCollapsed: true,
+  columnWidths: { sidebar: 260, list: 340 },
+  refreshInterval: 30,
+  notifyNew: false,
+  autoMarkRead: true,
+  maxArticlesPerFeed: 80,
+});
+store.set('feeds', [
+  {
+    id: 'f1', url: 'https://a.test/rss', title: 'A 订阅源', folder: '科技',
+    icon: '', etag: '', lastModified: '', lastFetched: 0, lastError: '',
+  },
+]);
+store.set('articles', [
+  {
+    id: 'a1', feedId: 'f1', title: '第一篇文章', link: 'https://a.test/1',
+    excerpt: '摘要一', author: '作者', publishedAt: now - 60_000, read: false, starred: false,
+  },
+  {
+    id: 'a2', feedId: 'f1', title: '第二篇文章', link: 'https://a.test/2',
+    excerpt: '摘要二', author: '', publishedAt: now - 3_600_000, read: true, starred: true,
+  },
+]);
+store.set('filterRules', []);
+
+const sent = [];
+const storageListeners = [];
+
+globalThis.chrome = {
+  runtime: {
+    id: 'test-extension',
+    getURL: (p) => `chrome-extension://test/${p}`,
+    sendMessage: async (message) => {
+      sent.push(message);
+      return { ok: true, settings: { ...store.get('settings'), ...(message?.settings || {}) } };
+    },
+    onMessage: { addListener() {} },
+    onInstalled: { addListener() {} },
+    onStartup: { addListener() {} },
+  },
+  storage: {
+    local: {
+      async get(keys) {
+        if (keys === null || keys === undefined) return Object.fromEntries(store);
+        const list = Array.isArray(keys) ? keys : [keys];
+        const out = {};
+        for (const key of list) if (store.has(key)) out[key] = store.get(key);
+        return out;
+      },
+      async set(obj) {
+        for (const [key, value] of Object.entries(obj)) store.set(key, value);
+        for (const fn of storageListeners) fn(Object.fromEntries(Object.keys(obj).map((k) => [k, {}])), 'local');
+      },
+      async remove(keys) {
+        for (const key of Array.isArray(keys) ? keys : [keys]) store.delete(key);
+      },
+      async getKeys() { return [...store.keys()]; },
+      async getBytesInUse() { return 1024; },
+    },
+    onChanged: { addListener(fn) { storageListeners.push(fn); } },
+  },
+  action: {
+    setBadgeText: async () => {},
+    setBadgeBackgroundColor: async () => {},
+    setBadgeTextColor: async () => {},
+    setPopup: async () => {},
+    onClicked: { addListener() {} },
+  },
+  alarms: { get: async () => undefined, create: async () => {}, clear: async () => {}, onAlarm: { addListener() {} } },
+  notifications: { create: async () => {}, onClicked: { addListener() {} } },
+  tabs: { query: async () => [], update: async () => ({}), create: async () => ({ id: 1 }), sendMessage: async () => ({ ok: true }) },
+  windows: { update: async () => ({}) },
+  scripting: { executeScript: async () => [] },
+};
+
+// ---------------------------------------------------------------- DOM + module
+const { doc } = installGlobals({ html, url: 'chrome-extension://test/reader.html' });
+
+const handlerErrors = [];
+const originalError = console.error;
+console.error = (...args) => {
+  if (String(args[0]).includes('[Lumina RSS]')) handlerErrors.push(args[1]);
+  originalError(...args);
+};
+
+const tick = (ms = 0) => new Promise((resolve) => setTimeout(resolve, ms));
+
+await import('../src/reader.js');
+await tick(20);
+
+const toast = doc.getElementById('toast');
+const byId = (id) => doc.getElementById(id);
+
+function assertNoToast(label) {
+  assert.equal(
+    toast.textContent,
+    '',
+    `${label} must not surface an error toast (got "${toast.textContent}")`
+  );
+  assert.equal(handlerErrors.length, 0, `${label} threw: ${handlerErrors.map(String).join(' | ')}`);
+}
+
+// ---------------------------------------------------------------- initial render
+assert.ok(byId('feedTree').querySelectorAll('.feed-row[data-feed-id]').length === 1, 'sidebar should render the feed row');
+assert.equal(byId('countAll').textContent, '2');
+assert.equal(byId('countUnread').textContent, '1');
+assert.equal(byId('articleList').querySelectorAll('.article-card[data-article-id]').length, 2, 'list should render both cards');
+assert.equal(byId('listControls').hidden, true, 'controls start collapsed');
+assert.equal(byId('controlsToggle').textContent, '▶');
+assert.equal(byId('controlsToggle').getAttribute('aria-expanded'), 'false');
+assert.equal(
+  byId('appShell').style.getPropertyValue('--sidebar-w'),
+  '260px',
+  'saved pane widths must be applied on load'
+);
+assert.ok(
+  byId('articleReader').classList.contains('width-medium'),
+  'saved article width must be applied on load'
+);
+assertNoToast('initial render');
+
+// ---------------------------------------------------------------- interactions
+byId('controlsToggle').dispatchEvent({ type: 'click' });
+await tick(10);
+assert.equal(byId('listControls').hidden, false, 'toggle expands the controls');
+assertNoToast('collapse toggle');
+
+byId('langQuickBtn').dispatchEvent({ type: 'click' });
+await tick(10);
+assert.equal(byId('langQuickBtn').textContent, '中文', 'language switch flips the label');
+assert.ok(byId('currentViewTitle').textContent.includes('Articles') || byId('currentViewTitle').textContent.length > 0);
+assertNoToast('language switch');
+
+byId('langQuickBtn').dispatchEvent({ type: 'click' });
+await tick(10);
+assertNoToast('language switch back');
+
+const card = byId('articleList').querySelector('.article-card[data-article-id]');
+card.dispatchEvent({ type: 'click', target: card });
+await tick(20);
+assert.equal(byId('articleReader').hidden, false, 'selecting an article opens the reader pane');
+assertNoToast('article selection');
+
+byId('markAllReadBtn').dispatchEvent({ type: 'click' });
+await tick(20);
+assert.equal(byId('countUnread').textContent, '0', 'mark-all-read clears the unread count');
+assertNoToast('mark all read');
+
+byId('settingsBtn').dispatchEvent({ type: 'click' });
+await tick(10);
+assert.equal(byId('settingsModal').hidden, false, 'settings modal opens');
+assertNoToast('open settings');
+
+byId('saveSettingsBtn').dispatchEvent({ type: 'click' });
+await tick(20);
+assertNoToast('save settings');
+
+byId('filterRulesBtn').dispatchEvent({ type: 'click' });
+await tick(10);
+assert.equal(byId('filterModal').hidden, false, 'filter modal opens');
+assertNoToast('open filter rules');
+
+byId('searchInput').value = '第一';
+byId('searchInput').dispatchEvent({ type: 'input' });
+await tick(200);
+assertNoToast('search input');
+
+console.error = originalError;
+console.log(`READER DOM SMOKE PASSED: initial render, collapse toggle, language switch, article selection, mark-all-read, settings and filter modals, search (${sent.length} background messages).`);

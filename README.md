@@ -9,7 +9,7 @@
 
 ## 中文
 
-流光 RSS 是一款浏览器扩展阅读器，支持 **Chrome / Edge / Brave / Arc** 与 **Firefox 112+**。
+流光 RSS 是一款浏览器扩展阅读器，支持 **Chrome / Edge / Brave / Arc** 与 **Firefox 128+**。
 它为订阅而设计：没有账号、没有服务器、没有推荐算法，所有数据都留在你自己的浏览器里。
 
 ### 主要功能
@@ -53,7 +53,7 @@
 
 ## English
 
-Lumina RSS is a browser extension feed reader for **Chrome / Edge / Brave / Arc** and **Firefox 112+**.
+Lumina RSS is a browser extension feed reader for **Chrome / Edge / Brave / Arc** and **Firefox 128+**.
 It is built for subscribing: no account, no server, no recommendation feed — everything stays in your browser.
 
 ### Features
