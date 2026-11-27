@@ -10,6 +10,14 @@ import { sanitizeFilterRules, compileFilterRules, isArticleHidden } from './filt
 
 const MAX_BODY_CHARS = 150_000;
 const QUOTA_BODY_CHARS = 40_000;
+// Total article-body characters written in a single storage.set(). Bodies are written
+// newest-first, so an oversized refresh degrades to "older articles show their excerpt"
+// instead of serialising tens of megabytes at once.
+const MAX_BODY_CHARS_PER_SAVE = 4_000_000;
+const QUOTA_BODY_CHARS_PER_SAVE = 1_000_000;
+
+/** Upper bound on subscriptions, so a huge OPML import cannot turn into 10k fetches. */
+export const MAX_FEEDS = 300;
 const BODY_KEY_PREFIX = 'body:';
 const VALID_THEMES = new Set(['system', 'light', 'dark']);
 const VALID_FONT_SIZES = new Set(['small', 'medium', 'large']);
@@ -219,15 +227,26 @@ async function pruneOrphanBodies(articles) {
   return stale.length;
 }
 
-function buildPayload(feeds, articles, newBodies, bodyLimit = MAX_BODY_CHARS) {
+function buildPayload(
+  feeds,
+  articles,
+  newBodies,
+  bodyLimit = MAX_BODY_CHARS,
+  totalBodyBudget = MAX_BODY_CHARS_PER_SAVE
+) {
   const payload = { feeds, articles };
-  if (newBodies && typeof newBodies === 'object') {
-    const keptIds = new Set(articles.map((a) => a.id));
-    for (const [id, html] of Object.entries(newBodies)) {
-      if (keptIds.has(id) && html) {
-        payload[bodyKey(id)] = capBody(html, bodyLimit);
-      }
-    }
+  if (!newBodies || typeof newBodies !== 'object') return payload;
+
+  // Iterating `articles` (newest first) instead of the body map means a tight budget
+  // keeps the freshest bodies and simply skips the rest.
+  let budget = totalBodyBudget;
+  for (const article of articles) {
+    if (budget <= 0) break;
+    const html = newBodies[article.id];
+    if (!html) continue;
+    const body = capBody(html, bodyLimit);
+    payload[bodyKey(article.id)] = body;
+    budget -= body.length;
   }
   return payload;
 }
@@ -252,7 +271,9 @@ export function saveFeedsAndArticles(feeds, articles, newBodies = null, prune = 
       prunedAlready = true;
 
       try {
-        await extApi.storage.local.set(buildPayload(feeds, savedArticles, newBodies, QUOTA_BODY_CHARS));
+        await extApi.storage.local.set(
+          buildPayload(feeds, savedArticles, newBodies, QUOTA_BODY_CHARS, QUOTA_BODY_CHARS_PER_SAVE)
+        );
       } catch (err2) {
         if (!/quota/i.test(String(err2?.message || err2))) throw err2;
 

@@ -19,7 +19,7 @@ import {
   UNSAFE_ATTRIBUTES,
 } from '../src/lib/sanitizer.js';
 import { parseOpml, generateOpml } from '../src/lib/opml.js';
-import { MESSAGES, DEFAULT_LANG, setLanguage, t } from '../src/lib/i18n.js';
+import { MESSAGES, DEFAULT_LANG, setLanguage, t, importResultMessage } from '../src/lib/i18n.js';
 import {
   sanitizeFilterRules,
   compileFilterRules,
@@ -791,4 +791,57 @@ assert.ok(nodeVersionMatch, 'workflow must pin a node-version');
 assert.ok(Number(nodeVersionMatch[1]) >= 20, `CI Node ${nodeVersionMatch[1]} is end-of-life`);
 assert.match(workflowYml, /if-no-files-found:\s*error/, 'missing artifacts must fail the job');
 
-console.log('ALL TESTS PASSED: parser (item cap + type coercion), HTML discovery, strict XSS sanitizer (shared deny-lists), bounded excerpts, filter rules + ReDoS guard, reader view derivation (filter/count/change signatures), HTTP charset + byte-ceiling helpers, storage (quota recovery, articles-only writes, badge dedupe, row normalisation, tag-safe body cap), OPML, i18n, CSS regression, JS syntax, CSP/i18n/a11y wiring, manifest contract, build validation, CI runtime, and build stamping verified.');
+// 29. A single refresh write is bounded: bodies are written newest-first within a budget
+for (const key of [...memStore.keys()]) {
+  if (key.startsWith('body:')) memStore.delete(key);
+}
+const bulkArticles = Array.from({ length: 60 }, (_v, i) => ({
+  id: `bulk${i}`,
+  feedId: 'f9',
+  title: `Bulk ${i}`,
+  read: false,
+  starred: false,
+  publishedAt: 10_000 - i,
+}));
+const bulkBodies = {};
+for (const article of bulkArticles) bulkBodies[article.id] = `<p>${'x'.repeat(149_000)}</p>`;
+const savedBulk = await storageMod.saveFeedsAndArticles(
+  [{ id: 'f9', url: 'https://nine.example.com/rss', title: 'Nine' }],
+  bulkArticles,
+  bulkBodies,
+  false,
+  []
+);
+assert.equal(savedBulk.length, 60, 'metadata for every article is still stored');
+const writtenBodies = [...memStore.keys()].filter((key) => key.startsWith('body:'));
+assert.ok(writtenBodies.length > 10, 'the budget should still store a useful number of bodies');
+assert.ok(writtenBodies.length < bulkArticles.length, 'the budget must cap bodies per write');
+assert.ok(writtenBodies.includes('body:bulk0'), 'newest articles keep their bodies');
+assert.ok(!writtenBodies.includes('body:bulk59'), 'oldest articles fall back to excerpts');
+for (const key of writtenBodies) {
+  assert.ok(memStore.get(key).length <= 150_000, 'each stored body still respects the per-body cap');
+}
+
+// 30. Feed cap + import summary shared by popup and reader
+assert.equal(storageMod.MAX_FEEDS, 300);
+setLanguage('zh_CN');
+assert.ok(importResultMessage({ added: 3, limitSkipped: 0, max: 300 }).includes('3'));
+assert.ok(importResultMessage({ added: 0, limitSkipped: 5, max: 300 }).includes('5'));
+assert.equal(importResultMessage({ added: 0, limitSkipped: 0, max: 300 }), MESSAGES.zh_CN.opmlImportEmpty);
+assert.ok(importResultMessage({ added: 300, limitSkipped: 2, max: 300 }).includes('300'));
+setLanguage('en');
+assert.ok(importResultMessage({ added: 1, limitSkipped: 1, max: 300 }).includes('300'));
+setLanguage('zh_CN');
+
+// 31. Product docs stay bilingual and drive the release body
+const readme = fs.readFileSync(path.join(ROOT, 'README.md'), 'utf8');
+assert.match(readme, /^## 中文$/m, 'README needs a Chinese introduction');
+assert.match(readme, /^## English$/m, 'README needs an English introduction');
+const releaseNotes = fs.readFileSync(path.join(ROOT, 'RELEASE_NOTES.md'), 'utf8');
+assert.match(releaseNotes, /^## 中文$/m, 'release notes need a Chinese introduction');
+assert.match(releaseNotes, /^## English$/m, 'release notes need an English introduction');
+assert.match(workflowYml, /--notes-file RELEASE_NOTES\.md/, 'releases must use the bilingual notes file');
+assert.ok(!workflowYml.includes('--generate-notes'), 'release body must not be auto-generated commit notes');
+assert.match(workflowYml, /default:\s*'1\.0\.0'/, 'the workflow version input must default to 1.0.0');
+
+console.log('ALL TESTS PASSED: parser (item cap + type coercion), HTML discovery, strict XSS sanitizer (shared deny-lists), bounded excerpts, filter rules + ReDoS guard, reader view derivation (filter/count/change signatures), HTTP charset + byte-ceiling helpers, storage (quota recovery, articles-only writes, badge dedupe, row normalisation, tag-safe body cap, per-write body budget), feed cap, OPML, i18n, CSS regression, JS syntax, CSP/i18n/a11y wiring, bilingual docs, manifest contract, build validation, CI runtime, and build stamping verified.');

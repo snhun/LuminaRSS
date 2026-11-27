@@ -7,12 +7,12 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: '插件版本号 (SemVer，例如 1.2.0)；留空则使用 package.json 中的版本'
+        description: '版本号，默认 1.0.0'
         required: false
-        default: ''
+        default: '1.0.0'
         type: string
       publish_release:
-        description: '是否推送到 GitHub Releases'
+        description: '发布到 GitHub Releases'
         required: true
         default: false
         type: boolean
@@ -81,10 +81,13 @@ jobs:
           CHROME_ZIP="dist/lumina-rss-reader-chromium-v${VER}.zip"
           FIREFOX_ZIP="dist/lumina-rss-reader-firefox-v${VER}.zip"
 
+          [ -f RELEASE_NOTES.md ] || { echo "::error::RELEASE_NOTES.md is missing"; exit 1; }
+
           if gh release view "$TAG" >/dev/null 2>&1; then
             gh release upload "$TAG" "$CHROME_ZIP" "$FIREFOX_ZIP" --clobber
+            gh release edit "$TAG" --notes-file RELEASE_NOTES.md
           else
             gh release create "$TAG" "$CHROME_ZIP" "$FIREFOX_ZIP" \
-              --title "Lumina RSS Reader $TAG" \
-              --generate-notes
+              --title "流光 RSS 阅读器 $TAG · Lumina RSS Reader" \
+              --notes-file RELEASE_NOTES.md
           fi

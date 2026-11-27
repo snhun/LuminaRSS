@@ -18,6 +18,7 @@ import { setLanguage, t } from './lib/i18n.js';
 import { compileFilterRules, applyIngestionRules, sanitizeFilterRules } from './lib/filters.js';
 import {
   STARTER_FEEDS,
+  MAX_FEEDS,
   sanitizeSettings,
   getStorageState,
   getArticlesOnly,
@@ -137,6 +138,9 @@ async function addFeed({ url, title, folder }) {
     throw new Error('INVALID_URL');
   }
   const initialState = await getStorageState();
+  if (initialState.feeds.length >= MAX_FEEDS) {
+    throw new Error('FEED_LIMIT');
+  }
   if (initialState.feeds.some((f) => f.url.toLowerCase() === cleanUrl.toLowerCase())) {
     throw new Error('ALREADY_EXISTS');
   }
@@ -167,6 +171,9 @@ async function addFeed({ url, title, folder }) {
 
   return await enqueueStateMutation(async () => {
     const freshState = await getStorageState();
+    if (freshState.feeds.length >= MAX_FEEDS) {
+      throw new Error('FEED_LIMIT');
+    }
     const targetLower = cleanUrl.toLowerCase();
     const finalLower = (res.finalUrl || cleanUrl).toLowerCase();
     if (freshState.feeds.some((f) => {
@@ -476,15 +483,21 @@ function refreshFeeds(targetFeedId = null, isBackground = false) {
 }
 
 async function importFeedList(entries) {
-  const added = await enqueueStateMutation(async () => {
+  const result = await enqueueStateMutation(async () => {
     const state = await getStorageState();
     const existingUrls = new Set(state.feeds.map((f) => f.url.toLowerCase()));
     let count = 0;
+    let limitSkipped = 0;
 
     for (const entry of entries) {
       const cleanUrl = (entry.url || '').trim();
       if (!cleanUrl || !/^https?:\/\//i.test(cleanUrl)) continue;
       if (existingUrls.has(cleanUrl.toLowerCase())) continue;
+      // A 5 MB OPML can hold tens of thousands of outlines; stop at the cap and report it.
+      if (state.feeds.length >= MAX_FEEDS) {
+        limitSkipped += 1;
+        continue;
+      }
       existingUrls.add(cleanUrl.toLowerCase());
 
       state.feeds.push({
@@ -506,13 +519,13 @@ async function importFeedList(entries) {
     if (count > 0) {
       await saveFeedsOnly(state.feeds);
     }
-    return count;
+    return { added: count, limitSkipped };
   });
 
-  if (added > 0) {
+  if (result.added > 0) {
     refreshFeeds(null, false).catch(() => {});
   }
-  return { added };
+  return { ...result, max: MAX_FEEDS };
 }
 
 function setArticleFlags({ articleId, read, starred }) {

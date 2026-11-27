@@ -1,97 +1,108 @@
-# 流光 RSS 阅读器 / Lumina RSS Reader
+# 流光 RSS 阅读器 · Lumina RSS Reader
 
-简洁、高性能的跨浏览器 Manifest V3 RSS / Atom / JSON Feed 阅读器扩展，支持 **Chromium（Chrome / Edge / Brave / Arc）** 与 **Firefox（112+）**。默认简体中文界面，支持一键切换英文。
+> 干净、快速、跨浏览器的 RSS / Atom / JSON Feed 阅读器扩展，中文界面优先，随时切换英文。
+> A clean, fast, cross-browser RSS / Atom / JSON Feed reader with a Chinese-first interface and instant English switch.
 
-## 特性亮点 / Features
+**中文** ｜ [English](#english) ｜ [开发与发布](#开发与发布--development--release)
 
-- **多格式订阅解析**：纯 JS 零依赖解析器，支持 RSS 2.0、RSS 1.0 (RDF)、Atom 1.0、JSON Feed 1.0/1.1；单个订阅源单次解析上限 1000 条，异常源不会撑爆内存。
-- **网页订阅源自动嗅探**：点击工具栏图标自动识别当前网页的 RSS/Atom 订阅链接并一键订阅。
-- **智能文章过滤与筛选**：支持关键词与 `/正则/` 规则（可按标题/摘要/作者与指定订阅源生效），提供**屏蔽隐藏、自动标为已读、自动收藏、高亮标记**四种动作，并支持按时间范围（24 小时 / 7 天 / 30 天）与新旧排序快速筛选。
-- **三栏全页阅读器**：支持分组管理、未读/收藏视图、实时防抖搜索、分页渲染、正文字号调节、深浅色与跟随系统主题。
-- **高性能与低资源占用**：
-  - 元数据与正文分离存储，正文按 `body:<id>` 键按需读取；LRU 缓存同时受条数与字节数双上限约束。
-  - 已读 / 收藏等轻量变更只重写 `articles`，连续「打开即已读」还会合并成一次批量写入，避免整表反复落盘。
-  - 侧边栏与文章列表按内容签名做差量渲染：没有实际变化时不重建 DOM，收藏夹图标不重复请求，滚动位置保持不变。
-  - HTTP `ETag` / `Last-Modified`（`304 Not Modified`）条件刷新，无变化时零写入。
-  - 刷新按「最久未更新优先」排队；单轮网络耗时超过 3 分钟自动收尾并落盘，避免后台被浏览器回收后白跑一趟。
-  - 流式字节上限防护（单源 5MB）+ 统一串行状态写队列 + 存储配额不足时的分级降级。
-- **中英文双语**：默认简体中文，弹窗与阅读器内随时一键切换 `中文 / EN`。
-- **OPML 导入导出 & 快捷键**：支持标准 OPML 2.0 迁移；快捷键 `J`/`K` 切换、`M` 已读、`S` 收藏、`O` 原文、`R` 刷新、`/` 搜索。
+---
 
-## 安全设计 / Security
+## 中文
 
-- 正文经过**双层清洗**：正则清洗（移除 `script`/`style`/`iframe`/`svg`/`form` 等元素与所有 `on*`、内联样式、`srcset`、`formaction` 等属性）后，再用 `DOMParser` 构建 DOM 并二次遍历清除，两层共用同一份禁用清单。
-- 链接协议白名单：`http(s)`、锚点、`mailto:`（仅 `href`）、`data:image/*;base64`（仅 `img src`）；其余（如 `javascript:`、实体编码绕过）一律替换为 `#`，外链强制 `target="_blank" rel="noopener noreferrer"`。
-- 过滤规则的正则带 ReDoS 防护：拒绝嵌套量词（如 `(a+)+`），匹配输入长度截断，非法正则自动回退为字面量匹配。
-- 抓取订阅源统一使用 `credentials: 'omit'`，不携带任何 Cookie，且限制响应体大小与请求超时。
+流光 RSS 是一款浏览器扩展阅读器，支持 **Chrome / Edge / Brave / Arc** 与 **Firefox 112+**。
+它为订阅而设计：没有账号、没有服务器、没有推荐算法，所有数据都留在你自己的浏览器里。
 
-## 权限说明 / Permissions
+### 主要功能
+
+- **全格式订阅**：RSS 2.0、RSS 1.0、Atom 1.0、JSON Feed 1.0/1.1，一个输入框通吃。
+- **网页订阅源嗅探**：打开任意网站点击工具栏图标，自动列出该页面的订阅链接，一键订阅。
+- **过滤规则**：关键词或 `/正则/`，可限定标题/摘要/作者与指定订阅源，动作为**屏蔽隐藏、自动已读、自动收藏、高亮标记**。
+- **三栏阅读器**：订阅源分组、未读与收藏视图、实时搜索、时间范围筛选、正文分页、字号调节、深浅色与跟随系统。
+- **中英文双语**：界面默认简体中文，弹窗与阅读器内一键切换 `中文 / EN`。
+- **OPML 导入导出**：与其它阅读器互通的迁移方式。
+
+### 安装
+
+1. 下载或构建扩展包（见下文「开发与发布」）。
+2. **Chrome / Edge / Brave**：打开 `chrome://extensions/`，开启开发者模式 → 加载已解压的扩展程序 → 选择 `dist/chromium/`。
+3. **Firefox**：打开 `about:debugging#/runtime/this-firefox` → 临时载入附加组件 → 选择 `dist/firefox/manifest.json`。
+
+### 快捷键
+
+`J` / `K` 切换文章 · `M` 已读 · `S` 收藏 · `O` 打开原文 · `R` 全部刷新 · `/` 搜索。
+
+### 隐私与权限
+
+数据只存在本地扩展存储中，不联网上报任何使用信息；抓取订阅源时不携带 Cookie（`credentials: 'omit'`）。
+正文经过正则 + DOM 双层清洗，脚本、内联事件与危险协议一律拦截。
+
+所需权限与用途：
 
 | 权限 | 用途 |
 | --- | --- |
-| `storage`、`unlimitedStorage` | 保存订阅元数据与文章；正文缓存可能超出默认 10 MB 配额 |
-| `alarms` | 定时后台刷新订阅源 |
-| `notifications` | 新文章桌面通知（默认关闭，可在设置中开启） |
-| `activeTab`、`scripting` | 点击图标时读取当前页 `<link rel="alternate">` 以嗅探订阅源 |
-| `host_permissions: <all_urls>` | 抓取任意站点的订阅源（不读取页面内容，仅按需注入嗅探脚本） |
+| `storage`、`unlimitedStorage` | 保存订阅与文章；正文缓存可能超过默认 10 MB 配额 |
+| `alarms` | 定时后台刷新 |
+| `notifications` | 新文章桌面通知（默认关闭） |
+| `activeTab`、`scripting` | 点击图标时读取当前页的订阅链接 |
+| `<all_urls>` | 抓取任意站点的订阅源 |
 
-## 项目结构 / Layout
+---
 
-```
-src/
-├─ background.js        # 后台：定时刷新、抓取解析、状态写队列、消息路由
-├─ popup.html/js        # 工具栏弹窗：未读预览、订阅源嗅探、快速订阅
-├─ reader.html/js/css   # 三栏全屏阅读器
-├─ lib/
-│  ├─ parser.js         # RSS 2.0 / RSS 1.0 / Atom / JSON Feed 解析
-│  ├─ sanitizer.js      # 正文清洗（正则 + DOM 双层）与摘要生成
-│  ├─ http.js           # 流式限长读取、BOM/Content-Type/XML/HTML 字符集识别
-│  ├─ filters.js        # 过滤规则引擎（关键词 / 正则 / ReDoS 防护）
-│  ├─ view.js           # 纯逻辑：列表筛选、未读计数、渲染差量签名
-│  ├─ storage.js        # 存储读写、配额降级、角标去重
-│  ├─ opml.js           # OPML 2.0 导入导出
-│  ├─ i18n.js           # 中英文文案与时间格式化
-│  └─ browser-api.js    # Chromium / Firefox API 兼容层
-├─ styles/theme.css     # 设计令牌、主题、动效偏好
-└─ _locales/            # 扩展名称与描述的多语言
-```
+## English
 
-`src/lib/view.js` 与 `src/lib/http.js` 不依赖任何浏览器 API，因此 `npm test` 可以直接覆盖
-列表筛选、未读计数、渲染差量签名、字符集识别与限长读取等关键逻辑。
+Lumina RSS is a browser extension feed reader for **Chrome / Edge / Brave / Arc** and **Firefox 112+**.
+It is built for subscribing: no account, no server, no recommendation feed — everything stays in your browser.
 
-## 本地构建与安装 / Local Build & Install
+### Features
 
-需要 Node.js 20+（开发与 CI 使用 24 LTS；零第三方 npm 依赖）：
+- **Every common format**: RSS 2.0, RSS 1.0, Atom 1.0 and JSON Feed 1.0/1.1 behind a single input box.
+- **Feed discovery**: open any site, click the toolbar icon, and subscribe to the feeds it advertises.
+- **Filter rules**: keywords or `/regex/`, scoped by title / summary / author and by feed, with **hide, auto-mark read, auto-star and highlight** actions.
+- **Three-pane reader**: folders, unread and starred views, live search, time-range filters, paged article bodies, font sizing, light / dark / follow-system themes.
+- **Bilingual UI**: Simplified Chinese by default, one-click switch to English.
+- **OPML import & export** for moving subscriptions in and out.
+
+### Install
+
+1. Download or build the package (see *Development & Release* below).
+2. **Chrome / Edge / Brave**: open `chrome://extensions/`, enable Developer mode, choose *Load unpacked*, select `dist/chromium/`.
+3. **Firefox**: open `about:debugging#/runtime/this-firefox`, choose *Load Temporary Add-on*, select `dist/firefox/manifest.json`.
+
+### Shortcuts
+
+`J` / `K` next / previous · `M` toggle read · `S` star · `O` open original · `R` refresh all · `/` search.
+
+### Privacy & permissions
+
+Data lives in local extension storage only — nothing is reported anywhere. Feed fetches never send cookies (`credentials: 'omit'`),
+and article HTML passes a regex **and** a DOM sanitising pass that removes scripts, inline handlers and unsafe protocols.
+
+| Permission | Why |
+| --- | --- |
+| `storage`, `unlimitedStorage` | Subscriptions and articles; cached bodies can exceed the default 10 MB quota |
+| `alarms` | Scheduled background refresh |
+| `notifications` | Optional desktop notification for new articles |
+| `activeTab`, `scripting` | Read feed links from the current page when you click the icon |
+| `<all_urls>` | Fetch feeds from any site |
+
+---
+
+## 开发与发布 / Development & Release
+
+需要 Node.js 20+（CI 使用 24 LTS），零第三方依赖。
 
 ```bash
-# 运行单元测试、语法检查、manifest 与构建产物校验
-npm test
-
-# 构建默认版本 (1.0.0) 或指定版本
-node scripts/build.mjs --version 1.0.0
+npm test                                  # 单元测试 + 语法/清单/构建校验
+node scripts/build.mjs --version 1.2.0    # 产出 dist/ 下的 Chromium 与 Firefox 包
 ```
 
-构建完成后将在 `dist/` 目录生成：
-- `dist/chromium/` 与 `dist/lumina-rss-reader-chromium-v1.0.0.zip`
-- `dist/firefox/` 与 `dist/lumina-rss-reader-firefox-v1.0.0.zip`
+- 代码分层：`src/background.js`（抓取与状态）、`src/reader.js` + `src/popup.js`（界面）、
+  `src/lib/`（解析、清洗、存储、过滤、视图、HTTP、OPML、i18n、跨浏览器 API）。
+  其中 `view.js` 与 `http.js` 不依赖浏览器 API，由 `npm test` 直接覆盖。
+- CI（`.github/workflows/release.yml`）在推送与 PR 时运行测试与构建；
+  手动触发可发布 Release，版本号默认 `1.0.0`，留空则回退 `package.json`。
+- Release 正文取自 [`RELEASE_NOTES.md`](RELEASE_NOTES.md)（中英文简介），可在发布前按需更新。
 
-### 加载到浏览器
-- **Chrome / Edge / Brave**：打开 `chrome://extensions/`（Edge 为 `edge://extensions/`），开启**开发者模式**，点击**加载已解压的扩展程序**并选择 `dist/chromium/`。
-- **Firefox**：打开 `about:debugging#/runtime/this-firefox`，点击**临时载入附加组件**并选择 `dist/firefox/manifest.json`。
+## 许可证 / License
 
-## GitHub Actions 自动构建与发布 / Workflows Release
-
-将本仓库推送到 GitHub 后，进入仓库的 **Actions → Build & Release Extension → Run workflow**：
-
-1. **插件版本号 (`version`)**：填写本次发布版本号（格式如 `1.2.0`，可带 `v` 前缀）；**留空则自动使用 `package.json` 的 `version`**。构建时会写入 Chromium 与 Firefox 的 `manifest.json`。
-2. **是否推送到 GitHub Releases (`publish_release`)**：
-   - 不勾选（默认 `false`）：仅运行测试并构建，产物保留在 Workflow Artifacts 中供下载。
-   - 勾选（`true`）：测试与构建通过后，自动创建 Tag `v<版本号>` 并将 Chromium 与 Firefox ZIP 产物发布到 GitHub Releases。
-
-推送到 `main` / `master` 或提交 PR 时也会自动执行测试与构建（不发布 Release）。
-
-CI 使用 Node 24 LTS 运行时；action 均固定为 Node 24 原生的大版本
-（`actions/checkout@v7`、`actions/setup-node@v7`、`actions/upload-artifact@v7`），
-因此在 GitHub Actions 的 Node 20 弃用过渡期不会出现运行时强制升级告警。
-构建产物缺失时 `upload-artifact` 会直接失败（`if-no-files-found: error`），
-避免「构建成功但没有包」的静默失败。
+[MIT](LICENSE)

@@ -9,7 +9,7 @@ import {
   openReaderPage,
   detectActiveTabFeeds,
 } from './lib/browser-api.js';
-import { getStorageState } from './lib/storage.js';
+import { getStorageState, MAX_FEEDS } from './lib/storage.js';
 import { compileFilterRules } from './lib/filters.js';
 import { collectUnread } from './lib/view.js';
 import {
@@ -17,6 +17,7 @@ import {
   getLanguage,
   t,
   applyI18nToDOM,
+  importResultMessage,
   formatRelativeTime,
 } from './lib/i18n.js';
 
@@ -179,6 +180,10 @@ els.detectedList.addEventListener('click', async (e) => {
   } else if (res?.error === 'ALREADY_EXISTS') {
     showToast(t('feedAlreadyExists'));
     await reloadState();
+  } else if (res?.error === 'FEED_LIMIT') {
+    btn.disabled = false;
+    btn.textContent = t('subscribe');
+    showToast(t('feedLimitReached', { max: MAX_FEEDS }));
   } else {
     btn.disabled = false;
     btn.textContent = t('subscribe');
@@ -265,6 +270,8 @@ els.quickAddForm.addEventListener('submit', async (e) => {
     await reloadState();
   } else if (res?.error === 'ALREADY_EXISTS') {
     showToast(t('feedAlreadyExists'));
+  } else if (res?.error === 'FEED_LIMIT') {
+    showToast(t('feedLimitReached', { max: MAX_FEEDS }));
   } else {
     showToast(t('feedFetchFailed', { error: res?.error || 'Error' }));
   }
@@ -275,7 +282,7 @@ els.starterBtn.addEventListener('click', async () => {
   const res = await sendMessage({ type: 'LOAD_STARTER_FEEDS' });
   els.starterBtn.disabled = false;
   if (res?.ok) {
-    showToast(t('opmlImportSuccess', { count: res.added }));
+    showToast(importResultMessage(res));
     await reloadState();
   }
 });

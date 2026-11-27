@@ -15,6 +15,11 @@ const MAX_REGEX_INPUT_LEN = 1200;
 const NESTED_QUANTIFIER_RE = /\([^()]*[+*][^()]*\)\s*[+*{]|\([^()]*\{\d+,\d*\}[^()]*\)\s*[+*{]/;
 
 const lowerFieldCache = new WeakMap();
+// Hidden verdict per article for one compiled rule set. `compileFilterRules()` returns a
+// fresh object per state reload, so the identity check invalidates automatically while
+// still letting the sidebar, the article list and incremental count updates share one
+// evaluation per article instead of three.
+const hiddenCache = new WeakMap();
 
 function getCachedFields(article) {
   let cached = lowerFieldCache.get(article);
@@ -171,10 +176,17 @@ function matchesRule(rule, article) {
 
 export function isArticleHidden(article, compiledRules) {
   if (!compiledRules || !compiledRules.hasHide) return false;
+  const cached = hiddenCache.get(article);
+  if (cached && cached.rules === compiledRules) return cached.hidden;
+  let hidden = false;
   for (const rule of compiledRules.byAction.hide) {
-    if (matchesRule(rule, article)) return true;
+    if (matchesRule(rule, article)) {
+      hidden = true;
+      break;
+    }
   }
-  return false;
+  hiddenCache.set(article, { rules: compiledRules, hidden });
+  return hidden;
 }
 
 export function isArticleHighlighted(article, compiledRules) {

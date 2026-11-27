@@ -7,7 +7,7 @@ import {
   createToast,
   sendMessage,
 } from './lib/browser-api.js';
-import { getStorageState, getArticleBody } from './lib/storage.js';
+import { getStorageState, getArticleBody, MAX_FEEDS } from './lib/storage.js';
 import { compileFilterRules, isArticleHidden } from './lib/filters.js';
 import {
   PAGE_SIZE,
@@ -23,6 +23,7 @@ import {
   getLanguage,
   t,
   applyI18nToDOM,
+  importResultMessage,
   formatRelativeTime,
   formatFullDateTime,
 } from './lib/i18n.js';
@@ -1166,7 +1167,7 @@ on(els.onboardStarterBtn, 'click', async () => {
   try {
     const res = await sendMessage({ type: 'LOAD_STARTER_FEEDS' });
     if (res?.ok) {
-      showToast(t('opmlImportSuccess', { count: res.added }));
+      showToast(importResultMessage(res));
       await reloadState();
     }
   } finally {
@@ -1316,6 +1317,8 @@ on(els.feedForm, 'submit', async (e) => {
     await reloadState();
   } else if (res?.error === 'ALREADY_EXISTS') {
     showToast(t('feedAlreadyExists'));
+  } else if (res?.error === 'FEED_LIMIT') {
+    showToast(t('feedLimitReached', { max: MAX_FEEDS }));
   } else {
     showToast(t('feedFetchFailed', { error: res?.error || 'Error' }));
   }
@@ -1373,8 +1376,8 @@ on(els.opmlFileInput, 'change', async (e) => {
     } else {
       const res = await sendMessage({ type: 'IMPORT_FEEDS', entries });
       if (res?.ok) {
-        showToast(res.added > 0 ? t('opmlImportSuccess', { count: res.added }) : t('opmlImportEmpty'));
-        await reloadState();
+        showToast(importResultMessage(res));
+        if (res.added > 0) await reloadState();
       }
     }
   } catch (_) {

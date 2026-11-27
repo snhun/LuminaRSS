@@ -90,6 +90,8 @@ export const MESSAGES = {
     exportOpml: '导出 OPML',
     opmlImportSuccess: '成功导入 {count} 个订阅源',
     opmlImportEmpty: '未在 OPML 文件中找到新的订阅源',
+    opmlImportTruncated: '已导入 {count} 个订阅源，另有 {skipped} 个超出上限（最多 {max} 个）',
+    feedLimitReached: '订阅源数量已达上限（{max} 个）',
     opmlImportError: 'OPML 文件解析失败，请确认文件格式正确',
     opmlFileTooLarge: 'OPML 文件过大（超过 5MB）',
     settings: '设置',
@@ -216,6 +218,8 @@ export const MESSAGES = {
     exportOpml: 'Export OPML',
     opmlImportSuccess: 'Imported {count} new feed(s)',
     opmlImportEmpty: 'No new feeds found in OPML file',
+    opmlImportTruncated: 'Imported {count} feed(s); {skipped} skipped (limit {max})',
+    feedLimitReached: 'Feed limit reached ({max} feeds)',
     opmlImportError: 'Failed to parse OPML file. Please check the file format.',
     opmlFileTooLarge: 'OPML file is too large (>5MB)',
     settings: 'Settings',
@@ -281,6 +285,18 @@ export function t(key, vars = {}) {
     str = str.replaceAll(`{${k}}`, String(v));
   }
   return str;
+}
+
+/**
+ * Human summary of an import result (`{ added, limitSkipped, max }`).
+ * Shared by the popup and the reader so truncation is reported the same way.
+ */
+export function importResultMessage(result) {
+  if (!result) return '';
+  const added = Number(result.added) || 0;
+  const skipped = Number(result.limitSkipped) || 0;
+  if (skipped > 0) return t('opmlImportTruncated', { count: added, skipped, max: result.max || '' });
+  return added > 0 ? t('opmlImportSuccess', { count: added }) : t('opmlImportEmpty');
 }
 
 export function applyI18nToDOM(root = document) {
