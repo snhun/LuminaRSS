@@ -83,11 +83,15 @@ jobs:
 
           [ -f RELEASE_NOTES.md ] || { echo "::error::RELEASE_NOTES.md is missing"; exit 1; }
 
+          # 用实际版本号替换正文里的 <版本>/<version> 占位符
+          NOTES="$(mktemp)"
+          sed -e "s/<版本>/${VER}/g" -e "s/<version>/${VER}/g" RELEASE_NOTES.md > "$NOTES"
+
           if gh release view "$TAG" >/dev/null 2>&1; then
             gh release upload "$TAG" "$CHROME_ZIP" "$FIREFOX_ZIP" --clobber
-            gh release edit "$TAG" --notes-file RELEASE_NOTES.md
+            gh release edit "$TAG" --notes-file "$NOTES"
           else
             gh release create "$TAG" "$CHROME_ZIP" "$FIREFOX_ZIP" \
               --title "流光 RSS 阅读器 $TAG · Lumina RSS Reader" \
-              --notes-file RELEASE_NOTES.md
+              --notes-file "$NOTES"
           fi

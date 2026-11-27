@@ -840,7 +840,9 @@ assert.match(readme, /^## English$/m, 'README needs an English introduction');
 const releaseNotes = fs.readFileSync(path.join(ROOT, 'RELEASE_NOTES.md'), 'utf8');
 assert.match(releaseNotes, /^## 中文$/m, 'release notes need a Chinese introduction');
 assert.match(releaseNotes, /^## English$/m, 'release notes need an English introduction');
-assert.match(workflowYml, /--notes-file RELEASE_NOTES\.md/, 'releases must use the bilingual notes file');
+assert.match(workflowYml, /RELEASE_NOTES\.md/, 'releases must read the bilingual notes file');
+assert.match(workflowYml, /--notes-file "\$NOTES"/, 'releases must publish the rendered notes file');
+assert.match(workflowYml, /s\/<版本>\/\$\{VER\}\/g/, 'release notes must have the version substituted');
 assert.ok(!workflowYml.includes('--generate-notes'), 'release body must not be auto-generated commit notes');
 assert.match(workflowYml, /default:\s*'1\.0\.0'/, 'the workflow version input must default to 1.0.0');
 
