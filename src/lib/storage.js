@@ -198,7 +198,15 @@ export function saveSettings(partial) {
   return enqueueStorageWrite(async () => {
     // Settings are toggled often (theme / font / language): never pull the article list for this.
     const data = await extApi.storage.local.get('settings');
-    const next = sanitizeSettings({ ...sanitizeSettings(data.settings), ...partial });
+    const current = sanitizeSettings(data.settings);
+    const patch = partial && typeof partial === 'object' ? partial : {};
+    // Nested layout values merge field-by-field so a partial update cannot reset the
+    // other pane's width back to its default.
+    const next = sanitizeSettings({
+      ...current,
+      ...patch,
+      columnWidths: { ...current.columnWidths, ...(patch.columnWidths || {}) },
+    });
     await extApi.storage.local.set({ settings: next });
     return next;
   });

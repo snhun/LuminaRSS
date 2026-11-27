@@ -948,6 +948,10 @@ const rereadLayout = await storageMod.getStorageState();
 assert.equal(rereadLayout.settings.clickAction, 'reader');
 assert.deepEqual(rereadLayout.settings.columnWidths, { sidebar: 300, list: 400 });
 
+// A partial width update must not silently reset the other pane
+const partialWidths = await storageMod.saveSettings({ columnWidths: { sidebar: 320 } });
+assert.deepEqual(partialWidths.columnWidths, { sidebar: 320, list: 400 });
+
 // The built package must not resurrect the removed starter-feed loader
 assert.equal(storageMod.STARTER_FEEDS, undefined, 'starter feeds were removed');
 

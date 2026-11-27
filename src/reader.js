@@ -291,11 +291,11 @@ function updateListSummary() {
   els.listSummary.hidden = false;
 }
 
-async function setListCollapsed(collapsed) {
+function setListCollapsed(collapsed) {
   const next = collapsed !== false;
   state.settings.listCollapsed = next;
-  applyListCollapsed(next);
-  await sendMessage({ type: 'UPDATE_SETTINGS', settings: { listCollapsed: next } });
+  applyListCollapsed(next); // synchronous, so callers can focus right after
+  return sendMessage({ type: 'UPDATE_SETTINGS', settings: { listCollapsed: next } });
 }
 
 function clampNumber(value, min, max) {
@@ -733,7 +733,9 @@ function renderArticleList() {
       }
       const feedSpan = document.createElement('span');
       feedSpan.className = 'card-feed-name';
-      feedSpan.textContent = feedById.get(art.feedId)?.title || '';
+      // Starred articles survive their feed being removed; label those explicitly.
+      const sourceFeed = feedById.get(art.feedId);
+      feedSpan.textContent = sourceFeed ? sourceFeed.title : t('unknownFeed');
       const sep = document.createElement('span');
       sep.textContent = '·';
       const timeSpan = document.createElement('span');
@@ -1423,6 +1425,12 @@ on(els.readerFeedName, 'click', async () => {
   renderArticleList();
 });
 
+// Image errors do not bubble, so listen once on the container in the capture phase.
+els.readerBody.addEventListener('error', (event) => {
+  const target = event.target;
+  if (target && target.tagName === 'IMG') target.classList.add('is-broken');
+}, true);
+
 on(els.copyLinkBtn, 'click', async () => {
   const art = articleById.get(ui.selectedArticleId);
   if (!isSafeHttpUrl(art?.link)) return;
@@ -1629,7 +1637,17 @@ on(document, 'keydown', (e) => {
   if (e.ctrlKey || e.metaKey || e.altKey) return;
   const active = document.activeElement;
   if (active && (['INPUT', 'TEXTAREA', 'SELECT'].includes(active.tagName) || active.isContentEditable)) {
-    if (e.key === 'Escape') active.blur();
+    if (e.key === 'Escape') {
+      // First Esc clears an active search, a second one leaves the field.
+      if (active === els.searchInput && els.searchInput.value) {
+        els.searchInput.value = '';
+        ui.search = '';
+        ui.visibleLimit = PAGE_SIZE;
+        renderArticleList();
+        return;
+      }
+      active.blur();
+    }
     return;
   }
   if (!els.feedModal.hidden || !els.filterModal.hidden || !els.settingsModal.hidden) {
@@ -1669,6 +1687,8 @@ on(document, 'keydown', (e) => {
     els.refreshAllBtn.click();
   } else if (e.key === '/') {
     e.preventDefault();
+    // The search box lives in the collapsible row: open it first, then focus.
+    if (state.settings.listCollapsed !== false) setListCollapsed(false);
     els.searchInput.focus();
   }
 });

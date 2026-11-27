@@ -725,6 +725,11 @@ html, body {
   display: block;
 }
 
+/* Broken remote images (hotlink protection, dead hosts) would otherwise leave holes. */
+.reader-body img.is-broken {
+  display: none;
+}
+
 .reader-body pre {
   background: var(--bg-subtle);
   padding: 14px 16px;
