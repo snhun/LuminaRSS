@@ -309,6 +309,11 @@ export function createDocument(htmlString, url = 'chrome-extension://test/reader
     doc.listeners.set(type, list);
   };
   doc.removeEventListener = () => {};
+  doc.dispatchEvent = (event) => {
+    const evt = { ...event, preventDefault() {}, stopPropagation() {} };
+    for (const handler of [...(doc.listeners.get(evt.type) || [])]) handler.call(doc, evt);
+    return true;
+  };
 
   // --- tiny HTML parser ----------------------------------------------
   const root = new Element('html', doc);

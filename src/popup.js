@@ -55,6 +55,14 @@ function updateThemeButton() {
 }
 
 function renderAll() {
+  try {
+    renderAllUnsafe();
+  } catch (err) {
+    console.error('[Lumina RSS] render failed', err);
+  }
+}
+
+function renderAllUnsafe() {
   if (getLanguage() !== lastI18nLang) {
     lastI18nLang = getLanguage();
     applyI18nToDOM();

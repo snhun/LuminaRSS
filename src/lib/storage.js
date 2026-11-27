@@ -140,6 +140,35 @@ function normalizeFeeds(raw) {
   return changed ? out : raw;
 }
 
+/**
+ * Repair an article record that would otherwise break rendering (a string timestamp
+ * makes Intl.format throw, a non-string title leaks "[object Object]" into the list).
+ * Healthy records are returned untouched so the WeakMap caches keep working.
+ */
+function repairArticle(article) {
+  const needsTitle = typeof article.title !== 'string';
+  const needsExcerpt = typeof article.excerpt !== 'string';
+  const needsAuthor = typeof article.author !== 'string';
+  const needsLink = typeof article.link !== 'string';
+  const publishedAt = Number(article.publishedAt);
+  const needsDate = !Number.isFinite(publishedAt);
+  const needsFlags = typeof article.read !== 'boolean' || typeof article.starred !== 'boolean';
+  if (!needsTitle && !needsExcerpt && !needsAuthor && !needsLink && !needsDate && !needsFlags) {
+    return article;
+  }
+  return {
+    ...article,
+    title: needsTitle ? String(article.title ?? '') : article.title,
+    excerpt: needsExcerpt ? String(article.excerpt ?? '') : article.excerpt,
+    author: needsAuthor ? String(article.author ?? '') : article.author,
+    link: needsLink ? String(article.link ?? '') : article.link,
+    // Unknown timestamps sort last instead of throwing inside Intl.format().
+    publishedAt: needsDate ? 0 : publishedAt,
+    read: Boolean(article.read),
+    starred: Boolean(article.starred),
+  };
+}
+
 function normalizeArticles(raw) {
   if (!Array.isArray(raw)) return [];
   let changed = false;
@@ -154,7 +183,9 @@ function normalizeArticles(raw) {
       changed = true;
       continue;
     }
-    out.push(article);
+    const repaired = repairArticle(article);
+    if (repaired !== article) changed = true;
+    out.push(repaired);
   }
   return changed ? out : raw;
 }

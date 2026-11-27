@@ -10,6 +10,18 @@ const THEME_ORDER = ['system', 'light', 'dark'];
 const THEME_ICONS = { system: '◐', light: '☀', dark: '☾' };
 
 /**
+ * True while this page can still talk to its extension (false after the extension was
+ * reloaded/updated underneath an already-open tab).
+ */
+export function isExtensionAlive() {
+  try {
+    return Boolean(extApi?.runtime?.id);
+  } catch (_) {
+    return false;
+  }
+}
+
+/**
  * Safely send a runtime message. Never throws on worker wake-up or context errors;
  * always resolves to `{ ok: boolean, ... }`.
  */

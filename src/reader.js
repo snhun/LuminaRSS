@@ -6,6 +6,7 @@ import {
   getThemeI18nKey,
   createToast,
   sendMessage,
+  isExtensionAlive,
 } from './lib/browser-api.js';
 import {
   getStorageState,
@@ -427,7 +428,7 @@ function on(target, type, handler) {
       await handler(event);
     } catch (err) {
       console.error('[Lumina RSS]', err);
-      showToast(t('genericError'));
+      showToast(isExtensionAlive() ? t('genericError') : t('contextInvalidated'));
     }
   });
 }
@@ -558,6 +559,82 @@ function updateActiveNavSelection() {
   });
 }
 
+/**
+ * One sidebar row. Kept separate so a single malformed feed cannot abort the whole
+ * sidebar (which would leave the article list empty and every click erroring).
+ */
+function buildFeedRow(feed, unreadCount) {
+  const row = document.createElement('div');
+  const viewKey = `feed:${feed.id}`;
+  row.className = `feed-row${ui.view === viewKey ? ' active' : ''}`;
+  row.dataset.feedId = feed.id;
+
+  const main = document.createElement('div');
+  main.className = 'feed-main';
+
+  const img = document.createElement('img');
+  img.className = 'feed-favicon';
+  img.src = feed.icon || 'icons/icon16.png';
+  img.alt = '';
+  img.loading = 'lazy';
+  img.decoding = 'async';
+  img.referrerPolicy = 'no-referrer';
+  img.addEventListener('error', () => {
+    if (!img.src.endsWith('icons/icon16.png')) img.src = 'icons/icon16.png';
+  }, { once: true });
+
+  const name = document.createElement('span');
+  name.className = 'feed-name';
+  name.textContent = feed.title;
+  name.title = feed.url;
+
+  main.append(img, name);
+  if (feed.lastError) {
+    const errDot = document.createElement('span');
+    errDot.className = 'feed-error-dot';
+    errDot.textContent = '!';
+    errDot.title = feed.lastError;
+    main.appendChild(errDot);
+  }
+
+  const right = document.createElement('div');
+  right.className = 'feed-right';
+
+  if (unreadCount > 0) {
+    const badge = document.createElement('span');
+    badge.className = 'badge feed-badge';
+    badge.textContent = String(unreadCount);
+    right.appendChild(badge);
+  }
+
+  const actions = document.createElement('div');
+  actions.className = 'feed-actions';
+
+  const refBtn = document.createElement('button');
+  refBtn.className = 'mini-btn';
+  refBtn.dataset.feedAction = 'refresh';
+  refBtn.textContent = '↻';
+  setLabel(refBtn, t('refreshFeed'));
+
+  const editBtn = document.createElement('button');
+  editBtn.className = 'mini-btn';
+  editBtn.dataset.feedAction = 'edit';
+  editBtn.textContent = '✎';
+  setLabel(editBtn, t('edit'));
+
+  const delBtn = document.createElement('button');
+  delBtn.className = 'mini-btn';
+  delBtn.dataset.feedAction = 'delete';
+  delBtn.textContent = '✕';
+  setLabel(delBtn, t('delete'));
+
+  actions.append(refBtn, editBtn, delBtn);
+  right.appendChild(actions);
+
+  row.append(main, right);
+  return row;
+}
+
 function renderSidebar() {
   const counts = computeCounts();
   updateSidebarCounts(counts);
@@ -590,76 +667,11 @@ function renderSidebar() {
     groupEl.appendChild(folderHeader);
 
     for (const feed of feeds) {
-      const row = document.createElement('div');
-      const viewKey = `feed:${feed.id}`;
-      row.className = `feed-row${ui.view === viewKey ? ' active' : ''}`;
-      row.dataset.feedId = feed.id;
-
-      const main = document.createElement('div');
-      main.className = 'feed-main';
-
-      const img = document.createElement('img');
-      img.className = 'feed-favicon';
-      img.src = feed.icon || 'icons/icon16.png';
-      img.alt = '';
-      img.loading = 'lazy';
-      img.decoding = 'async';
-      img.referrerPolicy = 'no-referrer';
-      img.addEventListener('error', () => {
-        if (!img.src.endsWith('icons/icon16.png')) img.src = 'icons/icon16.png';
-      }, { once: true });
-
-      const name = document.createElement('span');
-      name.className = 'feed-name';
-      name.textContent = feed.title;
-      name.title = feed.url;
-
-      main.append(img, name);
-      if (feed.lastError) {
-        const errDot = document.createElement('span');
-        errDot.className = 'feed-error-dot';
-        errDot.textContent = '!';
-        errDot.title = feed.lastError;
-        main.appendChild(errDot);
+      try {
+        groupEl.appendChild(buildFeedRow(feed, unreadByFeed.get(feed.id) || 0));
+      } catch (err) {
+        console.error('[Lumina RSS] skipped an unrenderable feed', feed && feed.id, err);
       }
-
-      const right = document.createElement('div');
-      right.className = 'feed-right';
-
-      const fUnread = unreadByFeed.get(feed.id) || 0;
-      if (fUnread > 0) {
-        const badge = document.createElement('span');
-        badge.className = 'badge feed-badge';
-        badge.textContent = String(fUnread);
-        right.appendChild(badge);
-      }
-
-      const actions = document.createElement('div');
-      actions.className = 'feed-actions';
-
-      const refBtn = document.createElement('button');
-      refBtn.className = 'mini-btn';
-      refBtn.dataset.feedAction = 'refresh';
-      refBtn.textContent = '↻';
-      setLabel(refBtn, t('refreshFeed'));
-
-      const editBtn = document.createElement('button');
-      editBtn.className = 'mini-btn';
-      editBtn.dataset.feedAction = 'edit';
-      editBtn.textContent = '✎';
-      setLabel(editBtn, t('edit'));
-
-      const delBtn = document.createElement('button');
-      delBtn.className = 'mini-btn';
-      delBtn.dataset.feedAction = 'delete';
-      delBtn.textContent = '✕';
-      setLabel(delBtn, t('delete'));
-
-      actions.append(refBtn, editBtn, delBtn);
-      right.appendChild(actions);
-
-      row.append(main, right);
-      groupEl.appendChild(row);
     }
 
     frag.appendChild(groupEl);
@@ -668,6 +680,58 @@ function renderSidebar() {
   const prevScroll = els.feedTree.scrollTop;
   els.feedTree.replaceChildren(frag);
   els.feedTree.scrollTop = prevScroll;
+}
+
+/**
+ * One list card. Extracted so a single malformed article record cannot blank the
+ * whole list (which also made every subsequent click report an error).
+ */
+function buildArticleCard(art, highlighted) {
+  const card = document.createElement('div');
+    card.className = `article-card${art.read ? ' is-read' : ''}${art.id === ui.selectedArticleId ? ' selected' : ''}${highlighted ? ' is-highlighted' : ''}`;
+    card.dataset.articleId = art.id;
+
+    const top = document.createElement('div');
+    top.className = 'card-top';
+
+    const meta = document.createElement('div');
+    meta.className = 'card-meta';
+    if (!art.read) {
+      const dot = document.createElement('span');
+      dot.className = 'unread-dot';
+      meta.appendChild(dot);
+    }
+    const feedSpan = document.createElement('span');
+    feedSpan.className = 'card-feed-name';
+    // Starred articles survive their feed being removed; label those explicitly.
+    const sourceFeed = feedById.get(art.feedId);
+    feedSpan.textContent = sourceFeed ? sourceFeed.title : t('unknownFeed');
+    const sep = document.createElement('span');
+    sep.textContent = '·';
+    const timeSpan = document.createElement('span');
+    timeSpan.className = 'card-time';
+    timeSpan.textContent = formatRelativeTime(art.publishedAt);
+    timeSpan.title = formatFullDateTime(art.publishedAt);
+    meta.append(feedSpan, sep, timeSpan);
+
+    const starBtn = document.createElement('button');
+    starBtn.className = `card-star-btn${art.starred ? ' starred' : ''}`;
+    starBtn.dataset.cardAction = 'star';
+    starBtn.textContent = art.starred ? '★' : '☆';
+    setLabel(starBtn, art.starred ? t('unstar') : t('star'));
+
+    top.append(meta, starBtn);
+
+    const title = document.createElement('div');
+    title.className = 'card-title';
+    title.textContent = art.title;
+
+    const excerpt = document.createElement('div');
+    excerpt.className = 'card-excerpt';
+    excerpt.textContent = art.excerpt || '';
+
+    card.append(top, title, excerpt);
+  return card;
 }
 
 function renderArticleList() {
@@ -716,52 +780,11 @@ function renderArticleList() {
     frag.appendChild(empty);
   } else {
     for (const art of visible) {
-      const highlighted = highlightIds.has(art.id);
-      const card = document.createElement('div');
-      card.className = `article-card${art.read ? ' is-read' : ''}${art.id === ui.selectedArticleId ? ' selected' : ''}${highlighted ? ' is-highlighted' : ''}`;
-      card.dataset.articleId = art.id;
-
-      const top = document.createElement('div');
-      top.className = 'card-top';
-
-      const meta = document.createElement('div');
-      meta.className = 'card-meta';
-      if (!art.read) {
-        const dot = document.createElement('span');
-        dot.className = 'unread-dot';
-        meta.appendChild(dot);
+      try {
+        frag.appendChild(buildArticleCard(art, highlightIds.has(art.id)));
+      } catch (err) {
+        console.error('[Lumina RSS] skipped an unrenderable article', art && art.id, err);
       }
-      const feedSpan = document.createElement('span');
-      feedSpan.className = 'card-feed-name';
-      // Starred articles survive their feed being removed; label those explicitly.
-      const sourceFeed = feedById.get(art.feedId);
-      feedSpan.textContent = sourceFeed ? sourceFeed.title : t('unknownFeed');
-      const sep = document.createElement('span');
-      sep.textContent = '·';
-      const timeSpan = document.createElement('span');
-      timeSpan.className = 'card-time';
-      timeSpan.textContent = formatRelativeTime(art.publishedAt);
-      timeSpan.title = formatFullDateTime(art.publishedAt);
-      meta.append(feedSpan, sep, timeSpan);
-
-      const starBtn = document.createElement('button');
-      starBtn.className = `card-star-btn${art.starred ? ' starred' : ''}`;
-      starBtn.dataset.cardAction = 'star';
-      starBtn.textContent = art.starred ? '★' : '☆';
-      setLabel(starBtn, art.starred ? t('unstar') : t('star'));
-
-      top.append(meta, starBtn);
-
-      const title = document.createElement('div');
-      title.className = 'card-title';
-      title.textContent = art.title;
-
-      const excerpt = document.createElement('div');
-      excerpt.className = 'card-excerpt';
-      excerpt.textContent = art.excerpt || '';
-
-      card.append(top, title, excerpt);
-      frag.appendChild(card);
     }
 
     const remaining = filtered.length - visible.length;
@@ -869,7 +892,19 @@ function refreshRelativeTimes() {
   }
 }
 
+/**
+ * Full repaint. A rendering failure must never bubble into every click handler (each
+ * one would surface a generic error toast), so it is logged once and swallowed.
+ */
 function renderAll(forceBodyRefresh = false) {
+  try {
+    renderAllUnsafe(forceBodyRefresh);
+  } catch (err) {
+    console.error('[Lumina RSS] render failed', err);
+  }
+}
+
+function renderAllUnsafe(forceBodyRefresh) {
   document.title = t('appFullName');
   applyI18nIfNeeded();
   els.langQuickBtn.textContent = languageSwitchLabel();
@@ -1486,7 +1521,13 @@ setupResizers();
 // Timestamps are recomputed lazily: a visible tab that slept through hours should not
 // keep claiming "3 minutes ago" until the next interaction.
 on(document, 'visibilitychange', () => {
-  if (document.visibilityState === 'visible') refreshRelativeTimes();
+  if (document.visibilityState !== 'visible') return;
+  // A tab left open across an extension update is dead: say so instead of failing quietly.
+  if (!isExtensionAlive()) {
+    showToast(t('contextInvalidated'));
+    return;
+  }
+  refreshRelativeTimes();
 });
 
 // Re-clamp on window resize so the reading pane never collapses on a small window.
@@ -1616,6 +1657,9 @@ on(els.opmlFileInput, 'change', async (e) => {
       if (res?.ok) {
         showToast(importResultMessage(res));
         if (res.added > 0) await reloadState();
+      } else {
+        // Previously silent: a failed import looked like nothing happened.
+        showToast(t('opmlImportFailed', { error: describeFeedError(res?.error) }));
       }
     }
   } catch (_) {

@@ -188,5 +188,31 @@ byId('searchInput').dispatchEvent({ type: 'input' });
 await tick(200);
 assertNoToast('search input');
 
+// A malformed stored record must not blank the list or raise a toast
+store.set('articles', [
+  {
+    id: 'bad1', feedId: 'f1', title: 123, excerpt: null, author: {},
+    link: 42, publishedAt: '2026-01-01', read: 'yes', starred: 0,
+  },
+  {
+    id: 'a1', feedId: 'f1', title: '第一篇文章', link: 'https://a.test/1',
+    excerpt: '摘要一', author: '作者', publishedAt: Date.now() - 60_000, read: false, starred: false,
+  },
+]);
+for (const listener of storageListeners) listener({ articles: {} }, 'local');
+await tick(200);
+assert.ok(
+  byId('articleList').querySelectorAll('.article-card').length >= 1,
+  'malformed records must be repaired, not blank the list'
+);
+assertNoToast('malformed article');
+
+// A tab left open across an extension update must say so instead of failing silently
+delete globalThis.chrome.runtime.id;
+doc.visibilityState = 'visible';
+doc.dispatchEvent({ type: 'visibilitychange' });
+await tick(10);
+assert.equal(toast.textContent, '扩展已更新，请刷新此页面');
+
 console.error = originalError;
 console.log(`READER DOM SMOKE PASSED: initial render, collapse toggle, language switch, article selection, mark-all-read, settings and filter modals, search (${sent.length} background messages).`);

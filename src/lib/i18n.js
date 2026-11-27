@@ -94,6 +94,7 @@ export const MESSAGES = {
     opmlImportTruncated: '已导入 {count} 个订阅源，另有 {skipped} 个超出上限（最多 {max} 个）',
     feedLimitReached: '订阅源数量已达上限（{max} 个）',
     opmlImportError: 'OPML 文件解析失败，请确认文件格式正确',
+    opmlImportFailed: '导入订阅失败：{error}',
     opmlFileTooLarge: 'OPML 文件过大（超过 5MB）',
     settings: '设置',
     settingsTitle: '阅读器设置',
@@ -147,6 +148,7 @@ export const MESSAGES = {
     daysAgo: '{n} 天前',
     errorInvalidUrl: '请输入有效的 http:// 或 https:// 订阅源链接',
     genericError: '操作失败，请稍后重试',
+    contextInvalidated: '扩展已更新，请刷新此页面',
     clearReadOld: '清理已读旧文章',
     clearReadDone: '已清理 {count} 篇已读未收藏文章',
   },
@@ -238,6 +240,7 @@ export const MESSAGES = {
     opmlImportTruncated: 'Imported {count} feed(s); {skipped} skipped (limit {max})',
     feedLimitReached: 'Feed limit reached ({max} feeds)',
     opmlImportError: 'Failed to parse OPML file. Please check the file format.',
+    opmlImportFailed: 'Import failed: {error}',
     opmlFileTooLarge: 'OPML file is too large (>5MB)',
     settings: 'Settings',
     settingsTitle: 'Reader Settings',
@@ -291,6 +294,7 @@ export const MESSAGES = {
     daysAgo: '{n}d ago',
     errorInvalidUrl: 'Please enter a valid http:// or https:// feed URL',
     genericError: 'Something went wrong. Please try again.',
+    contextInvalidated: 'The extension was updated — please refresh this page',
     clearReadOld: 'Clean up read articles',
     clearReadDone: 'Removed {count} read unstarred article(s)',
   },
@@ -398,8 +402,9 @@ function getDateTimeFormatter(locale) {
 }
 
 export function formatRelativeTime(timestamp) {
-  if (!timestamp) return '';
-  const diffSec = Math.max(0, Math.floor((Date.now() - timestamp) / 1000));
+  const ms = Number(timestamp);
+  if (!Number.isFinite(ms) || ms <= 0) return '';
+  const diffSec = Math.max(0, Math.floor((Date.now() - ms) / 1000));
   if (diffSec < 60) return t('justNow');
   const diffMin = Math.floor(diffSec / 60);
   if (diffMin < 60) return t('minutesAgo', { n: diffMin });
@@ -408,11 +413,12 @@ export function formatRelativeTime(timestamp) {
   const diffDay = Math.floor(diffHr / 24);
   if (diffDay < 30) return t('daysAgo', { n: diffDay });
   const locale = currentLang === 'zh_CN' ? 'zh-CN' : 'en-US';
-  return getDateFormatter(locale).format(timestamp);
+  return getDateFormatter(locale).format(ms);
 }
 
 export function formatFullDateTime(timestamp) {
-  if (!timestamp) return '';
+  const ms = Number(timestamp);
+  if (!Number.isFinite(ms) || ms <= 0) return '';
   const locale = currentLang === 'zh_CN' ? 'zh-CN' : 'en-US';
-  return getDateTimeFormatter(locale).format(timestamp);
+  return getDateTimeFormatter(locale).format(ms);
 }
