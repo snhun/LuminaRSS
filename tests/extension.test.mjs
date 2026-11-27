@@ -897,4 +897,58 @@ assert.equal(describeFeedError('HTTP 500'), 'server returned 500');
 assert.equal(describeFeedError('Timeout'), 'connection timed out');
 setLanguage('zh_CN');
 
-console.log('ALL TESTS PASSED: parser (item cap + type coercion), HTML discovery, strict XSS sanitizer (shared deny-lists), bounded excerpts, filter rules + ReDoS guard, reader view derivation (filter/count/change signatures), HTTP charset + byte-ceiling helpers, storage (quota recovery, articles-only writes, badge dedupe, row normalisation, tag-safe body cap, per-write body budget, global budget eviction), feed cap, OPML, i18n, CSS regression, localised errors, JS syntax, CSP/i18n/a11y wiring, bilingual README + Chinese release notes, manifest contract, build validation, CI runtime, and build stamping verified.');
+// 34. Layout & behaviour preferences are validated, clamped and round-tripped
+const { DEFAULT_COLUMNS, COLUMN_LIMITS, sanitizeColumnWidths } = storageMod;
+assert.deepEqual({ ...DEFAULT_COLUMNS }, { sidebar: 260, list: 340 });
+assert.equal(COLUMN_LIMITS.sidebar.min, 200);
+assert.equal(COLUMN_LIMITS.list.max, 560);
+
+assert.deepEqual(storageMod.sanitizeSettings({}), {
+  lang: 'zh_CN',
+  theme: 'system',
+  fontSize: 'medium',
+  contentWidth: 'medium',
+  clickAction: 'popup',
+  listCollapsed: true,
+  columnWidths: { sidebar: 260, list: 340 },
+  refreshInterval: 30,
+  notifyNew: false,
+  autoMarkRead: true,
+  maxArticlesPerFeed: 80,
+});
+
+const clampedSettings = storageMod.sanitizeSettings({
+  contentWidth: 'gigantic',
+  clickAction: 'teleport',
+  listCollapsed: false,
+  columnWidths: { sidebar: 9999, list: -5 },
+});
+assert.equal(clampedSettings.contentWidth, 'medium', 'unknown width falls back to medium');
+assert.equal(clampedSettings.clickAction, 'popup', 'unknown click action falls back to the popup');
+assert.equal(clampedSettings.listCollapsed, false, 'explicit expand is preserved');
+assert.deepEqual(clampedSettings.columnWidths, {
+  sidebar: COLUMN_LIMITS.sidebar.max,
+  list: COLUMN_LIMITS.list.min,
+});
+
+assert.deepEqual(storageMod.sanitizeSettings({ columnWidths: null }).columnWidths, DEFAULT_COLUMNS);
+assert.deepEqual(sanitizeColumnWidths({ sidebar: '280', list: 'abc' }), { sidebar: 280, list: 340 });
+
+const savedLayout = await storageMod.saveSettings({
+  clickAction: 'reader',
+  contentWidth: 'wide',
+  listCollapsed: false,
+  columnWidths: { sidebar: 300, list: 400 },
+});
+assert.equal(savedLayout.clickAction, 'reader');
+assert.equal(savedLayout.contentWidth, 'wide');
+assert.equal(savedLayout.listCollapsed, false);
+assert.deepEqual(savedLayout.columnWidths, { sidebar: 300, list: 400 });
+const rereadLayout = await storageMod.getStorageState();
+assert.equal(rereadLayout.settings.clickAction, 'reader');
+assert.deepEqual(rereadLayout.settings.columnWidths, { sidebar: 300, list: 400 });
+
+// The built package must not resurrect the removed starter-feed loader
+assert.equal(storageMod.STARTER_FEEDS, undefined, 'starter feeds were removed');
+
+console.log('ALL TESTS PASSED: parser (item cap + type coercion), HTML discovery, strict XSS sanitizer (shared deny-lists), bounded excerpts, filter rules + ReDoS guard, reader view derivation (filter/count/change signatures), HTTP charset + byte-ceiling helpers, storage (quota recovery, articles-only writes, badge dedupe, row normalisation, tag-safe body cap, per-write body budget, global budget eviction), feed cap, layout preferences, OPML, i18n, CSS regression, localised errors, JS syntax, CSP/i18n/a11y wiring, bilingual README + Chinese release notes, manifest contract, build validation, CI runtime, and build stamping verified.');

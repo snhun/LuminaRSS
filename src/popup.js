@@ -17,7 +17,6 @@ import {
   getLanguage,
   t,
   applyI18nToDOM,
-  importResultMessage,
   describeFeedError,
   languageSwitchLabel,
   formatRelativeTime,
@@ -37,7 +36,6 @@ const els = {
   articleList: document.getElementById('articleList'),
   emptyState: document.getElementById('emptyState'),
   emptyText: document.getElementById('emptyText'),
-  starterBtn: document.getElementById('starterBtn'),
   toast: document.getElementById('toast'),
 };
 
@@ -116,13 +114,7 @@ function renderAll() {
   if (topUnread.length === 0) {
     els.articleList.replaceChildren();
     els.emptyState.hidden = false;
-    if (state.feeds.length === 0) {
-      els.emptyText.textContent = t('noFeedsPopup');
-      els.starterBtn.hidden = false;
-    } else {
-      els.emptyText.textContent = t('noUnreadPopup');
-      els.starterBtn.hidden = true;
-    }
+    els.emptyText.textContent = state.feeds.length === 0 ? t('noFeedsPopup') : t('noUnreadPopup');
   } else {
     els.emptyState.hidden = true;
     const frag = document.createDocumentFragment();
@@ -288,16 +280,6 @@ els.quickAddForm.addEventListener('submit', async (e) => {
     showToast(t('feedLimitReached', { max: MAX_FEEDS }));
   } else {
     showToast(t('feedFetchFailed', { error: describeFeedError(res?.error) }));
-  }
-});
-
-els.starterBtn.addEventListener('click', async () => {
-  els.starterBtn.disabled = true;
-  const res = await sendMessage({ type: 'LOAD_STARTER_FEEDS' });
-  els.starterBtn.disabled = false;
-  if (res?.ok) {
-    showToast(importResultMessage(res));
-    await reloadState();
   }
 });
 

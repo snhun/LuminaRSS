@@ -17,7 +17,6 @@ import { makeExcerpt } from './lib/sanitizer.js';
 import { setLanguage, t } from './lib/i18n.js';
 import { compileFilterRules, applyIngestionRules, sanitizeFilterRules } from './lib/filters.js';
 import {
-  STARTER_FEEDS,
   MAX_FEEDS,
   sanitizeSettings,
   getStorageState,
@@ -48,6 +47,20 @@ function enqueueStateMutation(fn) {
   const job = mutationQueue.then(fn, fn);
   mutationQueue = job.catch(() => {});
   return job;
+}
+
+/**
+ * The toolbar icon either opens the popup or goes straight to the reader.
+ * Runtime setPopup() lets one manifest entry serve both modes: an empty popup makes
+ * the click fall through to action.onClicked.
+ */
+async function applyClickAction(clickAction) {
+  if (typeof extApi.action?.setPopup !== 'function') return;
+  try {
+    await extApi.action.setPopup({ popup: clickAction === 'reader' ? '' : 'popup.html' });
+  } catch (_) {
+    // Older runtime: keep the manifest default (popup).
+  }
 }
 
 async function configureAlarm(intervalMinutes) {
@@ -650,6 +663,7 @@ async function initBackground() {
       await extApi.storage.local.set({ filterRules });
     }
     await configureAlarm(settings.refreshInterval);
+    await applyClickAction(settings.clickAction);
     const articles = Array.isArray(raw.articles) ? raw.articles : [];
     // Sweep oversized body caches left behind by earlier versions or long-lived installs.
     await trimBodyStorage(articles);
@@ -673,6 +687,11 @@ extApi.alarms.onAlarm.addListener((alarm) => {
 });
 
 extApi.notifications?.onClicked?.addListener(() => {
+  openReaderPage().catch(() => {});
+});
+
+// Only fires when no popup is bound, i.e. when the user picked "open full reader".
+extApi.action?.onClicked?.addListener(() => {
   openReaderPage().catch(() => {});
 });
 
@@ -711,14 +730,10 @@ extApi.runtime.onMessage.addListener((message, sender, sendResponse) => {
           reply({ ok: true, ...res });
           break;
         }
-        case 'LOAD_STARTER_FEEDS': {
-          const res = await importFeedList(STARTER_FEEDS);
-          reply({ ok: true, ...res });
-          break;
-        }
         case 'UPDATE_SETTINGS': {
           const next = await saveSettings(message.settings || {});
           await configureAlarm(next.refreshInterval);
+          await applyClickAction(next.clickAction);
           reply({ ok: true, settings: next });
           break;
         }

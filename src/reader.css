@@ -4,11 +4,45 @@ html, body {
 }
 
 .app-shell {
+  /* Overridden inline from the saved layout; the values also act as the pre-JS default. */
+  --sidebar-w: 260px;
+  --list-w: 340px;
   display: grid;
-  grid-template-columns: 260px 340px 1fr;
+  grid-template-columns: var(--sidebar-w) 6px var(--list-w) 6px minmax(0, 1fr);
   height: 100vh;
   width: 100vw;
   overflow: hidden;
+}
+
+/* Draggable dividers between the three panes */
+.resizer {
+  position: relative;
+  background: transparent;
+  cursor: col-resize;
+  touch-action: none;
+}
+
+.resizer::before {
+  content: '';
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: 50%;
+  width: 1px;
+  transform: translateX(-50%);
+  background: var(--border-color);
+  transition: background 0.12s ease, width 0.12s ease;
+}
+
+.resizer:hover::before,
+.resizer:focus-visible::before,
+.resizer.is-active::before {
+  width: 2px;
+  background: var(--accent);
+}
+
+.resizer:focus-visible {
+  outline: none;
 }
 
 /* Sidebar */
@@ -16,7 +50,6 @@ html, body {
   display: flex;
   flex-direction: column;
   background: var(--bg-surface);
-  border-right: 1px solid var(--border-color);
   min-width: 0;
   overflow: hidden;
 }
@@ -45,6 +78,7 @@ html, body {
 .sidebar-header-actions {
   display: flex;
   align-items: center;
+  flex-wrap: wrap;
   gap: 4px;
 }
 
@@ -221,6 +255,7 @@ html, body {
 .sidebar-footer {
   display: flex;
   align-items: center;
+  flex-wrap: wrap;
   gap: 4px;
   padding: 8px 10px;
   border-top: 1px solid var(--border-color);
@@ -236,7 +271,6 @@ html, body {
   display: flex;
   flex-direction: column;
   background: var(--bg-app);
-  border-right: 1px solid var(--border-color);
   min-width: 0;
   overflow: hidden;
 }
@@ -255,6 +289,21 @@ html, body {
   align-items: center;
   justify-content: space-between;
   gap: 8px;
+}
+
+.list-title-actions {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+
+.controls-toggle {
+  width: 26px;
+  height: 26px;
+  padding: 4px;
+  font-size: 12px;
+  line-height: 1;
 }
 
 .list-title {
@@ -563,10 +612,24 @@ html, body {
   overflow-y: auto;
   scrollbar-width: thin;
   padding: 32px 40px 64px;
+  /* Share of the reading pane used by the article column (settings → 正文宽度). */
+  --content-max: 78%;
+}
+
+.article-reader.width-narrow {
+  --content-max: 62%;
+}
+
+.article-reader.width-medium {
+  --content-max: 78%;
+}
+
+.article-reader.width-wide {
+  --content-max: 92%;
 }
 
 .article-reader > * {
-  max-width: 740px;
+  max-width: min(var(--content-max), 980px);
   margin-left: auto;
   margin-right: auto;
 }
@@ -897,9 +960,6 @@ html, body {
 }
 
 @media (max-width: 960px) {
-  .app-shell {
-    grid-template-columns: 220px 280px 1fr;
-  }
   .article-reader {
     padding: 24px 20px 48px;
   }

@@ -28,6 +28,16 @@ const TRIM_MAX_PASSES = 5;
 const BODY_KEY_PREFIX = 'body:';
 const VALID_THEMES = new Set(['system', 'light', 'dark']);
 const VALID_FONT_SIZES = new Set(['small', 'medium', 'large']);
+const VALID_CLICK_ACTIONS = new Set(['popup', 'reader']);
+const VALID_CONTENT_WIDTHS = new Set(['narrow', 'medium', 'wide']);
+
+/** Default split of the three reader panes (sidebar / article list / content). */
+export const DEFAULT_COLUMNS = Object.freeze({ sidebar: 260, list: 340 });
+/** Drag limits for the same panes, shared with the reader's resize handles. */
+export const COLUMN_LIMITS = Object.freeze({
+  sidebar: Object.freeze({ min: 200, max: 420 }),
+  list: Object.freeze({ min: 260, max: 560 }),
+});
 
 let writeQueue = Promise.resolve();
 
@@ -41,34 +51,30 @@ export const DEFAULT_SETTINGS = {
   lang: DEFAULT_LANG, // Default Chinese ('zh_CN'), supports 'en'
   theme: 'system',    // 'system' | 'light' | 'dark'
   fontSize: 'medium', // 'small' | 'medium' | 'large'
+  contentWidth: 'medium', // 'narrow' | 'medium' | 'wide' — article column width
+  clickAction: 'popup',   // 'popup' | 'reader' — what the toolbar icon opens
+  listCollapsed: true,    // second pane starts with its filter rows collapsed
+  columnWidths: { ...DEFAULT_COLUMNS },
   refreshInterval: 30, // minutes (0 = manual)
   notifyNew: false,
   autoMarkRead: true,
   maxArticlesPerFeed: 80,
 };
 
-export const STARTER_FEEDS = [
-  {
-    url: 'https://www.ruanyifeng.com/blog/atom.xml',
-    title: '阮一峰的网络日志',
-    folder: '中文科技',
-  },
-  {
-    url: 'https://sspai.com/feed',
-    title: '少数派',
-    folder: '中文科技',
-  },
-  {
-    url: 'https://hnrss.org/frontpage',
-    title: 'Hacker News',
-    folder: 'English Tech',
-  },
-  {
-    url: 'https://blog.mozilla.org/en/feed/',
-    title: 'Mozilla Blog',
-    folder: 'English Tech',
-  },
-];
+function clampColumn(value, { min, max }, fallback) {
+  const num = Number(value);
+  if (!Number.isFinite(num)) return fallback;
+  return Math.max(min, Math.min(max, Math.round(num)));
+}
+
+/** Validate a stored pane split; a partially corrupt object still yields usable widths. */
+export function sanitizeColumnWidths(raw) {
+  const src = raw && typeof raw === 'object' ? raw : {};
+  return {
+    sidebar: clampColumn(src.sidebar, COLUMN_LIMITS.sidebar, DEFAULT_COLUMNS.sidebar),
+    list: clampColumn(src.list, COLUMN_LIMITS.list, DEFAULT_COLUMNS.list),
+  };
+}
 
 export function sanitizeSettings(raw) {
   const merged = { ...DEFAULT_SETTINGS, ...(raw || {}) };
@@ -78,6 +84,10 @@ export function sanitizeSettings(raw) {
     lang: merged.lang === 'en' ? 'en' : 'zh_CN',
     theme: VALID_THEMES.has(merged.theme) ? merged.theme : 'system',
     fontSize: VALID_FONT_SIZES.has(merged.fontSize) ? merged.fontSize : 'medium',
+    contentWidth: VALID_CONTENT_WIDTHS.has(merged.contentWidth) ? merged.contentWidth : 'medium',
+    clickAction: VALID_CLICK_ACTIONS.has(merged.clickAction) ? merged.clickAction : 'popup',
+    listCollapsed: merged.listCollapsed !== false,
+    columnWidths: sanitizeColumnWidths(merged.columnWidths),
     refreshInterval: Number.isFinite(interval) && interval >= 5 ? Math.round(interval) : 0,
     notifyNew: Boolean(merged.notifyNew),
     autoMarkRead: Boolean(merged.autoMarkRead),

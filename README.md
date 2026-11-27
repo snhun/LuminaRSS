@@ -17,7 +17,10 @@
 - **全格式订阅**：RSS 2.0、RSS 1.0、Atom 1.0、JSON Feed 1.0/1.1，一个输入框通吃。
 - **网页订阅源嗅探**：打开任意网站点击工具栏图标，自动列出该页面的订阅链接，一键订阅。
 - **过滤规则**：关键词或 `/正则/`，可限定标题/摘要/作者与指定订阅源，动作为**屏蔽隐藏、自动已读、自动收藏、高亮标记**。
-- **三栏阅读器**：订阅源分组、未读与收藏视图、实时搜索、时间范围筛选、正文分页、字号调节、深浅色与跟随系统。
+- **三栏阅读器**：订阅源分组、未读与收藏视图、实时搜索、时间范围筛选、正文分页。
+  三栏宽度可**拖动分配**（双击分隔条恢复默认），第二栏的搜索与筛选默认折叠、点三角展开，
+  正文宽度与字号均可调，深浅色可跟随系统。
+- **可配置的点击行为**：工具栏图标既可打开弹窗（默认），也可直接进入完整阅读器。
 - **中英文双语**：界面默认简体中文，弹窗与阅读器内一键切换 `中文 / EN`。
 - **OPML 导入导出**：与其它阅读器互通的迁移方式。
 
@@ -58,7 +61,10 @@ It is built for subscribing: no account, no server, no recommendation feed — e
 - **Every common format**: RSS 2.0, RSS 1.0, Atom 1.0 and JSON Feed 1.0/1.1 behind a single input box.
 - **Feed discovery**: open any site, click the toolbar icon, and subscribe to the feeds it advertises.
 - **Filter rules**: keywords or `/regex/`, scoped by title / summary / author and by feed, with **hide, auto-mark read, auto-star and highlight** actions.
-- **Three-pane reader**: folders, unread and starred views, live search, time-range filters, paged article bodies, font sizing, light / dark / follow-system themes.
+- **Three-pane reader**: folders, unread and starred views, live search, time-range filters, paged article bodies.
+  Drag the dividers to rebalance the panes (double-click to reset), collapse the second pane's filters,
+  and tune article width and font size. Light / dark / follow-system themes.
+- **Configurable click action**: the toolbar icon opens the popup (default) or goes straight to the full reader.
 - **Bilingual UI**: Simplified Chinese by default, one-click switch to English.
 - **OPML import & export** for moving subscriptions in and out.
 

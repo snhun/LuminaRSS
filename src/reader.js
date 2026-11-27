@@ -7,7 +7,13 @@ import {
   createToast,
   sendMessage,
 } from './lib/browser-api.js';
-import { getStorageState, getArticleBody, MAX_FEEDS } from './lib/storage.js';
+import {
+  getStorageState,
+  getArticleBody,
+  MAX_FEEDS,
+  DEFAULT_COLUMNS,
+  COLUMN_LIMITS,
+} from './lib/storage.js';
 import { compileFilterRules, isArticleHidden } from './lib/filters.js';
 import {
   PAGE_SIZE,
@@ -44,6 +50,9 @@ const MAX_OPML_BYTES = 5 * 1024 * 1024;
 const BODY_KEY_PREFIX = 'body:';
 const AUTO_READ_FLUSH_MS = 800;
 const RELOAD_DEBOUNCE_MS = 100;
+// The reading pane never gets narrower than this, no matter what was stored/dragged.
+const MIN_CONTENT_WIDTH = 360;
+const RESIZER_TOTAL = 12; // two 6px drag handles
 
 function scrubDomSubtree(root) {
   const nodes = Array.from(root.childNodes);
@@ -95,6 +104,9 @@ function mountSafeArticleHtml(container, safeHtml, fallbackExcerpt) {
 
 
 const els = {
+  appShell: document.getElementById('appShell'),
+  resizeSidebar: document.getElementById('resizeSidebar'),
+  resizeList: document.getElementById('resizeList'),
   refreshAllBtn: document.getElementById('refreshAllBtn'),
   addFeedBtn: document.getElementById('addFeedBtn'),
   countAll: document.getElementById('countAll'),
@@ -117,6 +129,8 @@ const els = {
   sortOrderBtn: document.getElementById('sortOrderBtn'),
   sortOrderIcon: document.getElementById('sortOrderIcon'),
   sortOrderLabel: document.getElementById('sortOrderLabel'),
+  listControls: document.getElementById('listControls'),
+  controlsToggle: document.getElementById('controlsToggle'),
   articleList: document.getElementById('articleList'),
 
   readerToolbar: document.getElementById('readerToolbar'),
@@ -130,7 +144,6 @@ const els = {
   readerEmptyDesc: document.getElementById('readerEmptyDesc'),
   onboardingActions: document.getElementById('onboardingActions'),
   onboardAddBtn: document.getElementById('onboardAddBtn'),
-  onboardStarterBtn: document.getElementById('onboardStarterBtn'),
   onboardOpmlBtn: document.getElementById('onboardOpmlBtn'),
 
   articleReader: document.getElementById('articleReader'),
@@ -162,6 +175,8 @@ const els = {
   settingLang: document.getElementById('settingLang'),
   settingTheme: document.getElementById('settingTheme'),
   settingFontSize: document.getElementById('settingFontSize'),
+  settingContentWidth: document.getElementById('settingContentWidth'),
+  settingClickAction: document.getElementById('settingClickAction'),
   settingInterval: document.getElementById('settingInterval'),
   settingMaxArticles: document.getElementById('settingMaxArticles'),
   settingAutoMarkRead: document.getElementById('settingAutoMarkRead'),
@@ -202,6 +217,7 @@ let lastI18nLang = '';
 let feedSignature = '';
 let listSignature = '';
 let lastListContextKey = '';
+let resizing = false;
 
 function rebuildIndexes() {
   feedById = new Map(state.feeds.map((f) => [f.id, f]));
@@ -242,6 +258,127 @@ function updateFilterRuleBadge() {
 function applyFontSize(size) {
   els.articleReader.classList.remove('font-small', 'font-medium', 'font-large');
   els.articleReader.classList.add(`font-${size || 'medium'}`);
+}
+
+/** Article column width inside the reading pane (settings → 正文宽度). */
+function applyContentWidth(width) {
+  const next = width === 'narrow' || width === 'wide' ? width : 'medium';
+  els.articleReader.classList.remove('width-narrow', 'width-medium', 'width-wide');
+  els.articleReader.classList.add(`width-${next}`);
+}
+
+/** Second-pane filter rows are collapsed by default and remember the choice. */
+function applyListCollapsed(collapsed) {
+  const isCollapsed = collapsed !== false;
+  els.listControls.hidden = isCollapsed;
+  els.controlsToggle.textContent = isCollapsed ? '▸' : '▾';
+  els.controlsToggle.setAttribute('aria-expanded', String(!isCollapsed));
+}
+
+function clampNumber(value, min, max) {
+  return Math.max(min, Math.min(max, value));
+}
+
+/**
+ * Clamp a stored pane split to the drag limits *and* to the current viewport, so the
+ * reading pane always keeps MIN_CONTENT_WIDTH even on a small window.
+ */
+function effectiveColumnWidths(raw) {
+  const source = raw && typeof raw === 'object' ? raw : DEFAULT_COLUMNS;
+  const sidebarStored = Number(source.sidebar);
+  const listStored = Number(source.list);
+  let sidebar = clampNumber(
+    Number.isFinite(sidebarStored) ? Math.round(sidebarStored) : DEFAULT_COLUMNS.sidebar,
+    COLUMN_LIMITS.sidebar.min,
+    COLUMN_LIMITS.sidebar.max
+  );
+  let list = clampNumber(
+    Number.isFinite(listStored) ? Math.round(listStored) : DEFAULT_COLUMNS.list,
+    COLUMN_LIMITS.list.min,
+    COLUMN_LIMITS.list.max
+  );
+  const viewport = window.innerWidth || 1280;
+  const overflow = sidebar + list + MIN_CONTENT_WIDTH + RESIZER_TOTAL - viewport;
+  if (overflow > 0) {
+    // Give up list width first (it is the most elastic), then sidebar width.
+    const listShrink = Math.min(overflow, list - COLUMN_LIMITS.list.min);
+    list -= listShrink;
+    const remaining = overflow - listShrink;
+    if (remaining > 0) sidebar -= Math.min(remaining, sidebar - COLUMN_LIMITS.sidebar.min);
+  }
+  return { sidebar, list };
+}
+
+function applyColumnWidths(raw, persist = false) {
+  const widths = effectiveColumnWidths(raw);
+  els.appShell.style.setProperty('--sidebar-w', `${widths.sidebar}px`);
+  els.appShell.style.setProperty('--list-w', `${widths.list}px`);
+  state.settings.columnWidths = widths;
+  if (persist) {
+    sendMessage({ type: 'UPDATE_SETTINGS', settings: { columnWidths: widths } }).catch(() => {});
+  }
+  return widths;
+}
+
+/** Drag-to-resize for the two pane dividers (pointer + keyboard + double-click reset). */
+function setupResizers() {
+  for (const handle of [els.resizeSidebar, els.resizeList]) {
+    if (!handle) continue;
+    const key = handle.dataset.resize === 'list' ? 'list' : 'sidebar';
+    let pointerId = null;
+    let startX = 0;
+    let startWidths = null;
+
+    const stopDrag = () => {
+      if (pointerId === null) return;
+      pointerId = null;
+      resizing = false;
+      handle.classList.remove('is-active');
+      applyColumnWidths(state.settings.columnWidths, true);
+    };
+
+    on(handle, 'pointerdown', (event) => {
+      if (event.button !== 0) return;
+      event.preventDefault();
+      pointerId = event.pointerId;
+      startX = event.clientX;
+      startWidths = effectiveColumnWidths(state.settings.columnWidths);
+      resizing = true;
+      handle.classList.add('is-active');
+      handle.setPointerCapture?.(event.pointerId);
+    });
+
+    on(handle, 'pointermove', (event) => {
+      if (pointerId === null || !startWidths) return;
+      const next = { ...startWidths };
+      next[key] = clampNumber(
+        startWidths[key] + (event.clientX - startX),
+        COLUMN_LIMITS[key].min,
+        COLUMN_LIMITS[key].max
+      );
+      applyColumnWidths(next);
+    });
+
+    on(handle, 'pointerup', stopDrag);
+    on(handle, 'pointercancel', stopDrag);
+
+    on(handle, 'dblclick', () => {
+      applyColumnWidths({ ...DEFAULT_COLUMNS }, true);
+    });
+
+    on(handle, 'keydown', (event) => {
+      if (event.key !== 'ArrowLeft' && event.key !== 'ArrowRight') return;
+      event.preventDefault();
+      const step = event.shiftKey ? 40 : 16;
+      const next = effectiveColumnWidths(state.settings.columnWidths);
+      next[key] = clampNumber(
+        next[key] + (event.key === 'ArrowRight' ? step : -step),
+        COLUMN_LIMITS[key].min,
+        COLUMN_LIMITS[key].max
+      );
+      applyColumnWidths(next, true);
+    });
+  }
 }
 
 /**
@@ -1182,19 +1319,6 @@ on(els.addFeedBtn, 'click', () => openFeedModal(null));
 on(els.onboardAddBtn, 'click', () => openFeedModal(null));
 on(els.onboardOpmlBtn, 'click', () => els.opmlFileInput.click());
 
-on(els.onboardStarterBtn, 'click', async () => {
-  els.onboardStarterBtn.disabled = true;
-  try {
-    const res = await sendMessage({ type: 'LOAD_STARTER_FEEDS' });
-    if (res?.ok) {
-      showToast(importResultMessage(res));
-      await reloadState();
-    }
-  } finally {
-    els.onboardStarterBtn.disabled = false;
-  }
-});
-
 on(els.refreshAllBtn, 'click', async () => {
   els.refreshAllBtn.disabled = true;
   showToast(t('refreshing'));
@@ -1283,6 +1407,20 @@ on(els.langQuickBtn, 'click', async () => {
 
 on(els.settingsBtn, 'click', openSettingsModal);
 
+on(els.controlsToggle, 'click', async () => {
+  const next = state.settings.listCollapsed === false;
+  state.settings.listCollapsed = next;
+  applyListCollapsed(next);
+  await sendMessage({ type: 'UPDATE_SETTINGS', settings: { listCollapsed: next } });
+});
+
+setupResizers();
+
+// Re-clamp on window resize so the reading pane never collapses on a small window.
+window.addEventListener('resize', () => {
+  if (!resizing) applyColumnWidths(state.settings.columnWidths);
+});
+
 on(els.feedForm, 'submit', async (e) => {
   e.preventDefault();
   const editId = els.editFeedId.value;
@@ -1349,6 +1487,8 @@ on(els.saveSettingsBtn, 'click', async () => {
     lang: els.settingLang.value,
     theme: els.settingTheme.value,
     fontSize: els.settingFontSize.value,
+    contentWidth: els.settingContentWidth.value,
+    clickAction: els.settingClickAction.value,
     refreshInterval: Number(els.settingInterval.value) || 0,
     maxArticlesPerFeed: Math.max(20, Math.min(500, Number(els.settingMaxArticles.value) || 80)),
     autoMarkRead: els.settingAutoMarkRead.checked,
