@@ -801,6 +801,9 @@ const nodeVersionMatch = workflowYml.match(/node-version:\s*'?(\d+)'?/);
 assert.ok(nodeVersionMatch, 'workflow must pin a node-version');
 assert.ok(Number(nodeVersionMatch[1]) >= 20, `CI Node ${nodeVersionMatch[1]} is end-of-life`);
 assert.match(workflowYml, /if-no-files-found:\s*error/, 'missing artifacts must fail the job');
+assert.match(workflowYml, /^on:\s*$/m, 'workflow must declare triggers');
+assert.ok(!/^  push:/m.test(workflowYml), 'pushes must not trigger the workflow automatically');
+assert.match(workflowYml, /^  workflow_dispatch:/m, 'manual dispatch must stay available');
 
 // 29. A single refresh write is bounded: bodies are written newest-first within a budget
 for (const key of [...memStore.keys()]) {

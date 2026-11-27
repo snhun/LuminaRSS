@@ -195,6 +195,7 @@ let readFlushTimer = null;
 let searchDebounce = null;
 let reloadTimer = null;
 let reloadInFlight = null;
+let reloadDirty = false;
 let renderBodyToken = 0;
 let lastI18nLang = '';
 let feedSignature = '';
@@ -642,7 +643,8 @@ async function renderReaderPane(forceBodyRefresh = false) {
   els.toggleReadBtn.textContent = art.read ? t('markUnread') : t('markRead');
   els.toggleStarBtn.textContent = art.starred ? `★ ${t('unstar')}` : `☆ ${t('star')}`;
 
-  if (isSafeHttpUrl(art.link)) {
+  const hasSafeLink = isSafeHttpUrl(art.link);
+  if (hasSafeLink) {
     els.openOriginalLink.href = art.link;
     els.openOriginalLink.hidden = false;
     els.copyLinkBtn.hidden = false;
@@ -669,7 +671,10 @@ async function renderReaderPane(forceBodyRefresh = false) {
       rawBody = '';
     }
     if (token !== renderBodyToken) return;
-    const safeHtml = sanitizeHtml(rawBody, art.link || feed?.siteUrl || '');
+    // Only an http(s) base resolves relative links/images; otherwise fall back to the
+    // feed's site URL instead of leaving broken relative hrefs behind.
+    const baseUrl = hasSafeLink ? art.link : (feed?.siteUrl || '');
+    const safeHtml = sanitizeHtml(rawBody, baseUrl);
     mountSafeArticleHtml(els.readerBody, safeHtml, art.excerpt || '');
     els.articleReader.scrollTop = 0;
   }
@@ -763,25 +768,30 @@ async function toggleArticleStar(articleId) {
 }
 
 function reloadState() {
-  if (!reloadInFlight) {
-    reloadInFlight = (async () => {
-      try {
-        state = await getStorageState();
-        // Keep optimistic read marks that are still queued for the background, so a
-        // concurrent refresh cannot visually revert them before the batch is flushed.
-        if (pendingReadIds.size > 0) {
-          for (const art of state.articles) {
-            if (!art.read && pendingReadIds.has(art.id)) art.read = true;
-          }
-        }
-        rebuildIndexes();
-        setLanguage(state.settings.lang);
-        renderAll(false);
-      } finally {
-        reloadInFlight = null;
-      }
-    })();
+  if (reloadInFlight) {
+    // A storage change landed mid-read: guarantee one more pass so it is not lost.
+    reloadDirty = true;
+    return reloadInFlight;
   }
+  const run = async () => {
+    do {
+      reloadDirty = false;
+      state = await getStorageState();
+      // Keep optimistic read marks that are still queued for the background, so a
+      // concurrent refresh cannot visually revert them before the batch is flushed.
+      if (pendingReadIds.size > 0) {
+        for (const art of state.articles) {
+          if (!art.read && pendingReadIds.has(art.id)) art.read = true;
+        }
+      }
+      rebuildIndexes();
+      setLanguage(state.settings.lang);
+      renderAll(false);
+    } while (reloadDirty);
+  };
+  reloadInFlight = run().finally(() => {
+    reloadInFlight = null;
+  });
   return reloadInFlight;
 }
 
@@ -922,10 +932,15 @@ function openFilterModal() {
 /** Keep a non-standard stored interval visible (and re-savable) instead of silently resetting it. */
 function syncIntervalOptions(minutes) {
   const value = String(minutes);
+  // Drop a previously injected custom option so it cannot linger as a dead entry.
+  for (const opt of Array.from(els.settingInterval.options)) {
+    if (opt.dataset.custom === '1' && opt.value !== value) opt.remove();
+  }
   const exists = Array.from(els.settingInterval.options).some((opt) => opt.value === value);
   if (!exists) {
     const opt = document.createElement('option');
     opt.value = value;
+    opt.dataset.custom = '1';
     opt.textContent = t('intervalCustom', { n: minutes });
     els.settingInterval.appendChild(opt);
   }

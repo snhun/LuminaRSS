@@ -1,8 +1,7 @@
 name: Build & Release Extension
 
+# 只在手动触发或提交 PR 时运行；日常同步（push）不再消耗 Actions 分钟数。
 on:
-  push:
-    branches: [main, master]
   pull_request:
   workflow_dispatch:
     inputs:

@@ -225,7 +225,6 @@ async function addFeed({ url, title, folder }) {
         excerpt: makeExcerpt(item.summary || item.content),
         author: item.author || '',
         publishedAt: item.publishedAt || Date.now(),
-        image: item.image || '',
         read: false,
         starred: false,
       };
@@ -369,14 +368,12 @@ async function runRefreshFeeds(targetFeedId = null, isBackground = false) {
           const nextTitle = item.title || prev.title;
           const nextLink = item.link || prev.link;
           const nextAuthor = item.author || prev.author;
-          const nextImage = item.image || prev.image;
           const nextEx = nextExcerpt || prev.excerpt;
           const contentChanged = nextTitle !== prev.title || nextEx !== prev.excerpt;
           if (
             contentChanged
             || nextLink !== prev.link
             || nextAuthor !== prev.author
-            || nextImage !== prev.image
           ) {
             articlesMutated = true;
           }
@@ -389,7 +386,6 @@ async function runRefreshFeeds(targetFeedId = null, isBackground = false) {
             link: nextLink,
             excerpt: nextEx,
             author: nextAuthor,
-            image: nextImage,
           });
         } else {
           newCount += 1;
@@ -403,7 +399,6 @@ async function runRefreshFeeds(targetFeedId = null, isBackground = false) {
             excerpt: nextExcerpt,
             author: item.author || '',
             publishedAt: item.publishedAt || Date.now(),
-            image: item.image || '',
             read: false,
             starred: false,
           };

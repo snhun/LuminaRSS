@@ -44,6 +44,7 @@ const showToast = createToast(els.toast, 2400);
 let state = { feeds: [], articles: [], settings: {}, filterRules: [] };
 let detectedFeeds = [];
 let reloadPending = null;
+let reloadDirty = false;
 let lastI18nLang = '';
 
 function updateThemeButton() {
@@ -150,20 +151,26 @@ function renderAll() {
 }
 
 function reloadState() {
-  if (!reloadPending) {
-    reloadPending = (async () => {
-      try {
+  if (reloadPending) {
+    reloadDirty = true;
+    return reloadPending;
+  }
+  const run = async () => {
+    try {
+      do {
+        reloadDirty = false;
         state = await getStorageState();
         setLanguage(state.settings.lang);
         applyTheme(state.settings.theme);
         renderAll();
-      } catch (err) {
-        console.error('[Lumina RSS]', err);
-      } finally {
-        reloadPending = null;
-      }
-    })();
-  }
+      } while (reloadDirty);
+    } catch (err) {
+      console.error('[Lumina RSS]', err);
+    }
+  };
+  reloadPending = run().finally(() => {
+    reloadPending = null;
+  });
   return reloadPending;
 }
 
