@@ -140,8 +140,8 @@ and article HTML passes a regex **and** a DOM sanitising pass that removes scrip
 需要 Node.js 20+（CI 使用 24 LTS），零第三方依赖。
 
 ```bash
-npm test                                  # 单元测试 + 语法/清单/构建校验
-node scripts/build.mjs --version 1.2.0    # 产出 dist/ 下的 Chromium 与 Firefox 包
+npm test                          # 单元测试 + 语法/清单/构建校验
+node scripts/build.mjs            # 产出 dist/ 下的 Chromium 与 Firefox 包（版本见下文）
 ```
 
 - 代码分层：`src/background.js`（抓取与状态）、`src/reader.js` + `src/popup.js`（界面）、
@@ -152,6 +152,8 @@ node scripts/build.mjs --version 1.2.0    # 产出 dist/ 下的 Chromium 与 Fir
 - CI（`.github/workflows/release.yml`）**纯手动运行**：只有点击 *Run workflow* 才会构建，推送与 PR 都不会触发；
   勾选「发布到 GitHub Releases」才会打 tag 并发版。**版本号在运行工作流时填写（默认 `1.0.0`）**，
   产物文件名、tag 与发布说明都以它为准，运行摘要里会显示本次实际构建的版本。
+  因此仓库里 `package.json` 与 `manifests/*.json` 的 `version` 只是构建脚本的占位值：
+  **改代码时不要顺手提升它**，需要指定本地构建版本时用 `--version <版本>`。
 - Release 正文**固定**取自 [`RELEASE_NOTES.md`](RELEASE_NOTES.md) 的中文简介（简介 / 主要功能 / 安装 / 附件 / 使用提示），
   不随版本变化，只有附件名里的 `<版本>` 会被替换。
 
