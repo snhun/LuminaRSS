@@ -1592,6 +1592,14 @@ assert.equal(gtEntries.length, 2, 'one unescaped ">" must not drop every outline
 assert.equal(gtEntries[0].title, 'A > B');
 assert.equal(gtEntries[1].url, 'https://c.example/rss');
 
+// The same class of bug inside a feed: the URL attribute itself carries a `>`.
+const gtFeed = `<rss version="2.0"><channel><title>Gt</title>
+<item><title>X</title><link>https://g.example/1</link>
+<media:content url="https://cdn.example/i.jpg?a=1>2" type="image/jpeg" medium="image"/>
+<description><![CDATA[<p>body</p>]]></description></item></channel></rss>`;
+const gtItem = parseFeed(gtFeed, 'https://g.example/rss').items[0];
+assert.equal(gtItem.image, 'https://cdn.example/i.jpg?a=1%3E2', 'a > inside a tag attribute does not cut it short');
+
 const gtHtml = `<html><head>
 <link rel="alternate" type="application/rss+xml" title="A > B" href="/feed.xml">
 <link rel="alternate" type="application/atom+xml" title="Atom" href="/atom.xml">

@@ -128,8 +128,13 @@ function getTagRegex(tagName) {
   let re = TAG_REGEX_CACHE.get(tagName);
   if (!re) {
     const escaped = tagName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    // Attribute values are matched with their quotes: a `>` inside a URL or a title
+    // (`<media:content url="…?a=1>2">`) would otherwise truncate the tag and hide the
+    // attributes that follow it. `/` is deliberately *not* accepted as a separator here:
+    // feed XML is well-formed, and letting it through makes `<empty/>` swallow the next
+    // `<empty>…</empty>`.
     re = new RegExp(
-      `<${escaped}(?:\\s+([^>]*?))?(?:\\/>|>([\\s\\S]*?)<\\/${escaped}\\s*>)`,
+      `<${escaped}(?:\\s+((?:[^>"']|"[^"]*"|'[^']*')*?))?(?:\\/>|>([\\s\\S]*?)<\\/${escaped}\\s*>)`,
       'gi'
     );
     TAG_REGEX_CACHE.set(tagName, re);
