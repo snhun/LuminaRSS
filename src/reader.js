@@ -14,7 +14,12 @@ import {
   DEFAULT_COLUMNS,
   COLUMN_LIMITS,
 } from './lib/storage.js';
-import { compileFilterRules, getBuiltinFilterRules, isArticleHidden } from './lib/filters.js';
+import {
+  compileFilterRules,
+  countBuiltinRuleMatches,
+  getBuiltinFilterRules,
+  isArticleHidden,
+} from './lib/filters.js';
 import {
   PAGE_SIZE,
   selectArticles,
@@ -1162,14 +1167,21 @@ function filterActionLabel(action) {
 function renderBuiltinRulesList() {
   const rules = getBuiltinFilterRules(state.settings);
   const masterOn = state.settings.builtinFilters !== false;
+  // Measure the pack against the stored articles so a rule that misfires on these
+  // feeds is visible (12 hits) instead of invisible until something disappears.
+  const hitsByRule = countBuiltinRuleMatches(state.articles, state.settings);
   const frag = document.createDocumentFragment();
 
   for (const rule of rules) {
+    const hits = hitsByRule.get(rule.id);
     const item = document.createElement('div');
     item.className = `filter-rule-item is-builtin${rule.enabled ? '' : ' is-disabled'}`;
     item.dataset.ruleId = rule.id;
-    // The pattern is the rule's real contract: show it on hover instead of hiding it.
-    item.title = rule.pattern;
+    // The pattern is the rule's real contract: show it on hover, with an example title
+    // when there is one, so "why did this disappear" has an answer.
+    item.title = hits && hits.samples.length > 0
+      ? `${rule.pattern}\n${t('ruleSampleHint', { list: hits.samples.join(' / ') })}`
+      : rule.pattern;
 
     const toggle = document.createElement('input');
     toggle.type = 'checkbox';
@@ -1196,6 +1208,15 @@ function renderBuiltinRulesList() {
     builtinTag.textContent = t('builtinRuleTag');
 
     tags.append(actionTag, builtinTag);
+
+    if (hits && hits.count > 0) {
+      const countTag = document.createElement('span');
+      countTag.className = `rule-tag rule-tag-count${rule.enabled ? '' : ' is-muted'}`;
+      countTag.textContent = rule.enabled
+        ? t('ruleHitCount', { n: hits.count })
+        : t('ruleHitCountOff', { n: hits.count });
+      tags.append(countTag);
+    }
     info.append(nameEl, tags);
     item.append(toggle, info);
     frag.appendChild(item);

@@ -384,6 +384,26 @@ doc.dispatchEvent({ type: 'resize' });
 await tick(30);
 assert.equal(byId('appShell').classList.contains('narrow-sidebar'), false, 'widening restores the wordmark');
 
+// The panel reports real hits, so an over-eager rule is visible before it is annoying
+store.set('articles', [
+  ...store.get('articles'),
+  {
+    id: 'a3', feedId: 'f1', title: '[推广] 加群领福利', link: 'https://a.test/3',
+    excerpt: '', author: '', publishedAt: Date.now() - 30_000, read: false, starred: false,
+  },
+]);
+for (const listener of storageListeners) listener({ articles: {} }, 'local');
+await tick(200);
+byId('filterRulesBtn').dispatchEvent({ type: 'click' });
+await tick(10);
+const spamTagRow = byId('filterBuiltinList').querySelector('[data-rule-id="builtinSpamTag"]');
+const countTags = spamTagRow.querySelectorAll('.rule-tag-count');
+assert.equal(countTags.length, 1, 'the rule reports how many stored articles it hides');
+assert.match(countTags[0].textContent, /1/, 'the count is the real number of matches');
+assert.match(spamTagRow.title, /推广/, 'the tooltip names an example title');
+assertNoToast('built-in hit counts');
+byId('filterModal').querySelector('[data-close="filterModal"]').dispatchEvent({ type: 'click' });
+
 // A malformed stored record must not blank the list or raise a toast
 store.set('articles', [
   {

@@ -14,6 +14,26 @@ const MAX_REGEX_INPUT_LEN = 1200;
 // Reject nested quantifiers such as (a+)+, (.*)*, ([a-z]+){2,} to prevent ReDoS
 const NESTED_QUANTIFIER_RE = /\([^()]*[+*][^()]*\)\s*[+*{]|\([^()]*\{\d+,\d*\}[^()]*\)\s*[+*{]/;
 
+// --- built-in pack vocabulary ----------------------------------------------
+// Patterns are composed from these lists so the intent stays readable and the tests
+// can enumerate every word instead of trusting the regex by eye.
+const TAG_OPEN = '\\[|【|（|\\(';
+const TAG_CLOSE = '\\]|】|）|\\)';
+// Padding inside a tag never crosses another bracket: "[优惠][公告]" is two tags.
+const TAG_INSIDE = '[^\\[\\]【】（）()]';
+// Ordinary words that are only spam as an exact tag: [合约] is an ad, [智能合约] is a
+// topic; [生日] is a promo, [生日祝福] is a personal post.
+const TAG_EXACT = ['推广', '合约', '中转', '福利', '生日', '回馈', '软文'];
+// Marketing words that stay spam once qualified: [限时优惠], [今日秒杀], [注册送USDT].
+const TAG_MARKETING = [
+  '优惠', '促销', '秒杀', '拼团', '团购', '抽奖', '中奖', '折扣', '返利',
+  '包邮', '空投', '私募', '带单', '邀请码', '注册送', '发码', '送码', '开送',
+  '免费送', '回帖抽', '炒币', '招商', '加盟', '代购', '微商',
+];
+const tagPattern = () =>
+  `/(?:${TAG_OPEN})\\s*(?:(?:${TAG_EXACT.join('|')})\\s*(?:${TAG_CLOSE})`
+  + `|${TAG_INSIDE}{0,4}(?:${TAG_MARKETING.join('|')})${TAG_INSIDE}{0,4}(?:${TAG_CLOSE}))/i`;
+
 /**
  * Built-in rule pack. These live in code instead of storage so a pack update reaches
  * existing installs without re-seeding, and they cannot be deleted by accident.
@@ -31,7 +51,10 @@ export const BUILTIN_FILTER_RULES = Object.freeze([
     defaultEnabled: true,
     // English matches the disclosure *marker* ("Sponsored: …", "[Sponsored]", "paid post"),
     // so a headline like "How sponsored content changed media" survives.
-    pattern: '/【广告】|\\[广告\\]|（广告）|\\(广告\\)|赞助内容|软文推广|商业推广|\\[sponsored\\]|\\bsponsored\\s*(?:post|content|article)?\\s*[:：|｜–—-]|\\bpaid post\\b|\\badvertorial\\b/i',
+    pattern: '/【广告】|\\[广告\\]|（广告）|\\(广告\\)|赞助内容|软文推广|商业推广'
+      + '|\\[ads?|adv|advert(?:isement)?|paid|promoted|promo|sponsored\\]'
+      + '|\\bsponsored\\s*(?:post|content)?\\s*[:：|｜–—-]'
+      + '|\\bpaid (?:post|partnership)\\b|\\badvertorial\\b/i',
   },
   {
     id: 'builtinPromo',
@@ -39,7 +62,12 @@ export const BUILTIN_FILTER_RULES = Object.freeze([
     field: 'title',
     action: 'hide',
     defaultEnabled: true,
-    pattern: '/限时优惠|优惠券|折扣码|领券|满减|秒杀|拼团|抽奖|开奖公告|中奖名单|\\bcoupon code\\b|\\bdiscount code\\b|\\bgiveaway\\b/i',
+    // Offers, not phenomena: 红包 and 砍价 show up in product-teardown essays, so the
+    // list stays on wording that only appears in an actual offer.
+    pattern: '/限时优惠|优惠券|优惠码|折扣码|领券|满减|秒杀|拼团|清仓|特价|买一送一'
+      + '|抽奖|开奖公告|中奖名单|\\bcoupon code\\b|\\bdiscount code\\b|\\bpromo code\\b'
+      + '|\\bgiveaway\\b|\\b\\d{1,2}%\\s*off\\b|\\bflash sale\\b'
+      + '|\\bdeal of the day\\b|\\blimited[- ]time offer\\b/i',
   },
   {
     id: 'builtinSpamTag',
@@ -49,8 +77,8 @@ export const BUILTIN_FILTER_RULES = Object.freeze([
     defaultEnabled: true,
     // Forum / deal-site category tags. The brackets are the whole safety margin: bare
     // 合约, 中转 or 生日 are ordinary words in a technical or personal blog
-    // ("智能合约入门", "API 中转服务", "今天是我的生日"), so both brackets are required.
-    pattern: '/(?:\\[|【|（|\\()\\s*(?:推广|发码|送码|开送|免费送|回帖抽|炒币|合约|中转|福利|优惠|生日|回馈)\\s*(?:\\]|】|）|\\))/i',
+    // ("智能合约入门", "API 中转服务", "今天是我的生日").
+    pattern: tagPattern(),
   },
   {
     id: 'builtinDigest',
@@ -58,7 +86,8 @@ export const BUILTIN_FILTER_RULES = Object.freeze([
     field: 'title',
     action: 'markRead',
     defaultEnabled: false,
-    pattern: '/每周回顾|本周回顾|一周回顾|每周简报|weekly roundup|week in review|newsletter\\s*#?\\s*\\d+/i',
+    pattern: '/每周回顾|本周回顾|一周回顾|每周简报|周报精选|weekly (?:roundup|digest|recap)'
+      + '|week in review|monthly (?:roundup|recap|digest)|newsletter\\s*#?\\s*\\d+|\\bissue\\s*#\\d+/i',
   },
   {
     id: 'builtinJobs',
@@ -66,7 +95,8 @@ export const BUILTIN_FILTER_RULES = Object.freeze([
     field: 'title',
     action: 'hide',
     defaultEnabled: false,
-    pattern: '/招聘|诚聘|内推|征稿|\\bwe\'?re hiring\\b|\\bnow hiring\\b/i',
+    pattern: '/招聘|诚聘|内推|征稿|招人|\\bwe\'?re hiring\\b|\\bnow hiring\\b'
+      + '|\\bjoin (?:our|the) team\\b|\\bjob openings?\\b/i',
   },
 ]);
 
@@ -177,6 +207,49 @@ export function resolveFilterRules(userRules, settings) {
   const users = Array.isArray(userRules) ? userRules : [];
   const builtins = getBuiltinFilterRules(settings).filter((rule) => rule.enabled);
   return builtins.length === 0 ? users : [...builtins, ...users];
+}
+
+/**
+ * Per-rule hit counts over the stored articles, so the rule panel can show what a
+ * built-in rule actually does on these feeds instead of asking the user to trust a
+ * regex. Disabled rules are measured too ("turning this on would hide 12 posts").
+ * One pass per rule; titles only, so even a 20k-article store stays cheap.
+ *
+ * @returns {Map<string, {count: number, samples: string[]}>} keyed by rule id
+ */
+export function countBuiltinRuleMatches(articles, settings, sampleLimit = 3) {
+  const counts = new Map();
+  const list = Array.isArray(articles) ? articles : [];
+
+  // With the master switch off nothing applies, so nothing is measured either: a
+  // "would match 12" badge on a greyed-out row only invites confusion.
+  const masterOn = !settings || settings.builtinFilters !== false;
+
+  for (const rule of getBuiltinFilterRules(settings)) {
+    const entry = { count: 0, samples: [] };
+    counts.set(rule.id, entry);
+    if (!masterOn) continue;
+
+    const compiled = compileFilterRules([{ ...rule, enabled: true }]);
+    for (const article of list) {
+      if (!article) continue;
+      let hit;
+      if (rule.action === 'hide') {
+        hit = isArticleHidden(article, compiled);
+      } else if (rule.action === 'highlight') {
+        hit = isArticleHighlighted(article, compiled);
+      } else {
+        // applyIngestionRules mutates, so give it a throwaway copy.
+        const outcome = applyIngestionRules({ ...article }, compiled);
+        hit = outcome.readChanged || outcome.starredChanged;
+      }
+      if (!hit) continue;
+      entry.count += 1;
+      if (entry.samples.length < sampleLimit) entry.samples.push(String(article.title || ''));
+    }
+  }
+
+  return counts;
 }
 
 /**

@@ -1078,6 +1078,19 @@ html, body {
   color: var(--text-muted);
 }
 
+/* How many stored articles a built-in rule touches: the evidence behind the toggle. */
+.rule-tag-count {
+  color: var(--accent-text);
+  background: var(--accent-soft);
+  border-color: transparent;
+}
+
+.rule-tag-count.is-muted {
+  color: var(--text-muted);
+  background: transparent;
+  border-color: var(--border-color);
+}
+
 .filter-rules-list {
   display: flex;
   flex-direction: column;

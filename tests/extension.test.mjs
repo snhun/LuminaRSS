@@ -32,6 +32,7 @@ import {
   sanitizeFilterRules,
   sanitizeBuiltinRuleState,
   getBuiltinFilterRules,
+  countBuiltinRuleMatches,
   resolveFilterRules,
   compileFilterRules,
   isArticleHidden,
@@ -1204,6 +1205,48 @@ const mixedRules = compileFilterRules(
 assert.equal(isArticleHidden({ id: 'x1', feedId: 'f1', title: 'spam 一周精选', excerpt: '', author: '' }, mixedRules), true);
 assert.equal(resolveFilterRules([{ id: 'u1' }], { builtinFilters: false }).length, 1);
 assert.equal(resolveFilterRules([{ id: 'u1' }], {}).length, 4);
+
+// Regression corpus: every entry is a real-shaped headline and the verdict the pack owes it.
+// A rule change that starts eating technical or personal posts fails here, not in the reader.
+const CORPUS_AD = ['【广告】三招提升效率', '[广告] 云服务折扣', '[AD] 促销信息', '[Promoted] Build faster',
+  'Sponsored: build faster', 'Sponsored post — why we love X', 'Paid post: our new app', 'The advertorial playbook'];
+const CORPUS_PROMO = ['限时优惠：全场五折', '优惠券合集：满 300 减 50', '折扣码 50% off 全站', 'Flash sale: 24 hours only',
+  'Deal of the day: 4K monitor', 'Take 30% off this weekend', 'Giveaway: win a keyboard'];
+const CORPUS_TAG = ['[推广] 新建了一个 TG 群', '【发码】今日 20 点开送', '[回帖抽] 机械键盘', '【合约】BTC 多空策略',
+  '[今日秒杀] 零食大礼包', '[限时优惠] 会员年卡', '[注册送USDT] 交易所活动', '[代理招商] 全国招募'];
+const CORPUS_KEEP = ['互联网广告的衰落', 'How sponsored content changed media', '智能合约入门：Solidity 第一课',
+  '[智能合约] 开发笔记', '我搭建了一个 API 中转服务', '[API 中转] 自建方案', '今天是我的 30 岁生日',
+  '[生日祝福] 给妈妈', '开源项目推广的五个误区', '员工福利制度设计', '[公告] 站点维护通知', 'Rust 1.90 发布',
+  '微信红包的产品设计', '拼多多砍价的增长逻辑', 'Black Friday 如何改变了零售', 'How coupons quietly tax the poor',
+  'Node.js 26 性能实测', 'Apple 发布会预测'];
+const corpusArticle = (title) => ({ id: title, feedId: 'f1', title, excerpt: '', author: '', read: false, starred: false });
+const corpusRules = compileFilterRules([], {});
+for (const title of [...CORPUS_AD, ...CORPUS_PROMO, ...CORPUS_TAG]) {
+  assert.equal(isArticleHidden(corpusArticle(title), corpusRules), true, `built-ins must hide "${title}"`);
+}
+for (const title of CORPUS_KEEP) {
+  assert.equal(isArticleHidden(corpusArticle(title), corpusRules), false, `built-ins must keep "${title}"`);
+}
+
+// Per-rule hit counts: what each built-in rule would do on the articles actually stored
+const hitArticles = [
+  { id: 'h1', feedId: 'f1', title: '【广告】三招提效', excerpt: '', author: '', read: false, starred: false },
+  { id: 'h2', feedId: 'f1', title: '[推广] 加群领码', excerpt: '', author: '', read: false, starred: false },
+  { id: 'h3', feedId: 'f1', title: '每周回顾 #12', excerpt: '', author: '', read: false, starred: false },
+  { id: 'h4', feedId: 'f1', title: 'Rust 和 WebGPU 的一年', excerpt: '', author: '', read: false, starred: false },
+];
+const hitCounts = countBuiltinRuleMatches(hitArticles, {});
+assert.equal(hitCounts.get('builtinAd').count, 1);
+assert.equal(hitCounts.get('builtinSpamTag').count, 1);
+assert.equal(hitCounts.get('builtinDigest').count, 1, 'switched-off rules are measured too');
+assert.equal(hitCounts.get('builtinJobs').count, 0);
+assert.deepEqual(hitCounts.get('builtinAd').samples, ['【广告】三招提效']);
+assert.equal(countBuiltinRuleMatches(hitArticles, {}, 1).get('builtinSpamTag').samples.length, 1, 'samples honour the limit');
+assert.equal(countBuiltinRuleMatches(hitArticles, { builtinFilters: false }).get('builtinAd').count, 0);
+// Counting must not mutate the stored records it inspects
+const pristineArticle = { id: 'h5', feedId: 'f1', title: '每周回顾 #13', excerpt: '', author: '', read: false, starred: false };
+countBuiltinRuleMatches([pristineArticle], {});
+assert.equal(pristineArticle.read, false, 'the digest rule only marks a throwaway copy as read');
 
 // A partial settings save must not wipe the overrides saved before it
 await storageMod.saveSettings({ builtinRuleState: { builtinAd: false, builtinDigest: true } });
