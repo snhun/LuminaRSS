@@ -44,4 +44,4 @@
 - 首次使用可在阅读器空白页点击「添加订阅」，或用右下角的导入按钮载入 OPML。
 - 升级只需重新载入解压目录 / 重新载入附加组件，已有订阅与阅读状态会保留。
 
-<sub>源码：https://github.com/snhun/LuminaRSS · 各版本改动见 [CHANGELOG.md](CHANGELOG.md) · MIT License</sub>
+<sub>源码：https://github.com/snhun/LuminaRSS · MIT License</sub>
