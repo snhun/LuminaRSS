@@ -134,7 +134,14 @@ export function listContextKey(ui) {
 export function buildFeedSignature(feeds, lang) {
   const parts = [lang];
   for (const feed of feeds) {
-    parts.push(feed.id, feed.title || '', feed.folder || '', feed.icon || '', feed.lastError || '');
+    parts.push(
+      feed.id,
+      feed.title || '',
+      feed.folder || '',
+      feed.icon || '',
+      feed.lastError || '',
+      String(feed.failCount || 0)
+    );
   }
   return parts.join(SIGNATURE_SEP);
 }

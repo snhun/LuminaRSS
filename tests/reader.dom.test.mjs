@@ -31,7 +31,11 @@ store.set('settings', {
 store.set('feeds', [
   {
     id: 'f1', url: 'https://a.test/rss', title: 'A 订阅源', folder: '科技',
-    icon: '', etag: '', lastModified: '', lastFetched: 0, lastError: '',
+    icon: '', etag: '', lastModified: '', lastFetched: 0, lastError: '', failCount: 0,
+  },
+  {
+    id: 'f2', url: 'https://b.test/rss', title: 'B 订阅源', folder: '科技',
+    icon: '', etag: '', lastModified: '', lastFetched: 0, lastError: 'HTTP 404', failCount: 3,
   },
 ]);
 store.set('articles', [
@@ -129,7 +133,12 @@ function assertNoToast(label) {
 }
 
 // ---------------------------------------------------------------- initial render
-assert.ok(byId('feedTree').querySelectorAll('.feed-row[data-feed-id]').length === 1, 'sidebar should render the feed row');
+assert.equal(byId('feedTree').querySelectorAll('.feed-row[data-feed-id]').length, 2, 'sidebar renders every feed');
+const errorDot = byId('feedTree').querySelector('.feed-error-dot');
+assert.ok(errorDot, 'a failing feed shows an error marker');
+assert.equal(errorDot.textContent, '3', 'the marker counts consecutive failures');
+assert.ok(errorDot.classList.contains('is-persistent'), 'a long-running failure is escalated');
+assert.ok(errorDot.getAttribute('title').includes('HTTP 404'), 'the tooltip keeps the last error');
 assert.equal(byId('countAll').textContent, '2');
 assert.equal(byId('countUnread').textContent, '1');
 assert.equal(byId('articleList').querySelectorAll('.article-card[data-article-id]').length, 2, 'list should render both cards');

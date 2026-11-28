@@ -593,10 +593,16 @@ function buildFeedRow(feed, unreadCount) {
 
   main.append(img, name);
   if (feed.lastError) {
+    // Consecutive failures turn the marker into a counter; three or more also escalate
+    // the colour so a permanently broken feed is obvious in the sidebar.
+    const streak = Number(feed.failCount) || 0;
     const errDot = document.createElement('span');
-    errDot.className = 'feed-error-dot';
-    errDot.textContent = '!';
-    errDot.title = feed.lastError;
+    errDot.className = `feed-error-dot${streak >= 3 ? ' is-persistent' : ''}`;
+    errDot.textContent = streak >= 2 ? String(streak) : '!';
+    setLabel(
+      errDot,
+      streak >= 2 ? `${feed.lastError} · ${t('feedFailStreak', { n: streak })}` : feed.lastError
+    );
     main.appendChild(errDot);
   }
 

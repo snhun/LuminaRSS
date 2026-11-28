@@ -599,7 +599,13 @@ for (const [label, variant] of sigChanges) {
 const sampleFeed = { id: 'fA', title: 'Feed A', folder: 'Group', icon: 'https://a.example.com/f.ico', lastError: '' };
 assert.equal(buildFeedSignature([sampleFeed], 'zh_CN'), buildFeedSignature([{ ...sampleFeed }], 'zh_CN'));
 assert.notEqual(buildFeedSignature([sampleFeed], 'en'), buildFeedSignature([sampleFeed], 'zh_CN'));
-for (const patch of [{ title: 'X' }, { folder: 'Y' }, { icon: 'https://b.example.com/g.ico' }, { lastError: 'HTTP 500' }]) {
+for (const patch of [
+  { title: 'X' },
+  { folder: 'Y' },
+  { icon: 'https://b.example.com/g.ico' },
+  { lastError: 'HTTP 500' },
+  { failCount: 2 },
+]) {
   assert.notEqual(
     buildFeedSignature([{ ...sampleFeed, ...patch }], 'zh_CN'),
     buildFeedSignature([sampleFeed], 'zh_CN'),

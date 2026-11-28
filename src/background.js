@@ -225,6 +225,7 @@ async function addFeed({ url, title, folder }) {
       lastModified: res.lastModified || '',
       lastFetched: Date.now(),
       lastError: '',
+      failCount: 0,
     };
 
     const maxPerFeed = freshState.settings.maxArticlesPerFeed || 80;
@@ -347,7 +348,12 @@ async function runRefreshFeeds(targetFeedId = null, isBackground = false) {
         // so without it a few dead feeds would sit at the front of every run and eat the
         // whole time budget, starving the healthy subscriptions behind them.
         feedsMutated = true;
-        finalFeeds.push({ ...feed, lastError: res.error, lastFetched: Date.now() });
+        finalFeeds.push({
+          ...feed,
+          lastError: res.error,
+          lastFetched: Date.now(),
+          failCount: (Number(feed.failCount) || 0) + 1,
+        });
         finalArticles.push(...existingForFeed);
         continue;
       }
@@ -355,7 +361,7 @@ async function runRefreshFeeds(targetFeedId = null, isBackground = false) {
       if (res.notModified) {
         const nextEtag = res.etag || feed.etag || '';
         const nextLm = res.lastModified || feed.lastModified || '';
-        if (feed.lastError || nextEtag !== (feed.etag || '') || nextLm !== (feed.lastModified || '')) {
+        if (feed.lastError || feed.failCount || nextEtag !== (feed.etag || '') || nextLm !== (feed.lastModified || '')) {
           feedsMutated = true;
         }
         finalFeeds.push({
@@ -364,6 +370,7 @@ async function runRefreshFeeds(targetFeedId = null, isBackground = false) {
           lastModified: nextLm,
           lastFetched: Date.now(),
           lastError: '',
+          failCount: 0,
         });
         finalArticles.push(...existingForFeed);
         continue;
@@ -373,6 +380,7 @@ async function runRefreshFeeds(targetFeedId = null, isBackground = false) {
       const parsed = res.parsed;
       finalFeeds.push({
         ...feed,
+        failCount: 0,
         title: feed.customTitle ? feed.title : (parsed.title || feed.title || feed.url),
         siteUrl: parsed.siteUrl || feed.siteUrl || '',
         icon: getFaviconUrl(parsed.siteUrl || feed.siteUrl, feed.url, parsed.icon || feed.icon),
@@ -538,6 +546,7 @@ async function importFeedList(entries) {
         lastModified: '',
         lastFetched: 0,
         lastError: '',
+        failCount: 0,
       });
       count += 1;
     }
