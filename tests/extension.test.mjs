@@ -1087,4 +1087,25 @@ assert.deepEqual(
 );
 assert.deepEqual(selectFeedsForRefresh(null, { cooldownMs: cooldown }), { due: [], cooling: 0 });
 
-console.log('ALL TESTS PASSED: parser (item cap + type coercion), HTML discovery, strict XSS sanitizer (shared deny-lists), bounded excerpts, filter rules + ReDoS guard, reader view derivation (filter/count/change signatures), HTTP charset + byte-ceiling helpers, storage (quota recovery, articles-only writes, badge dedupe, row normalisation, tag-safe body cap, per-write body budget, global budget eviction), feed cap, refresh back-off, layout preferences, collapsed-header summary, OPML, i18n, CSS regression, localised errors, JS syntax, CSP/i18n/a11y wiring, bilingual README + Chinese release notes, settings wiring, manifest contract, build validation, CI runtime, and build stamping verified.');
+// 38. Article width is a pure proportion; a fixed pixel cap would flatten every setting
+const layoutCss = fs.readFileSync(path.join(ROOT, 'src/reader.css'), 'utf8');
+assert.match(layoutCss, /\.article-reader\s*\{[^}]*--content-max:\s*78%/, 'the default share is 78%');
+for (const [cls, pct] of [['width-narrow', '62'], ['width-medium', '78'], ['width-wide', '92']]) {
+  assert.match(
+    layoutCss,
+    new RegExp(`\\.article-reader\\.${cls}\\s*\\{[^}]*--content-max:\\s*${pct}%`),
+    `${cls} must define the ${pct}% share`
+  );
+}
+assert.match(layoutCss, /\.article-reader > \*\s*\{[^}]*width:\s*var\(--content-max\)/);
+assert.ok(
+  !/max-width:\s*980px/.test(layoutCss),
+  'a fixed cap makes narrow/medium/wide identical on wide screens (observed as "nothing changes")'
+);
+assert.match(layoutCss, /\.narrow-sidebar\s+\.add-feed-btn/, 'the add-feed button collapses on a narrow sidebar');
+assert.ok(
+  !/\.narrow-sidebar\s+\.brand-title\s*\{[^}]*display:\s*none/.test(layoutCss),
+  'the wordmark must stay visible at the minimum sidebar width'
+);
+
+console.log('ALL TESTS PASSED: parser (item cap + type coercion), HTML discovery, strict XSS sanitizer (shared deny-lists), bounded excerpts, filter rules + ReDoS guard, reader view derivation (filter/count/change signatures), HTTP charset + byte-ceiling helpers, storage (quota recovery, articles-only writes, badge dedupe, row normalisation, tag-safe body cap, per-write body budget, global budget eviction), feed cap, refresh back-off, layout preferences, collapsed-header summary, OPML, i18n, CSS regression, localised errors, JS syntax, CSP/i18n/a11y wiring, bilingual README + Chinese release notes, settings wiring, article-width CSS, manifest contract, build validation, CI runtime, and build stamping verified.');

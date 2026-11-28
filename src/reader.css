@@ -78,9 +78,21 @@ html, body {
   text-overflow: ellipsis;
 }
 
-/* Very narrow sidebar (dragged to its 200px floor): keep the icon, drop the wordmark. */
-.app-shell.narrow-sidebar .brand-title {
-  display: none;
+/* Very narrow sidebar (dragged to its 200px floor): keep the wordmark, and collapse the
+   "add feed" button into a + icon so the header still fits on one line. */
+.app-shell.narrow-sidebar .add-feed-btn {
+  width: 30px;
+  height: 30px;
+  padding: 0;
+  /* Text stays in the DOM (and the accessible name) but no longer takes space. */
+  font-size: 0;
+  line-height: 1;
+}
+
+.app-shell.narrow-sidebar .add-feed-btn::after {
+  content: '+';
+  font-size: 18px;
+  line-height: 1;
 }
 
 .sidebar-header-actions {
@@ -707,10 +719,10 @@ html, body {
 }
 
 .article-reader > * {
-  /* `width` + `max-width` is equivalent to min(percentage, cap) but relies on nothing
-     fancier than a percentage against the pane's content box. */
+  /* Pure proportion of the reading pane. A fixed pixel cap here would flatten all three
+     settings into the same width on a wide screen. */
   width: var(--content-max);
-  max-width: 980px;
+  max-width: 100%;
   margin-left: auto;
   margin-right: auto;
 }
