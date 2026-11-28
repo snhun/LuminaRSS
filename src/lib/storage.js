@@ -23,7 +23,7 @@ const MAX_BODY_CHARS_PER_SAVE = 4_000_000;
 const QUOTA_BODY_CHARS_PER_SAVE = 1_000_000;
 
 /** Upper bound on subscriptions, so a huge OPML import cannot turn into 10k fetches. */
-export const MAX_FEEDS = 300;
+export const MAX_FEEDS = 100;
 
 // Global ceiling for the whole extension store. Article bodies are a cache, so once the
 // store grows past this the oldest read-and-unstarred bodies are evicted instead of
@@ -36,6 +36,16 @@ const VALID_THEMES = new Set(['system', 'light', 'dark']);
 const VALID_FONT_SIZES = new Set(['small', 'medium', 'large']);
 const VALID_CLICK_ACTIONS = new Set(['popup', 'reader']);
 const VALID_CONTENT_WIDTHS = new Set(['narrow', 'medium', 'wide']);
+
+/** Default and allowed range for the per-feed article retention setting. */
+export const DEFAULT_MAX_ARTICLES_PER_FEED = 50;
+export const ARTICLE_RETENTION_LIMITS = Object.freeze({ min: 20, max: 500 });
+// Retention default shipped before this version; installs still carrying that untouched
+// value are moved to the new default once (see sanitizeSettings).
+const LEGACY_MAX_ARTICLES_DEFAULT = 80;
+// Stamped into the settings so the migration above runs exactly once per install: a value
+// the user picks *after* upgrading must never be overwritten by it again.
+const SETTINGS_DEFAULTS_VERSION = 2;
 
 /** Default split of the three reader panes (sidebar / article list / content). */
 export const DEFAULT_COLUMNS = Object.freeze({ sidebar: 260, list: 340 });
@@ -69,7 +79,8 @@ export const DEFAULT_SETTINGS = {
   refreshInterval: 30, // minutes (0 = manual)
   notifyNew: false,
   autoMarkRead: true,
-  maxArticlesPerFeed: 80,
+  maxArticlesPerFeed: DEFAULT_MAX_ARTICLES_PER_FEED,
+  defaultsVersion: SETTINGS_DEFAULTS_VERSION,
 };
 
 function clampColumn(value, { min, max }, fallback) {
@@ -91,7 +102,8 @@ export function sanitizeSettings(raw) {
   const merged = { ...DEFAULT_SETTINGS, ...(raw || {}) };
   const interval = Number(merged.refreshInterval);
   const maxArt = Number(merged.maxArticlesPerFeed);
-  return {
+  const defaultsVersion = Number((raw && raw.defaultsVersion) || 0);
+  const next = {
     lang: merged.lang === 'en' ? 'en' : 'zh_CN',
     theme: VALID_THEMES.has(merged.theme) ? merged.theme : 'system',
     fontSize: VALID_FONT_SIZES.has(merged.fontSize) ? merged.fontSize : 'medium',
@@ -108,9 +120,21 @@ export function sanitizeSettings(raw) {
     notifyNew: Boolean(merged.notifyNew),
     autoMarkRead: Boolean(merged.autoMarkRead),
     maxArticlesPerFeed: Number.isFinite(maxArt)
-      ? Math.max(20, Math.min(500, Math.round(maxArt)))
+      ? Math.max(
+        ARTICLE_RETENTION_LIMITS.min,
+        Math.min(ARTICLE_RETENTION_LIMITS.max, Math.round(maxArt))
+      )
       : DEFAULT_SETTINGS.maxArticlesPerFeed,
+    defaultsVersion: SETTINGS_DEFAULTS_VERSION,
   };
+
+  // One-time upgrade: an install that never left the old shipped default follows the new
+  // one. Anything else (the user chose a value) is left untouched, forever.
+  if (defaultsVersion < SETTINGS_DEFAULTS_VERSION
+    && next.maxArticlesPerFeed === LEGACY_MAX_ARTICLES_DEFAULT) {
+    next.maxArticlesPerFeed = DEFAULT_MAX_ARTICLES_PER_FEED;
+  }
+  return next;
 }
 
 /**

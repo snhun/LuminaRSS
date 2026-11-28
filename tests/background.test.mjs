@@ -292,6 +292,7 @@ await waitFor(() => Object.fromEntries(store).feeds
 assert.equal(res.ok, true);
 assert.equal(res.added, 2, 'only new, valid URLs are imported');
 assert.equal(res.limitSkipped, 0);
+assert.equal(res.max, 100, 'the import reports the subscription cap');
 state = snapshot();
 assert.equal(state.feeds.length, 4);
 

@@ -924,14 +924,14 @@ for (const key of writtenBodies) {
 }
 
 // 30. Feed cap + import summary shared by popup and reader
-assert.equal(storageMod.MAX_FEEDS, 300);
+assert.equal(storageMod.MAX_FEEDS, 100);
 setLanguage('zh_CN');
-assert.ok(importResultMessage({ added: 3, limitSkipped: 0, max: 300 }).includes('3'));
-assert.ok(importResultMessage({ added: 0, limitSkipped: 5, max: 300 }).includes('5'));
-assert.equal(importResultMessage({ added: 0, limitSkipped: 0, max: 300 }), MESSAGES.zh_CN.opmlImportEmpty);
-assert.ok(importResultMessage({ added: 300, limitSkipped: 2, max: 300 }).includes('300'));
+assert.ok(importResultMessage({ added: 3, limitSkipped: 0, max: 100 }).includes('3'));
+assert.ok(importResultMessage({ added: 0, limitSkipped: 5, max: 100 }).includes('5'));
+assert.equal(importResultMessage({ added: 0, limitSkipped: 0, max: 100 }), MESSAGES.zh_CN.opmlImportEmpty);
+assert.ok(importResultMessage({ added: 100, limitSkipped: 2, max: 100 }).includes('100'));
 setLanguage('en');
-assert.ok(importResultMessage({ added: 1, limitSkipped: 1, max: 300 }).includes('300'));
+assert.ok(importResultMessage({ added: 1, limitSkipped: 1, max: 100 }).includes('100'));
 setLanguage('zh_CN');
 
 // 31. Product docs stay bilingual and drive the release body
@@ -1009,8 +1009,25 @@ assert.deepEqual(storageMod.sanitizeSettings({}), {
   refreshInterval: 30,
   notifyNew: false,
   autoMarkRead: true,
-  maxArticlesPerFeed: 80,
+  maxArticlesPerFeed: 50,
+  defaultsVersion: 2,
 });
+
+// One-time upgrade path: the old shipped retention default (80) follows the new one (50),
+// but only until the install has been stamped; a value chosen afterwards is kept.
+assert.equal(storageMod.sanitizeSettings({ maxArticlesPerFeed: 80 }).maxArticlesPerFeed, 50);
+assert.equal(
+  storageMod.sanitizeSettings({ maxArticlesPerFeed: 80, defaultsVersion: 2 }).maxArticlesPerFeed,
+  80,
+  'a value chosen after the upgrade is never revisited'
+);
+assert.equal(storageMod.sanitizeSettings({ maxArticlesPerFeed: 120 }).maxArticlesPerFeed, 120);
+assert.equal(storageMod.sanitizeSettings({}).defaultsVersion, 2);
+assert.equal(
+  storageMod.sanitizeSettings({ maxArticlesPerFeed: 80 }).defaultsVersion,
+  2,
+  'the migration stamps the version so it cannot run twice'
+);
 
 const clampedSettings = storageMod.sanitizeSettings({
   contentWidth: 'gigantic',

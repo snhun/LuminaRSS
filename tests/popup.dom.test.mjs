@@ -15,7 +15,7 @@ const failures = [];
 process.on('unhandledRejection', (err) => failures.push(err));
 
 const store = new Map([
-  ['settings', { lang: 'zh_CN', theme: 'system', refreshInterval: 30, maxArticlesPerFeed: 80 }],
+  ['settings', { lang: 'zh_CN', theme: 'system', refreshInterval: 30, maxArticlesPerFeed: 50 }],
   ['feeds', [{ id: 'f1', url: 'https://a.test/rss', title: 'A 订阅源', folder: '', icon: '' }]],
   ['articles', [
     { id: 'a1', feedId: 'f1', title: '未读一', read: false, starred: false, publishedAt: Date.now() - 60_000 },

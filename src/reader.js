@@ -12,6 +12,8 @@ import {
   getArticleBody,
   getStorageUsage,
   MAX_FEEDS,
+  DEFAULT_MAX_ARTICLES_PER_FEED,
+  ARTICLE_RETENTION_LIMITS,
   DEFAULT_COLUMNS,
   COLUMN_LIMITS,
 } from './lib/storage.js';
@@ -221,6 +223,11 @@ const els = {
 
 const showToast = createToast(els.toast, 2600);
 hydrateIcons();
+
+// Keep the input's hints in step with the clamp the save path actually applies, so the two
+// cannot drift apart when the limits change.
+els.settingMaxArticles.min = String(ARTICLE_RETENTION_LIMITS.min);
+els.settingMaxArticles.max = String(ARTICLE_RETENTION_LIMITS.max);
 
 // Static chrome collections are resolved once: a render pass runs on every storage change,
 // and re-scanning the document for four nav buttons and three pills is pure overhead.
@@ -1601,7 +1608,9 @@ async function openSettingsModal() {
   els.settingContentWidth.value = state.settings.contentWidth || 'medium';
   els.settingClickAction.value = state.settings.clickAction || 'popup';
   syncIntervalOptions(state.settings.refreshInterval);
-  els.settingMaxArticles.value = String(state.settings.maxArticlesPerFeed || 80);
+  els.settingMaxArticles.value = String(
+    state.settings.maxArticlesPerFeed || DEFAULT_MAX_ARTICLES_PER_FEED
+  );
   els.settingAutoMarkRead.checked = Boolean(state.settings.autoMarkRead);
   els.settingNotifyNew.checked = Boolean(state.settings.notifyNew);
   els.settingsModal.hidden = false;
@@ -2202,7 +2211,13 @@ on(els.saveSettingsBtn, 'click', async () => {
     builtinFilters: els.settingBuiltinFilters.checked,
     clickAction: els.settingClickAction.value,
     refreshInterval: Number(els.settingInterval.value) || 0,
-    maxArticlesPerFeed: Math.max(20, Math.min(500, Number(els.settingMaxArticles.value) || 80)),
+    maxArticlesPerFeed: Math.max(
+      ARTICLE_RETENTION_LIMITS.min,
+      Math.min(
+        ARTICLE_RETENTION_LIMITS.max,
+        Number(els.settingMaxArticles.value) || DEFAULT_MAX_ARTICLES_PER_FEED
+      )
+    ),
     autoMarkRead: els.settingAutoMarkRead.checked,
     notifyNew: els.settingNotifyNew.checked,
   };

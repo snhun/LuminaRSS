@@ -24,6 +24,7 @@ import {
 } from './lib/filters.js';
 import {
   MAX_FEEDS,
+  DEFAULT_MAX_ARTICLES_PER_FEED,
   sanitizeSettings,
   getStorageState,
   getArticlesOnly,
@@ -51,7 +52,7 @@ const MAX_REFRESH_MS = 3 * 60 * 1000;
 // `lastFetched` would keep the same feeds at the head of the stalest-first queue.
 const STALE_STAMP_MS = 10 * 60 * 1000;
 // Ceiling on article bodies collected across one refresh. Bodies are a cache (the excerpt
-// is always kept), so a 300-feed first sync must not pin hundreds of megabytes of HTML in
+// is always kept), so a full first sync must not pin hundreds of megabytes of HTML in
 // the worker before the write-side budget gets a chance to trim them.
 const MAX_REFRESH_BODY_CHARS = 8_000_000;
 // A refresh fetches and merges in slices of this size, so peak memory stays proportional to
@@ -59,7 +60,7 @@ const MAX_REFRESH_BODY_CHARS = 8_000_000;
 const REFRESH_BATCH_FEEDS = 50;
 const REFRESH_BATCH_BYTES = 32 * 1024 * 1024;
 // MV3 workers are stopped after ~30s without extension-API activity; a long refresh must
-// keep touching the runtime so a 300-feed run can finish instead of dying half-way.
+// keep touching the runtime so a long run can finish instead of dying half-way.
 const KEEPALIVE_INTERVAL_MS = 20_000;
 const NOTIFICATION_ID = 'lumina_new_articles';
 
@@ -187,7 +188,9 @@ function canonicalUrlOf(res, fallback) {
  * body — retention keeps at most that many articles per feed anyway.
  */
 function compactParsedItems(parsed, bodyLimit) {
-  const limit = Number.isFinite(bodyLimit) && bodyLimit > 0 ? Math.floor(bodyLimit) : 80;
+  const limit = Number.isFinite(bodyLimit) && bodyLimit > 0
+    ? Math.floor(bodyLimit)
+    : DEFAULT_MAX_ARTICLES_PER_FEED;
   // Newest first, so the bodies that survive are the ones that will be retained.
   const sorted = [...parsed.items].sort((a, b) => (b.publishedAt || 0) - (a.publishedAt || 0));
   parsed.items = sorted.map((item, index) => ({
@@ -211,7 +214,7 @@ function compactParsedItems(parsed, bodyLimit) {
  * `feed.idBase` (falling back to the URL for records written by older versions) is the
  * stable salt for item ids, so a feed that starts redirecting keeps its article ids.
  */
-async function fetchAndParseFeed(feed, useConditionalHeaders = true, bodyLimit = 80) {
+async function fetchAndParseFeed(feed, useConditionalHeaders = true, bodyLimit = DEFAULT_MAX_ARTICLES_PER_FEED) {
   const res = await fetchFeedRaw(
     feed.url,
     useConditionalHeaders ? { etag: feed.etag, lastModified: feed.lastModified } : {}
@@ -315,7 +318,7 @@ async function addFeed({ url, title, folder }) {
       failCount: 0,
     };
 
-    const maxPerFeed = freshState.settings.maxArticlesPerFeed || 80;
+    const maxPerFeed = freshState.settings.maxArticlesPerFeed || DEFAULT_MAX_ARTICLES_PER_FEED;
     const compiledRules = compileFilterRules(freshState.filterRules, freshState.settings);
     const seenIds = new Set();
     const dedupedItems = [];
@@ -420,7 +423,7 @@ async function fetchFeedBatch(feeds, start, { deadline, bodyLimit, articleCountB
 function mergeFeedResults(fetchResults, { final = true } = {}) {
   return enqueueStateMutation(async () => {
     const freshState = await getStorageState();
-    const maxPerFeed = freshState.settings.maxArticlesPerFeed || 80;
+    const maxPerFeed = freshState.settings.maxArticlesPerFeed || DEFAULT_MAX_ARTICLES_PER_FEED;
     const compiledRules = compileFilterRules(freshState.filterRules, freshState.settings);
     const freshArticlesByFeed = new Map();
 
@@ -663,7 +666,7 @@ async function refreshFeedsJob(targetFeedId = null, isBackground = false) {
 
   const errors = [];
   const deadline = Date.now() + MAX_REFRESH_MS;
-  const bodyLimit = Number(initialState.settings.maxArticlesPerFeed) || 80;
+  const bodyLimit = Number(initialState.settings.maxArticlesPerFeed) || DEFAULT_MAX_ARTICLES_PER_FEED;
   const context = { deadline, bodyLimit, articleCountByFeed, errors };
 
   let cursor = 0;
