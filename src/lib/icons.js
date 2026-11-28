@@ -1,0 +1,129 @@
+/**
+ * Inline SVG icon set.
+ *
+ * Why SVG instead of text glyphs or emoji: these inherit `currentColor`, so the accent
+ * colour on active rows, the star colour and the danger colour keep working; they render
+ * identically on Windows / macOS / Linux and in both browsers; and they stay crisp at any
+ * DPI. Emoji would ignore `color` entirely and look different per platform.
+ *
+ * Every icon is a 24x24 stroke drawing; `fill` is applied per-shape where an icon needs a
+ * solid part.
+ */
+
+const SVG_NS = 'http://www.w3.org/2000/svg';
+
+/** name -> list of [tagName, attributes] children. */
+const ICONS = {
+  refresh: [
+    ['path', { d: 'M20.5 12a8.5 8.5 0 1 1-2.7-6.2' }],
+    ['path', { d: 'M20.5 4.6V10h-5.4' }],
+  ],
+  plus: [
+    ['path', { d: 'M12 5v14' }],
+    ['path', { d: 'M5 12h14' }],
+  ],
+  list: [
+    ['path', { d: 'M4 6.5h16' }],
+    ['path', { d: 'M4 12h16' }],
+    ['path', { d: 'M4 17.5h16' }],
+  ],
+  unread: [
+    ['circle', { cx: 12, cy: 12, r: 8.5 }],
+    ['circle', { cx: 12, cy: 12, r: 3.2, fill: 'currentColor', stroke: 'none' }],
+  ],
+  star: [
+    ['path', { d: 'M12 3.8l2.55 5.17 5.7.83-4.13 4.02.98 5.68L12 16.82l-5.1 2.68.98-5.68L3.75 9.8l5.7-.83z' }],
+  ],
+  download: [
+    ['path', { d: 'M12 4v10' }],
+    ['path', { d: 'M7.5 10.5L12 15l4.5-4.5' }],
+    ['path', { d: 'M5 19.5h14' }],
+  ],
+  upload: [
+    ['path', { d: 'M12 20V10' }],
+    ['path', { d: 'M7.5 13.5L12 9l4.5 4.5' }],
+    ['path', { d: 'M5 4.5h14' }],
+  ],
+  sun: [
+    ['circle', { cx: 12, cy: 12, r: 4 }],
+    ['path', {
+      d: 'M12 2.6v2.1M12 19.3v2.1M2.6 12h2.1M19.3 12h2.1'
+        + 'M5.3 5.3l1.5 1.5M17.2 17.2l1.5 1.5M18.7 5.3l-1.5 1.5M6.8 17.2l-1.5 1.5',
+    }],
+  ],
+  moon: [
+    ['path', { d: 'M20.5 14.6A8.6 8.6 0 0 1 9.4 3.5a8.6 8.6 0 1 0 11.1 11.1z' }],
+  ],
+  contrast: [
+    ['circle', { cx: 12, cy: 12, r: 8.5 }],
+    ['path', { d: 'M12 3.5a8.5 8.5 0 0 1 0 17z', fill: 'currentColor', stroke: 'none' }],
+  ],
+  settings: [
+    ['path', { d: 'M4 7.5h8.4' }],
+    ['path', { d: 'M17.6 7.5H20' }],
+    ['circle', { cx: 15, cy: 7.5, r: 2.1 }],
+    ['path', { d: 'M4 16.5h2.4' }],
+    ['path', { d: 'M11.6 16.5H20' }],
+    ['circle', { cx: 9, cy: 16.5, r: 2.1 }],
+  ],
+  edit: [
+    ['path', { d: 'M5 19h3.4L19 8.4a2.1 2.1 0 0 0-3-3L5.4 16z' }],
+  ],
+  close: [
+    ['path', { d: 'M6.6 6.6l10.8 10.8' }],
+    ['path', { d: 'M17.4 6.6L6.6 17.4' }],
+  ],
+  chevron: [
+    ['path', { d: 'M6.5 9.5L12 15l5.5-5.5' }],
+  ],
+  arrowUp: [
+    ['path', { d: 'M12 19.5V5' }],
+    ['path', { d: 'M6 11L12 5l6 6' }],
+  ],
+  arrowDown: [
+    ['path', { d: 'M12 4.5V19' }],
+    ['path', { d: 'M6 13l6 6 6-6' }],
+  ],
+};
+
+/** Build an `<svg>` element for `name` (unknown names yield an empty icon). */
+export function createIcon(name, className = '') {
+  const svg = document.createElementNS(SVG_NS, 'svg');
+  svg.setAttribute('viewBox', '0 0 24 24');
+  svg.setAttribute('aria-hidden', 'true');
+  svg.setAttribute('focusable', 'false');
+  svg.setAttribute('class', className ? `ui-icon ${className}` : 'ui-icon');
+  for (const [tag, attrs] of ICONS[name] || []) {
+    const node = document.createElementNS(SVG_NS, tag);
+    for (const [key, value] of Object.entries(attrs)) node.setAttribute(key, String(value));
+    svg.appendChild(node);
+  }
+  return svg;
+}
+
+/** Replace `el`'s contents with the named icon. */
+export function setIcon(el, name, className = '') {
+  if (!el) return;
+  el.replaceChildren(createIcon(name, className));
+}
+
+/** Map the theme setting to its icon name. */
+export function themeIconName(theme) {
+  if (theme === 'light') return 'sun';
+  if (theme === 'dark') return 'moon';
+  return 'contrast';
+}
+
+/**
+ * Turn static `<span data-icon="name"></span>` placeholders into real icons.
+ * Called once per page so the markup stays free of path data.
+ */
+export function hydrateIcons(root = document) {
+  if (!root || typeof root.querySelectorAll !== 'function') return;
+  for (const el of root.querySelectorAll('[data-icon]')) {
+    const name = el.getAttribute('data-icon');
+    if (name) el.replaceChildren(createIcon(name));
+  }
+}
+
+export const ICON_NAMES = Object.keys(ICONS);

@@ -7,7 +7,6 @@ export const extApi = typeof globalThis.browser !== 'undefined'
   : globalThis.chrome;
 
 const THEME_ORDER = ['system', 'light', 'dark'];
-const THEME_ICONS = { system: '◐', light: '☀', dark: '☾' };
 
 /**
  * True while this page can still talk to its extension (false after the extension was
@@ -51,10 +50,6 @@ export function applyTheme(theme = 'system') {
 export function nextTheme(current = 'system') {
   const idx = THEME_ORDER.indexOf(current);
   return THEME_ORDER[(idx + 1) % THEME_ORDER.length];
-}
-
-export function getThemeIcon(theme = 'system') {
-  return THEME_ICONS[theme] || THEME_ICONS.system;
 }
 
 export function getThemeI18nKey(theme = 'system') {

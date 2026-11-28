@@ -144,8 +144,9 @@ assert.equal(byId('countUnread').textContent, '1');
 assert.equal(byId('articleList').querySelectorAll('.article-card[data-article-id]').length, 2, 'list should render both cards');
 assert.equal(byId('listCount').textContent, '2', 'the header shows how many articles match');
 assert.equal(byId('listControls').hidden, true, 'controls start collapsed');
-assert.equal(byId('controlsToggle').textContent, '▶');
+assert.equal(byId('controlsToggle').classList.contains('is-collapsed'), true);
 assert.equal(byId('controlsToggle').getAttribute('aria-expanded'), 'false');
+assert.ok(byId('controlsToggle').querySelector('svg'), 'the toggle renders an SVG chevron');
 assert.equal(
   byId('appShell').style.getPropertyValue('--sidebar-w'),
   '260px',
@@ -219,6 +220,30 @@ await tick(10);
 assert.equal(byId('settingContentWidth').value, 'wide');
 assert.equal(byId('settingClickAction').value, 'reader');
 assertNoToast('settings round trip');
+
+// Every icon is inline SVG (no text glyphs, no emoji) and every placeholder is hydrated
+const { ICON_NAMES, createIcon, themeIconName } = await import('../src/lib/icons.js');
+assert.ok(ICON_NAMES.length >= 12, 'the icon set is defined');
+for (const name of ICON_NAMES) {
+  const svg = createIcon(name);
+  assert.equal(svg.tagName, 'SVG', `${name} builds an <svg>`);
+  assert.ok(svg.childNodes.length > 0, `${name} has geometry`);
+}
+assert.equal(themeIconName('light'), 'sun');
+assert.equal(themeIconName('dark'), 'moon');
+assert.equal(themeIconName('system'), 'contrast');
+
+const placeholders = doc.querySelectorAll('[data-icon]');
+assert.ok(placeholders.length >= 8, 'the markup declares its icons');
+for (const el of placeholders) {
+  assert.ok(el.querySelector('svg'), `icon "${el.getAttribute('data-icon')}" was not hydrated`);
+}
+assert.ok(byId('feedTree').querySelector('.mini-btn svg'), 'generated feed buttons use SVG');
+assert.ok(byId('articleList').querySelector('.card-star-btn svg'), 'generated star buttons use SVG');
+for (const id of ['refreshAllBtn', 'settingsBtn', 'importOpmlBtn', 'exportOpmlBtn', 'themeQuickBtn']) {
+  assert.ok(byId(id).querySelector('svg'), `${id} renders an icon`);
+  assert.equal(byId(id).textContent.trim(), '', `${id} carries no text glyph`);
+}
 
 // Live preview, cancel revert, and survival across a storage-driven reload
 byId('settingContentWidth').value = 'narrow';

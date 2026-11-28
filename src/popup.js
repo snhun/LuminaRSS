@@ -2,7 +2,6 @@ import {
   extApi,
   applyTheme,
   nextTheme,
-  getThemeIcon,
   getThemeI18nKey,
   createToast,
   sendMessage,
@@ -11,6 +10,7 @@ import {
 } from './lib/browser-api.js';
 import { getStorageState, MAX_FEEDS } from './lib/storage.js';
 import { compileFilterRules } from './lib/filters.js';
+import { hydrateIcons, setIcon, themeIconName } from './lib/icons.js';
 import { collectUnread } from './lib/view.js';
 import {
   setLanguage,
@@ -40,6 +40,7 @@ const els = {
 };
 
 const showToast = createToast(els.toast, 2400);
+hydrateIcons();
 let state = { feeds: [], articles: [], settings: {}, filterRules: [] };
 let detectedFeeds = [];
 let reloadPending = null;
@@ -48,7 +49,7 @@ let lastI18nLang = '';
 
 function updateThemeButton() {
   const mode = state.settings.theme || 'system';
-  els.themeToggleBtn.textContent = getThemeIcon(mode);
+  setIcon(els.themeToggleBtn, themeIconName(mode));
   const themeLabel = `${t('themeLabel')}: ${t(getThemeI18nKey(mode))}`;
   els.themeToggleBtn.title = themeLabel;
   els.themeToggleBtn.setAttribute('aria-label', themeLabel);

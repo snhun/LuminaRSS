@@ -90,6 +90,10 @@ assert.equal(byId('unreadBadge').hidden, false);
 assert.equal(byId('articleList').querySelectorAll('.article-item[data-article-id]').length, 2);
 assert.equal(byId('emptyState').hidden, true);
 assert.equal(byId('detectedSection').hidden, true);
+for (const id of ['themeToggleBtn', 'refreshBtn']) {
+  assert.ok(byId(id).querySelector('svg'), `${id} renders an SVG icon`);
+  assert.equal(byId(id).textContent.trim(), '', `${id} carries no text glyph`);
+}
 expectNoError('initial render');
 
 byId('themeToggleBtn').dispatchEvent({ type: 'click' });

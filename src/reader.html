@@ -19,29 +19,29 @@
           <span class="brand-title" data-i18n="appName">流光 RSS</span>
         </div>
         <div class="sidebar-header-actions">
-          <button id="refreshAllBtn" class="btn btn-ghost btn-icon" data-i18n-title="refreshAll" title="全部刷新">↻</button>
-          <button id="addFeedBtn" class="btn btn-primary btn-sm add-feed-btn" data-i18n="addFeed">添加订阅</button>
+          <button id="refreshAllBtn" class="btn btn-ghost btn-icon" data-i18n-title="refreshAll" title="全部刷新"><span data-icon="refresh"></span></button>
+          <button id="addFeedBtn" class="btn btn-primary btn-sm add-feed-btn" data-i18n-title="addFeed" title="添加订阅"><span data-icon="plus"></span><span class="btn-label" data-i18n="addFeed">添加订阅</span></button>
         </div>
       </div>
 
       <nav class="nav-section">
         <button class="nav-item active" data-view="all">
           <span class="nav-label">
-            <span class="nav-icon" aria-hidden="true">☰</span>
+            <span class="nav-icon" aria-hidden="true" data-icon="list"></span>
             <span data-i18n="allArticles">全部文章</span>
           </span>
           <span id="countAll" class="badge">0</span>
         </button>
         <button class="nav-item" data-view="unread">
           <span class="nav-label">
-            <span class="nav-icon" aria-hidden="true">●</span>
+            <span class="nav-icon" aria-hidden="true" data-icon="unread"></span>
             <span data-i18n="unreadArticles">未读文章</span>
           </span>
           <span id="countUnread" class="badge badge-accent">0</span>
         </button>
         <button class="nav-item" data-view="starred">
           <span class="nav-label">
-            <span class="nav-icon" aria-hidden="true">★</span>
+            <span class="nav-icon" aria-hidden="true" data-icon="star"></span>
             <span data-i18n="starredArticles">我的收藏</span>
           </span>
           <span id="countStarred" class="badge">0</span>
@@ -56,14 +56,14 @@
 
       <div class="sidebar-footer">
         <div class="footer-group">
-          <button id="importOpmlBtn" class="btn btn-ghost btn-icon" data-i18n-title="importOpml" title="导入 OPML">↧</button>
-          <button id="exportOpmlBtn" class="btn btn-ghost btn-icon" data-i18n-title="exportOpml" title="导出 OPML">↥</button>
+          <button id="importOpmlBtn" class="btn btn-ghost btn-icon" data-i18n-title="importOpml" title="导入 OPML"><span data-icon="download"></span></button>
+          <button id="exportOpmlBtn" class="btn btn-ghost btn-icon" data-i18n-title="exportOpml" title="导出 OPML"><span data-icon="upload"></span></button>
         </div>
         <input id="opmlFileInput" type="file" accept=".opml,.xml" hidden />
         <div class="footer-group footer-group-end">
-          <button id="themeQuickBtn" class="btn btn-ghost btn-icon" title="外观模式">◐</button>
+          <button id="themeQuickBtn" class="btn btn-ghost btn-icon" data-i18n-title="themeLabel" title="外观主题"><span data-icon="contrast"></span></button>
           <button id="langQuickBtn" class="btn btn-ghost lang-quick-btn" title="Switch Language">EN</button>
-          <button id="settingsBtn" class="btn btn-ghost btn-icon" data-i18n-title="settings" title="设置">⚙</button>
+          <button id="settingsBtn" class="btn btn-ghost btn-icon" data-i18n-title="settings" title="设置"><span data-icon="settings"></span></button>
         </div>
       </div>
     </aside>
@@ -95,7 +95,7 @@
               aria-expanded="true"
               data-i18n-title="toggleListControls"
               title="展开/收起筛选与搜索"
-            >▼</button>
+            ><span data-icon="chevron"></span></button>
           </div>
         </div>
         <button type="button" id="listSummary" class="list-summary" hidden></button>
@@ -125,7 +125,7 @@
               <option value="7d" data-i18n="time7d">近 7 天</option>
               <option value="30d" data-i18n="time30d">近 30 天</option>
             </select>
-            <button id="sortOrderBtn" class="btn btn-ghost btn-xs sort-btn" data-i18n-title="sortNewest" title="最新优先"><span id="sortOrderIcon">↓</span> <span id="sortOrderLabel" data-i18n="sortNewest">最新优先</span></button>
+            <button id="sortOrderBtn" class="btn btn-ghost btn-xs sort-btn" data-i18n-title="sortNewest" title="最新优先"><span id="sortOrderIcon" aria-hidden="true"></span> <span id="sortOrderLabel" data-i18n="sortNewest">最新优先</span></button>
           </div>
         </div>
       </div>
@@ -187,7 +187,7 @@
     <div class="modal-card" role="dialog" aria-modal="true" aria-labelledby="feedModalTitle">
       <div class="modal-header">
         <h3 id="feedModalTitle" data-i18n="addFeedTitle">添加 RSS / Atom 订阅源</h3>
-        <button class="btn btn-ghost btn-icon modal-close" data-close="feedModal" data-i18n-title="close">✕</button>
+        <button class="btn btn-ghost btn-icon modal-close" data-close="feedModal" data-i18n-title="close"><span data-icon="close"></span></button>
       </div>
       <form id="feedForm" class="modal-body">
         <input type="hidden" id="editFeedId" />
@@ -217,7 +217,7 @@
     <div class="modal-card modal-card-wide" role="dialog" aria-modal="true" aria-labelledby="filterModalTitle">
       <div class="modal-header">
         <h3 id="filterModalTitle" data-i18n="filterRulesTitle">文章过滤规则</h3>
-        <button class="btn btn-ghost btn-icon modal-close" data-close="filterModal" data-i18n-title="close">✕</button>
+        <button class="btn btn-ghost btn-icon modal-close" data-close="filterModal" data-i18n-title="close"><span data-icon="close"></span></button>
       </div>
       <div class="modal-body">
         <form id="filterRuleForm" class="filter-form">
@@ -264,7 +264,7 @@
     <div class="modal-card" role="dialog" aria-modal="true" aria-labelledby="settingsModalTitle">
       <div class="modal-header">
         <h3 id="settingsModalTitle" data-i18n="settingsTitle">阅读器设置</h3>
-        <button class="btn btn-ghost btn-icon modal-close" data-close="settingsModal" data-i18n-title="close">✕</button>
+        <button class="btn btn-ghost btn-icon modal-close" data-close="settingsModal" data-i18n-title="close"><span data-icon="close"></span></button>
       </div>
       <div class="modal-body">
         <label class="field">

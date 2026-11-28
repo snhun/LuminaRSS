@@ -333,6 +333,7 @@ const jsFiles = [
   'src/lib/browser-api.js',
   'src/lib/filters.js',
   'src/lib/http.js',
+  'src/lib/icons.js',
   'src/lib/i18n.js',
   'src/lib/opml.js',
   'src/lib/parser.js',

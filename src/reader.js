@@ -2,7 +2,6 @@ import {
   extApi,
   applyTheme,
   nextTheme,
-  getThemeIcon,
   getThemeI18nKey,
   createToast,
   sendMessage,
@@ -44,6 +43,7 @@ import {
   UNSAFE_ATTRIBUTES,
 } from './lib/sanitizer.js';
 import { parseOpml, generateOpml } from './lib/opml.js';
+import { createIcon, setIcon, themeIconName, hydrateIcons } from './lib/icons.js';
 
 const BODY_CACHE_LIMIT = 32;
 // Soft ceiling on cached article HTML so a long reading session cannot pin tens of MB.
@@ -193,6 +193,7 @@ const els = {
 };
 
 const showToast = createToast(els.toast, 2600);
+hydrateIcons();
 let state = { feeds: [], articles: [], settings: {}, filterRules: [] };
 let feedById = new Map();
 let articleById = new Map();
@@ -244,14 +245,14 @@ function rebuildIndexes() {
 
 function updateThemeButton() {
   const mode = state.settings.theme || 'system';
-  els.themeQuickBtn.textContent = getThemeIcon(mode);
+  setIcon(els.themeQuickBtn, themeIconName(mode));
   setLabel(els.themeQuickBtn, `${t('themeLabel')}: ${t(getThemeI18nKey(mode))}`);
 }
 
 function updateSortButton() {
   const isNewest = ui.sortOrder === 'newest';
   const label = isNewest ? t('sortNewest') : t('sortOldest');
-  els.sortOrderIcon.textContent = isNewest ? '↓' : '↑';
+  setIcon(els.sortOrderIcon, isNewest ? 'arrowDown' : 'arrowUp');
   els.sortOrderLabel.textContent = label;
   setLabel(els.sortOrderBtn, label);
 }
@@ -278,7 +279,7 @@ function applyContentWidth(width) {
 function applyListCollapsed(collapsed) {
   const isCollapsed = collapsed !== false;
   els.listControls.hidden = isCollapsed;
-  els.controlsToggle.textContent = isCollapsed ? '▶' : '▼';
+  els.controlsToggle.classList.toggle('is-collapsed', isCollapsed);
   els.controlsToggle.setAttribute('aria-expanded', String(!isCollapsed));
   updateListSummary();
 }
@@ -668,21 +669,24 @@ function buildFeedRow(feed, unreadCount) {
   actions.className = 'feed-actions';
 
   const refBtn = document.createElement('button');
+  refBtn.type = 'button';
   refBtn.className = 'mini-btn';
   refBtn.dataset.feedAction = 'refresh';
-  refBtn.textContent = '↻';
+  setIcon(refBtn, 'refresh');
   setLabel(refBtn, t('refreshFeed'));
 
   const editBtn = document.createElement('button');
+  editBtn.type = 'button';
   editBtn.className = 'mini-btn';
   editBtn.dataset.feedAction = 'edit';
-  editBtn.textContent = '✎';
+  setIcon(editBtn, 'edit');
   setLabel(editBtn, t('edit'));
 
   const delBtn = document.createElement('button');
+  delBtn.type = 'button';
   delBtn.className = 'mini-btn';
   delBtn.dataset.feedAction = 'delete';
-  delBtn.textContent = '✕';
+  setIcon(delBtn, 'close');
   setLabel(delBtn, t('delete'));
 
   actions.append(refBtn, editBtn, delBtn);
@@ -780,7 +784,7 @@ function buildArticleCard(art, highlighted) {
     const starBtn = document.createElement('button');
     starBtn.className = `card-star-btn${art.starred ? ' starred' : ''}`;
     starBtn.dataset.cardAction = 'star';
-    starBtn.textContent = art.starred ? '★' : '☆';
+    setIcon(starBtn, 'star');
     setLabel(starBtn, art.starred ? t('unstar') : t('star'));
 
     top.append(meta, starBtn);
@@ -903,7 +907,10 @@ async function renderReaderPane(forceBodyRefresh = false) {
   els.articleReader.hidden = false;
 
   els.toggleReadBtn.textContent = art.read ? t('markUnread') : t('markRead');
-  els.toggleStarBtn.textContent = art.starred ? `★ ${t('unstar')}` : `☆ ${t('star')}`;
+  els.toggleStarBtn.replaceChildren(
+    createIcon('star'),
+    document.createTextNode(art.starred ? t('unstar') : t('star'))
+  );
 
   const hasSafeLink = isSafeHttpUrl(art.link);
   if (hasSafeLink) {
@@ -1050,7 +1057,6 @@ async function toggleArticleStar(articleId) {
   const starBtn = card?.querySelector('[data-card-action="star"]');
   if (starBtn) {
     starBtn.classList.toggle('starred', art.starred);
-    starBtn.textContent = art.starred ? '★' : '☆';
     setLabel(starBtn, art.starred ? t('unstar') : t('star'));
   }
   updateSidebarCounts();
@@ -1200,7 +1206,7 @@ function renderFilterRulesList() {
     delBtn.type = 'button';
     delBtn.className = 'mini-btn';
     delBtn.dataset.ruleAction = 'delete';
-    delBtn.textContent = '✕';
+    setIcon(delBtn, 'close');
     setLabel(delBtn, t('delete'));
 
     item.append(toggle, info, delBtn);
