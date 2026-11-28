@@ -654,6 +654,27 @@ html, body {
   cursor: pointer;
 }
 
+/* It renders as a button so the keyboard reaches it; strip the button chrome. */
+button.card-feed-name {
+  border: 0;
+  padding: 0;
+  background: none;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  min-width: 0;
+}
+
+/* Same deal for the list header: clickable only while a feed view is open. */
+.list-title[data-refresh-feed] {
+  cursor: pointer;
+}
+
+.list-title[data-refresh-feed]:hover {
+  color: var(--accent);
+  text-decoration: underline;
+}
+
 .card-feed-name[data-card-refresh]:hover {
   color: var(--accent);
   text-decoration: underline;
@@ -1171,6 +1192,8 @@ html, body {
 
 .filter-group-caret {
   display: inline-flex;
+  /* Right-hand side of the row: the caret is the affordance, the text stays left-aligned. */
+  margin-left: auto;
 }
 
 .filter-group-caret .ui-icon {
@@ -1184,7 +1207,6 @@ html, body {
 }
 
 .filter-group-hint {
-  margin-left: auto;
   font-size: 11.5px;
   font-weight: 400;
   color: var(--text-muted);

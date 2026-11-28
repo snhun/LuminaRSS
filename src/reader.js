@@ -831,6 +831,27 @@ function renderSidebar() {
 }
 
 /**
+ * While a single feed is open, the list header shows that feed's name and acts as its
+ * refresh control. Any other view leaves the heading inert.
+ */
+function syncTitleRefresh() {
+  const feed = ui.view.startsWith('feed:') ? feedById.get(ui.view.slice(5)) : null;
+  // Runs on every list render (including each J/K step): only touch the DOM on a change.
+  if ((els.currentViewTitle.dataset.refreshFeed || '') === (feed ? feed.id : '')) return;
+  if (feed) {
+    els.currentViewTitle.dataset.refreshFeed = feed.id;
+    els.currentViewTitle.title = t('refreshFeedHint');
+    els.currentViewTitle.tabIndex = 0;
+    els.currentViewTitle.setAttribute('role', 'button');
+    return;
+  }
+  delete els.currentViewTitle.dataset.refreshFeed;
+  els.currentViewTitle.removeAttribute('title');
+  els.currentViewTitle.removeAttribute('tabindex');
+  els.currentViewTitle.removeAttribute('role');
+}
+
+/**
  * One list card. Extracted so a single malformed article record cannot blank the
  * whole list (which also made every subsequent click report an error).
  */
@@ -849,16 +870,19 @@ function buildArticleCard(art, highlighted) {
     dot.className = 'unread-dot';
     meta.appendChild(dot);
   }
-  const feedSpan = document.createElement('span');
-  feedSpan.className = 'card-feed-name';
   // Starred articles survive their feed being removed; label those explicitly.
   const sourceFeed = feedById.get(art.feedId);
-  feedSpan.textContent = sourceFeed ? sourceFeed.title : t('unknownFeed');
+  // Clicking the feed title refreshes that feed instead of selecting the article. It is a
+  // real button (not a decorated span) so it also works from the keyboard and shows a
+  // pointer cursor; a removed feed keeps a plain label because there is nothing to refresh.
+  const feedSpan = document.createElement(sourceFeed ? 'button' : 'span');
+  feedSpan.className = 'card-feed-name';
   if (sourceFeed) {
-    // Clicking the feed title refreshes that feed instead of selecting the article.
+    feedSpan.type = 'button';
     feedSpan.dataset.cardRefresh = art.feedId;
     feedSpan.title = t('refreshFeedHint');
   }
+  feedSpan.textContent = sourceFeed ? sourceFeed.title : t('unknownFeed');
   const sep = document.createElement('span');
   sep.textContent = '·';
   const timeSpan = document.createElement('span');
@@ -930,6 +954,7 @@ function renderArticleList() {
     const f = feedById.get(ui.view.slice(5));
     els.currentViewTitle.textContent = f ? f.title : t('allArticles');
   }
+  syncTitleRefresh();
 
   for (const pill of filterPills) {
     pill.classList.toggle('active', pill.dataset.filter === ui.filter);
@@ -1664,16 +1689,25 @@ on(els.feedTree, 'mouseleave', () => { hoveredFeedId = null; });
  * Refresh one feed and report the outcome. Shared by the sidebar icon, the feed title on an
  * article card and the right-click menu.
  */
+const refreshingFeedIds = new Set();
+
 async function refreshFeed(feedId) {
-  if (!feedById.has(feedId)) return;
-  showToast(t('refreshing'));
-  const res = await sendMessage({ type: 'REFRESH_FEEDS', feedId });
-  if (res?.ok && (!res.errors || res.errors.length === 0)) {
-    showToast(res.newCount > 0 ? t('refreshComplete', { count: res.newCount }) : t('refreshNoNew'));
-  } else {
-    showToast(t('feedFetchFailed', { error: describeFeedError(res?.errors?.[0]?.error || res?.error) }));
+  // Icon, card title, header and menu can all point at the same feed: a double click must
+  // not turn into two fetches (and two "up to date" toasts).
+  if (!feedById.has(feedId) || refreshingFeedIds.has(feedId)) return;
+  refreshingFeedIds.add(feedId);
+  try {
+    showToast(t('refreshing'));
+    const res = await sendMessage({ type: 'REFRESH_FEEDS', feedId });
+    if (res?.ok && (!res.errors || res.errors.length === 0)) {
+      showToast(res.newCount > 0 ? t('refreshComplete', { count: res.newCount }) : t('refreshNoNew'));
+    } else {
+      showToast(t('feedFetchFailed', { error: describeFeedError(res?.errors?.[0]?.error || res?.error) }));
+    }
+    await reloadState();
+  } finally {
+    refreshingFeedIds.delete(feedId);
   }
-  await reloadState();
 }
 
 /** Unsubscribe, updating the local view before the background confirms. */
@@ -1700,11 +1734,7 @@ function editFeedFromReader(feedId) {
 }
 
 function openFeedView(feedId) {
-  if (!feedById.has(feedId)) return;
-  ui.view = `feed:${feedId}`;
-  ui.visibleLimit = PAGE_SIZE;
-  updateActiveNavSelection();
-  renderArticleList();
+  if (feedById.has(feedId)) setView(`feed:${feedId}`);
 }
 
 /* ------------------------------------------------------------------ feed menu */
@@ -1876,6 +1906,19 @@ on(els.sortOrderBtn, 'click', () => {
 });
 
 on(els.filterRulesBtn, 'click', openFilterModal);
+
+on(els.currentViewTitle, 'click', () => {
+  const feedId = els.currentViewTitle.dataset.refreshFeed;
+  if (feedId) refreshFeed(feedId);
+});
+
+on(els.currentViewTitle, 'keydown', (e) => {
+  if (e.key !== 'Enter' && e.key !== ' ') return;
+  const feedId = els.currentViewTitle.dataset.refreshFeed;
+  if (!feedId) return;
+  e.preventDefault();
+  refreshFeed(feedId);
+});
 
 /** Re-derive everything that depends on the rule set, after a rule was added/edited/removed. */
 async function afterRuleChange(articlesChanged) {
