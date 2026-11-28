@@ -583,20 +583,22 @@ html, body {
   flex: 1;
   overflow-y: auto;
   scrollbar-width: thin;
-  padding: 6px;
+  padding: 8px;
   display: flex;
   flex-direction: column;
-  gap: 4px;
+  gap: 6px;
 }
 
+/* A visible hairline makes each card a separate object on the tinted list background;
+   the accent states below are painted with inset shadows so they never shift the text. */
 .article-card {
-  padding: 10px 12px;
+  padding: 11px 13px;
   border-radius: var(--radius-md);
   background: var(--bg-surface);
-  border: 1px solid transparent;
+  border: 1px solid var(--border-color);
   cursor: pointer;
   contain: content;
-  transition: background 0.12s ease, border-color 0.12s ease;
+  transition: background 0.12s ease, border-color 0.12s ease, box-shadow 0.12s ease;
 }
 
 .article-card:hover {
@@ -604,13 +606,14 @@ html, body {
 }
 
 .article-card.is-highlighted {
-  border-left: 3px solid var(--star);
   background: var(--bg-active);
+  box-shadow: inset 3px 0 0 var(--star);
 }
 
 .article-card.selected {
   background: var(--bg-active);
   border-color: var(--accent);
+  box-shadow: inset 3px 0 0 var(--accent);
 }
 
 .article-card.is-read .card-title {
@@ -618,12 +621,17 @@ html, body {
   color: var(--text-secondary);
 }
 
+.article-card.is-read .card-excerpt {
+  color: var(--text-muted);
+  opacity: 0.85;
+}
+
 .card-top {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 6px;
-  margin-bottom: 4px;
+  gap: 8px;
+  margin-bottom: 5px;
 }
 
 .card-meta {
@@ -633,11 +641,13 @@ html, body {
   font-size: 11.5px;
   color: var(--text-muted);
   min-width: 0;
+  /* Take the free space so a long feed name ellipsises instead of pushing the star away. */
+  flex: 1 1 auto;
 }
 
 .unread-dot {
-  width: 7px;
-  height: 7px;
+  width: 6px;
+  height: 6px;
   border-radius: 50%;
   background: var(--accent);
   flex-shrink: 0;
@@ -647,16 +657,42 @@ html, body {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+  min-width: 0;
+}
+
+/* Separator and time are generated/augmented in CSS instead of an extra DOM node. */
+[data-card-time] {
+  flex-shrink: 0;
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+
+[data-card-time]::before {
+  content: '·';
+  margin-right: 6px;
+  color: var(--border-strong);
 }
 
 .card-star-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  width: 24px;
+  height: 24px;
+  /* Negative vertical margin keeps the meta row's height when the hit area grows. */
+  margin: -4px 0;
   border: none;
+  border-radius: var(--radius-sm);
   background: transparent;
-  cursor: pointer;
   color: var(--border-strong);
-  font-size: 16px;
-  padding: 0 3px;
+  cursor: pointer;
   line-height: 1;
+}
+
+.card-star-btn:hover {
+  background: var(--bg-subtle);
+  color: var(--text-secondary);
 }
 
 .card-star-btn.starred {
@@ -668,15 +704,17 @@ html, body {
 }
 
 .card-title {
-  font-size: 13.5px;
+  font-size: 14px;
   font-weight: 700;
   line-height: 1.4;
   color: var(--text-primary);
-  margin-bottom: 4px;
+  margin-bottom: 3px;
   display: -webkit-box;
   -webkit-line-clamp: 2;
   -webkit-box-orient: vertical;
   overflow: hidden;
+  /* A pasted URL in a headline must wrap, not blow out the card's width. */
+  overflow-wrap: anywhere;
 }
 
 .card-hidden-bar {
@@ -737,11 +775,12 @@ html, body {
 .card-excerpt {
   font-size: 12px;
   color: var(--text-muted);
-  line-height: 1.45;
+  line-height: 1.5;
   display: -webkit-box;
   -webkit-line-clamp: 2;
   -webkit-box-orient: vertical;
   overflow: hidden;
+  overflow-wrap: anywhere;
 }
 
 .load-more-btn {

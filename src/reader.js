@@ -854,15 +854,14 @@ function buildArticleCard(art, highlighted) {
   // Starred articles survive their feed being removed; label those explicitly.
   const sourceFeed = feedById.get(art.feedId);
   feedSpan.textContent = sourceFeed ? sourceFeed.title : t('unknownFeed');
-  const sep = document.createElement('span');
-  sep.textContent = '·';
   const timeSpan = document.createElement('span');
   // A data attribute, not a class: it is a script hook with no styling, and keeping it out
   // of the class list means every class the reader uses is styled by a sheet it loads.
   timeSpan.dataset.cardTime = '1';
   timeSpan.textContent = formatRelativeTime(art.publishedAt);
   timeSpan.title = formatFullDateTime(art.publishedAt);
-  meta.append(feedSpan, sep, timeSpan);
+  // The "·" separator is drawn by CSS on the time element: one node fewer per card.
+  meta.append(feedSpan, timeSpan);
 
   // An exempted article stays in the normal list; say so and make it undoable.
   if (art.filterExempt) {
@@ -887,11 +886,14 @@ function buildArticleCard(art, highlighted) {
   title.className = 'card-title';
   title.textContent = art.title;
 
-  const excerpt = document.createElement('div');
-  excerpt.className = 'card-excerpt';
-  excerpt.textContent = art.excerpt || '';
-
-  card.append(top, title, excerpt);
+  card.append(top, title);
+  // No excerpt means no empty box (and nothing to clamp) for that card.
+  if (art.excerpt) {
+    const excerpt = document.createElement('div');
+    excerpt.className = 'card-excerpt';
+    excerpt.textContent = art.excerpt;
+    card.append(excerpt);
+  }
 
   if (ui.view === 'hidden') {
     const bar = document.createElement('div');

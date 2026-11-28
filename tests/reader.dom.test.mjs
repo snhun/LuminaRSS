@@ -145,6 +145,15 @@ assert.ok(
 assert.equal(byId('countAll').textContent, '2');
 assert.equal(byId('countUnread').textContent, '1');
 assert.equal(byId('articleList').querySelectorAll('.article-card[data-article-id]').length, 2, 'list should render both cards');
+// Card anatomy: meta row (feed + time), star, title, excerpt — the "·" separator is CSS only.
+const firstCard = byId('articleList').querySelector('.article-card[data-article-id]');
+assert.ok(firstCard.querySelector('.card-meta [data-card-time]'), 'the card shows its time');
+assert.equal(
+  [...firstCard.querySelectorAll('span')].some((el) => el.textContent === '·'),
+  false,
+  'the separator is drawn by CSS, not by an extra node'
+);
+assert.ok(firstCard.querySelector('.card-excerpt'), 'a card with an excerpt renders it');
 assert.equal(byId('listCount').textContent, '2', 'the header shows how many articles match');
 for (const id of ['feedModal', 'filterModal', 'settingsModal']) {
   assert.equal(byId(id).hidden, true, `${id} must start closed`);
@@ -681,6 +690,13 @@ await tick(200);
 assert.ok(
   byId('articleList').querySelectorAll('.article-card').length >= 1,
   'malformed records must be repaired, not blank the list'
+);
+const repairedCard = byId('articleList').querySelector('.article-card[data-article-id="bad1"]');
+assert.ok(repairedCard, 'the repaired record still renders');
+assert.equal(
+  repairedCard.querySelector('.card-excerpt'),
+  null,
+  'an article without an excerpt gets no empty excerpt box'
 );
 assertNoToast('malformed article');
 

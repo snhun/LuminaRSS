@@ -1625,6 +1625,26 @@ assert.match(
   'feed markup must be clipped to the reading pane'
 );
 
+// 48b. List cards: each one is a visibly outlined box, and the accent states are painted
+// with inset shadows so selecting/highlighting never shifts the text by 3px.
+assert.match(
+  layoutCss,
+  /\.article-card\s*\{[^}]*border:\s*1px solid var\(--border-color\)/,
+  'cards keep a visible hairline'
+);
+for (const state of ['is-highlighted', 'selected']) {
+  assert.match(
+    layoutCss,
+    new RegExp(`\\.article-card\\.${state}\\s*\\{[^}]*box-shadow:\\s*inset 3px 0 0`),
+    `${state} paints its accent as an inset shadow`
+  );
+  assert.ok(
+    !new RegExp(`\\.article-card\\.${state}\\s*\\{[^}]*border-left:`).test(layoutCss),
+    `${state} must not use a left border (it would shift the text)`
+  );
+}
+assert.match(layoutCss, /\[data-card-time\]::before\s*\{[^}]*content:\s*'·'/, 'the separator is drawn in CSS');
+
 // 49. Feed addresses are canonicalised before they are stored or compared
 assert.equal(storageMod.normalizeFeedUrl(' HTTPS://Example.COM/rss#top '), 'https://example.com/rss');
 assert.equal(storageMod.normalizeFeedUrl('https://example.com'), 'https://example.com/');
