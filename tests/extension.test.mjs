@@ -944,8 +944,19 @@ const readme = fs.readFileSync(path.join(ROOT, 'README.md'), 'utf8');
 assert.match(readme, /^## 中文$/m, 'README needs a Chinese introduction');
 assert.match(readme, /^## English$/m, 'README needs an English introduction');
 const releaseNotes = fs.readFileSync(path.join(ROOT, 'RELEASE_NOTES.md'), 'utf8');
-assert.match(releaseNotes, /^## 简介$/m, 'release notes default to a Chinese introduction');
-assert.ok(!/^## English$/m.test(releaseNotes), 'release notes are Chinese-only by default');
+assert.match(releaseNotes, /^## 简介$/m, 'release notes carry a Chinese introduction');
+assert.ok(!/^## English$/m.test(releaseNotes), 'release notes are Chinese-only');
+// The Release body is a fixed introduction: per-version changes live in CHANGELOG.md and the
+// body is identical from one release to the next (only <版本> is substituted).
+assert.ok(
+  !/^## 本次更新/m.test(releaseNotes) && !/^## \d+\.\d+\.\d+/m.test(releaseNotes),
+  'the release body must not embed a per-version changelog'
+);
+assert.match(releaseNotes, /CHANGELOG\.md/, 'and points at the changelog instead');
+const changelog = fs.readFileSync(path.join(ROOT, 'CHANGELOG.md'), 'utf8');
+assert.match(changelog, /^# 更新日志/m, 'the changelog is Chinese');
+assert.match(changelog, /^## \d+\.\d+\.\d+$/m, 'and is organised by version');
+assert.ok(!/^## English$/m.test(changelog));
 assert.match(releaseNotes, /lumina-rss-reader-chromium-v<版本>\.zip/, 'release notes list the packaged assets');
 assert.match(workflowYml, /RELEASE_NOTES\.md/, 'releases must read the bilingual notes file');
 assert.match(workflowYml, /--notes-file "\$NOTES"/, 'releases must publish the rendered notes file');

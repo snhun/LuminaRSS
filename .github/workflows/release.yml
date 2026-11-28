@@ -64,7 +64,7 @@ jobs:
           VER: ${{ steps.meta.outputs.version }}
         run: |
           NOTES="$(mktemp)"
-          sed -e "s/<版本>/${VER}/g" -e "s/<version>/${VER}/g" RELEASE_NOTES.md > "$NOTES"
+          sed -e "s/<版本>/${VER}/g" RELEASE_NOTES.md > "$NOTES"
           if gh release view "$TAG" >/dev/null 2>&1; then
             gh release upload "$TAG" dist/lumina-rss-reader-*-v"${VER}".zip --clobber
             gh release edit "$TAG" --notes-file "$NOTES"

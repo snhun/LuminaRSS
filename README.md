@@ -141,7 +141,8 @@ node scripts/build.mjs --version 1.2.0    # 产出 dist/ 下的 Chromium 与 Fir
 - CI（`.github/workflows/release.yml`）**纯手动运行**：只有点击 *Run workflow* 才会构建，推送与 PR 都不会触发；
   勾选「发布到 GitHub Releases」才会打 tag 并发版。**版本号在运行工作流时填写（默认 `1.0.0`）**，
   产物文件名、tag 与发布说明都以它为准，运行摘要里会显示本次实际构建的版本。
-- Release 正文取自 [`RELEASE_NOTES.md`](RELEASE_NOTES.md)（默认中文简介），可在发布前按需更新；正文中的 `<版本>` 会自动替换为本次版本号。
+- Release 正文**固定**取自 [`RELEASE_NOTES.md`](RELEASE_NOTES.md) 的中文简介（简介 / 主要功能 / 安装 / 附件 / 使用提示），
+  不随版本变化，只有附件名里的 `<版本>` 会被替换；每次发版的改动记录写在 [`CHANGELOG.md`](CHANGELOG.md)。
 
 ## 许可证 / License
 
