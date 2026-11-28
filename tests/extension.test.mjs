@@ -290,7 +290,7 @@ globalThis.chrome = {
 
 const storageMod = await import('../src/lib/storage.js');
 const clamped = await storageMod.saveSettings({ maxArticlesPerFeed: 9999, refreshInterval: 2, theme: 'invalid' });
-assert.equal(clamped.maxArticlesPerFeed, 500);
+assert.equal(clamped.maxArticlesPerFeed, 200);
 assert.equal(clamped.refreshInterval, 0);
 assert.equal(clamped.theme, 'system');
 
@@ -1022,6 +1022,16 @@ assert.equal(
   'a value chosen after the upgrade is never revisited'
 );
 assert.equal(storageMod.sanitizeSettings({ maxArticlesPerFeed: 120 }).maxArticlesPerFeed, 120);
+assert.equal(
+  storageMod.sanitizeSettings({ maxArticlesPerFeed: 5000 }).maxArticlesPerFeed,
+  200,
+  'the retention range tops out at 200'
+);
+assert.equal(
+  storageMod.sanitizeSettings({ maxArticlesPerFeed: 1 }).maxArticlesPerFeed,
+  20,
+  'and bottoms out at 20'
+);
 assert.equal(storageMod.sanitizeSettings({}).defaultsVersion, 2);
 assert.equal(
   storageMod.sanitizeSettings({ maxArticlesPerFeed: 80 }).defaultsVersion,

@@ -39,7 +39,7 @@ const VALID_CONTENT_WIDTHS = new Set(['narrow', 'medium', 'wide']);
 
 /** Default and allowed range for the per-feed article retention setting. */
 export const DEFAULT_MAX_ARTICLES_PER_FEED = 50;
-export const ARTICLE_RETENTION_LIMITS = Object.freeze({ min: 20, max: 500 });
+export const ARTICLE_RETENTION_LIMITS = Object.freeze({ min: 20, max: 200 });
 // Retention default shipped before this version; installs still carrying that untouched
 // value are moved to the new default once (see sanitizeSettings).
 const LEGACY_MAX_ARTICLES_DEFAULT = 80;

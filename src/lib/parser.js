@@ -45,7 +45,7 @@ const FEED_MIME_TYPES = new Set([
 ]);
 // Hard ceiling on items materialised per fetch. Keeps a pathological feed (tens of
 // thousands of entries, each with a body) from blowing the worker's memory budget;
-// `maxArticlesPerFeed` never exceeds 500 in the UI, so 1000 is always enough.
+// `maxArticlesPerFeed` never exceeds 200 in the UI, so 1000 is always enough.
 export const MAX_ITEMS_PER_FEED = 1000;
 
 /**
