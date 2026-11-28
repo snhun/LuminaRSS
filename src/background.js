@@ -25,8 +25,11 @@ import {
 import {
   MAX_FEEDS,
   DEFAULT_MAX_ARTICLES_PER_FEED,
-  pruneExpiredArticles,
+  partitionExpiredArticles,
   trimToRetentionLimit,
+  addArticleGraves,
+  forgetFeedGraves,
+  isGraveArticle,
   isPinnedArticle,
   sanitizeSettings,
   getStorageState,
@@ -331,6 +334,9 @@ async function addFeed({ url, title, folder }) {
     for (const item of parsed.items) {
       if (seenIds.has(item.id)) continue;
       seenIds.add(item.id);
+      // A tombstone means this article was deleted on purpose earlier; the feed still lists
+      // it, so adding it back would silently undo that.
+      if (isGraveArticle(item.id, freshState.articleGraves)) continue;
       dedupedItems.push(item);
     }
     dedupedItems.sort((a, b) => (b.publishedAt || 0) - (a.publishedAt || 0));
@@ -440,6 +446,7 @@ function mergeFeedResults(fetchResults, { final = true } = {}) {
     const compiledRules = compileFilterRules(freshState.filterRules, freshState.settings);
     const freshArticlesByFeed = new Map();
 
+    const graves = freshState.articleGraves;
     for (const art of freshState.articles) {
       let list = freshArticlesByFeed.get(art.feedId);
       if (!list) {
@@ -570,6 +577,9 @@ function mergeFeedResults(fetchResults, { final = true } = {}) {
       for (const item of parsed.items) {
         if (seenIds.has(item.id)) continue;
         seenIds.add(item.id);
+        // Deleted on purpose earlier: the feed still lists it, and re-adding it would undo
+        // the cleanup and report it as a brand-new unread article.
+        if (isGraveArticle(item.id, graves)) continue;
 
         const nextExcerpt = item.excerpt || makeExcerpt(item.summary || item.content);
         const prev = existingById.get(item.id);
@@ -667,14 +677,23 @@ function mergeFeedResults(fetchResults, { final = true } = {}) {
 
     // Age-based cleanup rides along with the last write of the run instead of paying for a
     // second full-array write of its own.
+    let expiredArticles = null;
     if (final && Number(freshState.settings.autoPruneDays) > 0) {
-      const pruned = pruneExpiredArticles(finalArticles, freshState.settings.autoPruneDays);
-      if (pruned.removed > 0) {
+      const { kept, expired } = partitionExpiredArticles(
+        finalArticles,
+        freshState.settings.autoPruneDays
+      );
+      if (expired.length > 0) {
+        expiredArticles = expired;
         finalArticles.length = 0;
-        finalArticles.push(...pruned.kept);
+        finalArticles.push(...kept);
         articlesMutated = true;
       }
     }
+
+    // Recorded before the write: a tombstone for an article that is still stored is harmless
+    // (the next merge simply drops it), while a deletion without one comes straight back.
+    if (expiredArticles) await addArticleGraves(expiredArticles);
 
     if (articlesMutated) {
       finalArticles.sort((a, b) => (b.publishedAt || 0) - (a.publishedAt || 0));
@@ -879,10 +898,11 @@ function pruneArticlesNow(days) {
   if (windowDays <= 0) return Promise.resolve({ removed: 0 });
   return enqueueStateMutation(async () => {
     const state = await getStorageState();
-    const pruned = pruneExpiredArticles(state.articles, windowDays);
-    if (pruned.removed === 0) return { removed: 0 };
-    await saveFeedsAndArticles(state.feeds, pruned.kept, null, true, state.filterRules);
-    return { removed: pruned.removed };
+    const { kept, expired } = partitionExpiredArticles(state.articles, windowDays);
+    if (expired.length === 0) return { removed: 0 };
+    await addArticleGraves(expired);
+    await saveFeedsAndArticles(state.feeds, kept, null, true, state.filterRules);
+    return { removed: expired.length };
   });
 }
 
@@ -987,6 +1007,9 @@ function deleteFeed(feedId) {
       await saveFilterRules(nextRules);
     }
     await saveFeedsAndArticles(nextFeeds, nextArticles, null, true, nextRules);
+    // Unsubscribing forgets what was cleaned up in that feed: re-subscribing later should
+    // show its current list, not the leftovers of an earlier decision.
+    await forgetFeedGraves(feedId);
     return { deleted: nextFeeds.length < state.feeds.length };
   });
 }
@@ -994,10 +1017,12 @@ function deleteFeed(feedId) {
 function clearReadArticles() {
   return enqueueStateMutation(async () => {
     const state = await getStorageState();
-    const before = state.articles.length;
     const nextArticles = state.articles.filter((a) => !a.read || isPinnedArticle(a));
-    const removed = before - nextArticles.length;
+    const removed = state.articles.length - nextArticles.length;
     if (removed > 0) {
+      // Without tombstones the very next refresh re-downloaded every cleaned article and
+      // marked it unread again, which is what "cleaning up" looked like it did nothing.
+      await addArticleGraves(state.articles.filter((a) => a.read && !isPinnedArticle(a)));
       await saveFeedsAndArticles(state.feeds, nextArticles, null, true, state.filterRules);
     }
     return { removed };

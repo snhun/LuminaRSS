@@ -605,4 +605,70 @@ assert.equal(
   'a cold start recomputes the badge from hydrated flags, not from raw rows with no read bit'
 );
 
-console.log(`BACKGROUND TEST PASSED: subscribe, dedupe, HTML discovery, incremental refresh, 304 fast path, redirect id stability, failure bookkeeping, import, read/delete semantics, batched read/unread, immediate retention, pinned-article survival, hardened messages, single-fetch de-duplication, cold-start hydration, alarm settings and background notification (${fetchCount} fetches).`);
+// ---------------------------------------------------------------- 24. a cleanup stays done
+// Deleting an article only removes our copy; the feed keeps publishing the item. Without a
+// tombstone the next refresh re-created it — unread again — so "clean up" looked like it did
+// nothing at all.
+const daysAgo = (n) => new Date(Date.now() - n * 24 * 60 * 60 * 1000).toUTCString();
+const resurrectUrl = 'https://resurrect.example/rss';
+const resurrectItems = [
+  { title: 'Fresh', link: 'https://resurrect.example/fresh', guid: 'res-fresh', date: daysAgo(0) },
+  { title: 'Ancient', link: 'https://resurrect.example/ancient', guid: 'res-old', date: daysAgo(40) },
+];
+routes.set(resurrectUrl, feedResponse(rss('Resurrect', resurrectItems)));
+res = await send({ type: 'ADD_FEED', payload: { url: resurrectUrl } });
+assert.equal(res.ok, true);
+const resurrectFeed = snapshot().feeds.find((f) => f.url === resurrectUrl);
+const titlesOf = (feedId) => snapshot().articles
+  .filter((a) => a.feedId === feedId)
+  .map((a) => a.title)
+  .sort();
+assert.deepEqual(titlesOf(resurrectFeed.id), ['Ancient', 'Fresh']);
+
+// Age-based cleanup: the 40-day-old item is dropped …
+res = await send({ type: 'UPDATE_SETTINGS', settings: { autoPruneDays: 7 } });
+assert.ok(res.pruned >= 1, 'the age cleanup ran');
+assert.deepEqual(titlesOf(resurrectFeed.id), ['Fresh'], 'the expired item is gone');
+// … and a refresh that sees it again must not bring it back.
+res = await send({ type: 'REFRESH_FEEDS', feedId: resurrectFeed.id });
+assert.equal(res.errors.length, 0);
+assert.deepEqual(titlesOf(resurrectFeed.id), ['Fresh'], 'the pruned article does not come back');
+assert.equal(res.newCount, 0, 'and it is not reported as new either');
+assert.ok(
+  snapshot().articleGraves && Object.keys(snapshot().articleGraves).length > 0,
+  'the deletion was remembered as a tombstone'
+);
+await send({ type: 'UPDATE_SETTINGS', settings: { autoPruneDays: 0 } });
+
+// "Clean up read articles" is the same story: it used to return unread on the next refresh.
+const freshId = snapshot().articles.find((a) => a.feedId === resurrectFeed.id && a.title === 'Fresh').id;
+await send({ type: 'MARK_ARTICLES_READ', articleIds: [freshId] });
+res = await send({ type: 'CLEAR_READ_ARTICLES' });
+assert.ok(res.removed >= 1, 'the read article was cleaned up');
+assert.deepEqual(titlesOf(resurrectFeed.id), [], 'nothing is left for that feed');
+res = await send({ type: 'REFRESH_FEEDS', feedId: resurrectFeed.id });
+assert.deepEqual(titlesOf(resurrectFeed.id), [], 'the cleaned article does not come back');
+res = await send({ type: 'REFRESH_FEEDS' });
+assert.deepEqual(titlesOf(resurrectFeed.id), [], 'nor on a full refresh');
+
+// A genuinely new item still arrives — tombstones only cover what was deleted.
+routes.set(resurrectUrl, feedResponse(rss('Resurrect', [
+  ...resurrectItems,
+  { title: 'Brand new', link: 'https://resurrect.example/new', guid: 'res-new', date: daysAgo(0) },
+])));
+res = await send({ type: 'REFRESH_FEEDS', feedId: resurrectFeed.id });
+assert.equal(res.newCount, 1, 'new content is unaffected by the tombstone list');
+assert.deepEqual(titlesOf(resurrectFeed.id), ['Brand new']);
+
+// Unsubscribing forgets the feed's tombstones, so a later re-subscribe shows the full list.
+await send({ type: 'DELETE_FEED', feedId: resurrectFeed.id });
+assert.equal(
+  Object.values(snapshot().articleGraves || {}).includes(resurrectFeed.id),
+  false,
+  'the feed\'s tombstones are dropped with it'
+);
+routes.set(resurrectUrl, feedResponse(rss('Resurrect', resurrectItems)));
+res = await send({ type: 'ADD_FEED', payload: { url: resurrectUrl } });
+assert.equal(res.newCount, 2, 're-subscribing starts from a clean slate');
+
+console.log(`BACKGROUND TEST PASSED: subscribe, dedupe, HTML discovery, incremental refresh, 304 fast path, redirect id stability, failure bookkeeping, import, read/delete semantics, batched read/unread, immediate retention, pinned-article survival, cleanups that stay done, hardened messages, single-fetch de-duplication, cold-start hydration, alarm settings and background notification (${fetchCount} fetches).`);

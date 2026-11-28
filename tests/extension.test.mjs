@@ -1798,6 +1798,44 @@ const flatRoundTrip = parseOpml(generateOpml([
 assert.equal(flatRoundTrip.length, 1);
 assert.equal(flatRoundTrip[0].folder, '', 'an ungrouped feed stays ungrouped');
 
+// 46h. Cleanup tombstones: a deleted article must not be re-ingested from its feed.
+const expiredSplit = storageMod.partitionExpiredArticles([
+  { id: 'keep-new', publishedAt: Date.now() - 1000 },
+  { id: 'drop-old', publishedAt: Date.now() - 40 * 24 * 60 * 60 * 1000 },
+  { id: 'keep-star', publishedAt: Date.now() - 40 * 24 * 60 * 60 * 1000, starred: true },
+  { id: 'keep-undated', publishedAt: 0 },
+], 30);
+assert.deepEqual(expiredSplit.expired.map((a) => a.id), ['drop-old']);
+assert.deepEqual(expiredSplit.kept.map((a) => a.id), ['keep-new', 'keep-star', 'keep-undated']);
+assert.deepEqual(
+  storageMod.partitionExpiredArticles([{ id: 'a', publishedAt: 1 }], 0).expired,
+  [],
+  '0 disables the cleanup'
+);
+
+assert.deepEqual(
+  Object.keys(storageMod.capArticleGraves({ a: 'f1', b: 'f1', c: 'f2' }, 2)),
+  ['b', 'c'],
+  'the oldest tombstones are the ones forgotten'
+);
+assert.deepEqual(
+  storageMod.sanitizeArticleGraves(JSON.parse('{"ok":"f1","__proto__":"f2","":"f3","bad":7}')),
+  { ok: 'f1', bad: '' },
+  'prototype keys, empty ids and non-string owners are dropped'
+);
+assert.equal(storageMod.isGraveArticle('x', Object.create({ x: 'f1' })), false, 'only own keys count');
+
+const graveTable = await storageMod.addArticleGraves([
+  { id: 'g1', feedId: 'f1' },
+  { id: 'g2', feedId: 'f2' },
+  { id: '' },
+]);
+assert.deepEqual(graveTable, { g1: 'f1', g2: 'f2' });
+assert.deepEqual(await storageMod.getStorageState().then((st) => st.articleGraves), { g1: 'f1', g2: 'f2' }, 'tombstones are part of the state read');
+const afterForget = await storageMod.forgetFeedGraves('f1');
+assert.deepEqual(afterForget, { g2: 'f2' }, 'unsubscribing forgets only that feed\'s tombstones');
+assert.equal(storageMod.isGraveArticle('g2', afterForget), true);
+
 // 47. Version metadata: the source manifests and package.json must not drift apart. The
 // version that actually ships is the one entered when the workflow runs (default 1.0.0).
 const pkg = JSON.parse(fs.readFileSync(path.join(ROOT, 'package.json'), 'utf8'));
@@ -2060,4 +2098,4 @@ try {
   else delete globalThis.chrome.scripting;
 }
 
-console.log('ALL TESTS PASSED: parser (item cap, type coercion, position- and clock-independent item ids, CDATA boundaries, Unix epoch window), HTML discovery, strict XSS sanitizer (comment-split tags, glued attributes, quoted ">", slash-separated attributes, class-stripping), bounded excerpts, filter rules (ReDoS and quantified-alternation guard, /path/ fallback, deterministic ids), reader view derivation (filter/count/change signatures), HTTP charset + byte-ceiling helpers, storage (pinned-article retention, quota recovery, flag-only writes + hydration, legacy stores, badge dedupe, row normalisation, tag-safe body cap, per-write body budget, global budget eviction, usage readout), feed cap, refresh back-off, shared refresh summary, layout preferences, collapsed-header summary, OPML (feed:// schemes, duplicate collapsing, flat round trip), i18n, CSS regression (reading-pane containment), localised errors, JS syntax, CSP/i18n/a11y wiring, bilingual README + Chinese release notes, settings wiring, article-width CSS, manifest contract, single-sourced version, build validation, CI runtime, and build stamping verified.');
+console.log('ALL TESTS PASSED: parser (item cap, type coercion, position- and clock-independent item ids, CDATA boundaries, Unix epoch window), HTML discovery, strict XSS sanitizer (comment-split tags, glued attributes, quoted ">", slash-separated attributes, class-stripping), bounded excerpts, filter rules (ReDoS and quantified-alternation guard, /path/ fallback, deterministic ids), reader view derivation (filter/count/change signatures), HTTP charset + byte-ceiling helpers, storage (cleanup tombstones, pinned-article retention, quota recovery, flag-only writes + hydration, legacy stores, badge dedupe, row normalisation, tag-safe body cap, per-write body budget, global budget eviction, usage readout), feed cap, refresh back-off, shared refresh summary, layout preferences, collapsed-header summary, OPML (feed:// schemes, duplicate collapsing, flat round trip), i18n, CSS regression (reading-pane containment), localised errors, JS syntax, CSP/i18n/a11y wiring, bilingual README + Chinese release notes, settings wiring, article-width CSS, manifest contract, single-sourced version, build validation, CI runtime, and build stamping verified.');

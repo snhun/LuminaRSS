@@ -54,22 +54,123 @@ export const AUTO_PRUNE_DAYS = Object.freeze([0, 7, 30, 90, 180, 365]);
  * @returns {{kept: Array<object>, removed: number}}
  */
 export function pruneExpiredArticles(articles, days, now = Date.now()) {
-  if (!Array.isArray(articles)) return { kept: [], removed: 0 };
+  const { kept, expired } = partitionExpiredArticles(articles, days, now);
+  if (expired.length === 0) return { kept: articles, removed: 0 };
+  return { kept, removed: expired.length };
+}
+
+/**
+ * The same split, but with the expired rows themselves: a cleanup has to remember *which*
+ * articles it dropped (see `addArticleGraves`), not just how many.
+ *
+ * @param {Array<object>} articles
+ * @param {number} days 0 disables the cleanup
+ * @param {number} [now]
+ * @returns {{kept: Array<object>, expired: Array<object>}}
+ */
+export function partitionExpiredArticles(articles, days, now = Date.now()) {
+  if (!Array.isArray(articles)) return { kept: [], expired: [] };
   const windowDays = Number(days);
-  if (!Number.isFinite(windowDays) || windowDays <= 0) return { kept: articles, removed: 0 };
+  if (!Number.isFinite(windowDays) || windowDays <= 0) return { kept: articles, expired: [] };
   const cutoff = now - windowDays * 24 * 60 * 60 * 1000;
   const kept = [];
-  let removed = 0;
+  const expired = [];
   for (const article of articles) {
     const publishedAt = Number(article && article.publishedAt) || 0;
     const keptByUser = Boolean(article && (article.starred || article.filterExempt));
-    if (!keptByUser && publishedAt > 0 && publishedAt < cutoff) {
-      removed += 1;
-      continue;
-    }
-    kept.push(article);
+    if (!keptByUser && publishedAt > 0 && publishedAt < cutoff) expired.push(article);
+    else kept.push(article);
   }
-  return removed > 0 ? { kept, removed } : { kept: articles, removed: 0 };
+  return { kept, expired };
+}
+
+/**
+ * Tombstones for deleted articles: `{ [articleId]: feedId }`.
+ *
+ * Dropping an article only removes *our* copy — the feed keeps publishing the item, so the
+ * next refresh re-created it, with a fresh unread state and a notification. That made
+ * "clean up old articles" and "clean up read articles" look like they did nothing at all.
+ * The ids of everything a cleanup removed are remembered here and skipped at ingestion.
+ *
+ * Bounded by insertion order (= deletion order): once the newest `MAX_ARTICLE_GRAVES` are
+ * kept, the oldest tombstones are forgotten. The only consequence is that an item which is
+ * still inside its feed's window after thousands of later deletions can come back once.
+ */
+export const MAX_ARTICLE_GRAVES = 6000;
+const GRAVE_UNSAFE_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+
+/** Validate a stored tombstone map; anything unrecognisable is dropped. */
+export function sanitizeArticleGraves(raw) {
+  const out = {};
+  if (!raw || typeof raw !== 'object') return out;
+  let count = 0;
+  for (const [id, feedId] of Object.entries(raw)) {
+    if (count >= MAX_ARTICLE_GRAVES) break;
+    if (!isNonEmptyString(id) || GRAVE_UNSAFE_KEYS.has(id)) continue;
+    out[id] = typeof feedId === 'string' ? feedId : '';
+    count += 1;
+  }
+  return out;
+}
+
+/** Keep the most recently recorded tombstones. */
+export function capArticleGraves(graves, limit = MAX_ARTICLE_GRAVES) {
+  const source = graves && typeof graves === 'object' ? graves : {};
+  const ids = Object.keys(source);
+  if (ids.length <= limit) return source;
+  const out = {};
+  for (const id of ids.slice(ids.length - limit)) out[id] = source[id];
+  return out;
+}
+
+/** Is this article one the user deleted on purpose? */
+export function isGraveArticle(articleId, graves) {
+  return Boolean(articleId && graves && Object.prototype.hasOwnProperty.call(graves, articleId));
+}
+
+/**
+ * Persist tombstones for articles that are being deleted.
+ * @param {Array<object>} articles rows about to be removed
+ */
+export function addArticleGraves(articles) {
+  const rows = (Array.isArray(articles) ? articles : [])
+    .filter((article) => article && isNonEmptyString(article.id))
+    .map((article) => [article.id, isNonEmptyString(article.feedId) ? article.feedId : '']);
+  if (rows.length === 0) return Promise.resolve({});
+  return enqueueStorageWrite(async () => {
+    const data = await extApi.storage.local.get('articleGraves');
+    const graves = sanitizeArticleGraves(data.articleGraves);
+    for (const [id, feedId] of rows) {
+      // Re-inserting moves the id to the end, so the map stays ordered by recency.
+      delete graves[id];
+      graves[id] = feedId;
+    }
+    const capped = capArticleGraves(graves);
+    await extApi.storage.local.set({ articleGraves: capped });
+    return capped;
+  });
+}
+
+/**
+ * Forget a feed's tombstones. Re-subscribing to a feed the user once cleaned up should show
+ * the full current list, not the leftovers of an earlier decision.
+ */
+export function forgetFeedGraves(feedId) {
+  if (!isNonEmptyString(feedId)) return Promise.resolve({});
+  return enqueueStorageWrite(async () => {
+    const data = await extApi.storage.local.get('articleGraves');
+    const graves = sanitizeArticleGraves(data.articleGraves);
+    let changed = false;
+    for (const [id, owner] of Object.entries(graves)) {
+      if (owner === feedId) {
+        delete graves[id];
+        changed = true;
+      }
+    }
+    if (!changed) return graves;
+    await extApi.storage.local.set({ articleGraves: graves });
+    return graves;
+  });
 }
 
 /**
@@ -380,12 +481,14 @@ function normalizeArticles(raw, flagsTable) {
  */
 export async function getStorageState() {
   const data = await extApi.storage.local.get([
-    'feeds', 'articles', 'articleFlags', 'settings', 'filterRules',
+    'feeds', 'articles', 'articleFlags', 'articleGraves', 'settings', 'filterRules',
   ]);
   const settings = rememberSettings(sanitizeSettings(data.settings));
   return {
     feeds: normalizeFeeds(data.feeds),
     articles: normalizeArticles(data.articles, data.articleFlags),
+    // Ids the user deleted on purpose; ingestion skips them so a cleanup stays done.
+    articleGraves: sanitizeArticleGraves(data.articleGraves),
     settings,
     filterRules: sanitizeFilterRules(data.filterRules),
   };
