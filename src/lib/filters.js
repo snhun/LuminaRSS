@@ -42,6 +42,17 @@ export const BUILTIN_FILTER_RULES = Object.freeze([
     pattern: '/限时优惠|优惠券|折扣码|领券|满减|秒杀|拼团|抽奖|开奖公告|中奖名单|\\bcoupon code\\b|\\bdiscount code\\b|\\bgiveaway\\b/i',
   },
   {
+    id: 'builtinSpamTag',
+    nameKey: 'builtinRuleSpamTag',
+    field: 'title',
+    action: 'hide',
+    defaultEnabled: true,
+    // Forum / deal-site category tags. The brackets are the whole safety margin: bare
+    // 合约, 中转 or 生日 are ordinary words in a technical or personal blog
+    // ("智能合约入门", "API 中转服务", "今天是我的生日"), so both brackets are required.
+    pattern: '/(?:\\[|【|（|\\()\\s*(?:推广|发码|送码|开送|免费送|回帖抽|炒币|合约|中转|福利|优惠|生日|回馈)\\s*(?:\\]|】|）|\\))/i',
+  },
+  {
     id: 'builtinDigest',
     nameKey: 'builtinRuleDigest',
     field: 'title',

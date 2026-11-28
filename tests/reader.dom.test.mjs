@@ -272,13 +272,13 @@ assertNoToast('open filter rules');
 
 // Built-in rule pack: listed, individually switchable, never deletable
 const builtinRows = byId('filterBuiltinList').querySelectorAll('.filter-rule-item');
-assert.equal(builtinRows.length, 4, 'the whole built-in pack is listed');
+assert.equal(builtinRows.length, 5, 'the whole built-in pack is listed');
 assert.equal(
   byId('filterBuiltinList').querySelectorAll('[data-rule-action="delete"]').length,
   0,
   'built-in rules carry no delete button'
 );
-assert.ok(Number(byId('filterRuleCount').textContent) >= 2, 'the rule badge counts the active built-ins');
+assert.ok(Number(byId('filterRuleCount').textContent) >= 3, 'the rule badge counts the active built-ins');
 const adRow = byId('filterBuiltinList').querySelector('[data-rule-id="builtinAd"]');
 assert.ok(adRow, 'the ads rule is rendered');
 assert.ok(adRow.classList.contains('is-builtin'), 'built-in rows are marked for styling');

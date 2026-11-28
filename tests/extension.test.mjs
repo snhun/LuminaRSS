@@ -1140,11 +1140,33 @@ assert.equal(hidesTitle('Rust 1.90 发布', {}), false);
 // Master switch
 assert.equal(hidesTitle('【广告】三招提升效率', { builtinFilters: false }), false);
 assert.equal(compileFilterRules([], { builtinFilters: false }).all.length, 0, 'master off compiles nothing');
-assert.equal(compileFilterRules([], {}).all.length, 2, 'two built-ins are on by default');
+assert.equal(compileFilterRules([], {}).all.length, 3, 'three built-ins are on by default');
 
 // Per-rule overrides only affect their own rule
 assert.equal(hidesTitle('【广告】三招提升效率', { builtinRuleState: { builtinAd: false } }), false);
 assert.equal(hidesTitle('限时优惠：全场五折', { builtinRuleState: { builtinAd: false } }), true);
+
+// Forum promo tags: only the bracketed form counts — bare 合约 / 中转 / 生日 are ordinary words
+const promoTagWords = ['推广', '发码', '合约', '炒币', '生日', '回馈', '免费送', '中转', '福利', '回帖抽', '优惠', '送码', '开送'];
+for (const word of promoTagWords) {
+  assert.equal(hidesTitle(`[${word}] 今天的更新`, {}), true, `[${word}] must be filtered`);
+  assert.equal(hidesTitle(`【${word}】今天的更新`, {}), true, `【${word}】 must be filtered`);
+}
+for (const title of [
+  '智能合约入门：Solidity 第一课',
+  '我搭建了一个 API 中转服务',
+  '今天是我的 30 岁生日',
+  '开源项目推广的五个误区',
+  '员工福利制度设计',
+  '回馈读者的三个方式',
+  '[公告] 站点维护通知',
+]) {
+  assert.equal(hidesTitle(title, {}), false, `a bare word must never hide "${title}"`);
+}
+assert.ok(
+  BUILTIN_FILTER_RULES.find((r) => r.id === 'builtinSpamTag').pattern.length < 200,
+  'the tag pattern must stay inside the documented 200-character rule limit'
+);
 
 // The digest rule is opt-in and only marks read (nothing disappears)
 const digestArticle = () => ({
@@ -1169,7 +1191,10 @@ assert.deepEqual(
   { builtinAd: false }
 );
 assert.equal(storageMod.sanitizeSettings({ builtinFilters: 'nope' }).builtinFilters, true, 'only an explicit false disables it');
-assert.deepEqual(getBuiltinFilterRules({ builtinFilters: false }).map((r) => r.enabled), [false, false, false, false]);
+assert.ok(
+  getBuiltinFilterRules({ builtinFilters: false }).every((r) => r.enabled === false),
+  'the master switch disables every row'
+);
 
 // User rules keep working next to the pack, and the pack comes first
 const mixedRules = compileFilterRules(
@@ -1178,7 +1203,7 @@ const mixedRules = compileFilterRules(
 );
 assert.equal(isArticleHidden({ id: 'x1', feedId: 'f1', title: 'spam 一周精选', excerpt: '', author: '' }, mixedRules), true);
 assert.equal(resolveFilterRules([{ id: 'u1' }], { builtinFilters: false }).length, 1);
-assert.equal(resolveFilterRules([{ id: 'u1' }], {}).length, 3);
+assert.equal(resolveFilterRules([{ id: 'u1' }], {}).length, 4);
 
 // A partial settings save must not wipe the overrides saved before it
 await storageMod.saveSettings({ builtinRuleState: { builtinAd: false, builtinDigest: true } });
