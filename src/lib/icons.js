@@ -80,6 +80,12 @@ const ICONS = {
     ['path', { d: 'M12 19.5V5' }],
     ['path', { d: 'M6 11L12 5l6 6' }],
   ],
+  filter: [
+    ['path', { d: 'M3.5 5.2h17l-6.6 7.9v6.6l-3.8 1.9v-8.5z' }],
+  ],
+  check: [
+    ['path', { d: 'M5 12.5l4.6 4.5L19 7' }],
+  ],
   arrowDown: [
     ['path', { d: 'M12 4.5V19' }],
     ['path', { d: 'M6 13l6 6 6-6' }],

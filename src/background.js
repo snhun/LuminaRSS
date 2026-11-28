@@ -570,7 +570,7 @@ async function importFeedList(entries) {
   return { ...result, max: MAX_FEEDS };
 }
 
-function setArticleFlags({ articleId, read, starred }) {
+function setArticleFlags({ articleId, read, starred, filterExempt }) {
   return enqueueStateMutation(async () => {
     const { articles, filterRules } = await getArticlesOnly();
     const art = articles.find((a) => a.id === articleId);
@@ -582,6 +582,11 @@ function setArticleFlags({ articleId, read, starred }) {
     }
     if (typeof starred === 'boolean' && art.starred !== starred) {
       art.starred = starred;
+      changed = true;
+    }
+    // "Keep this article" survives every rule, including the built-in pack.
+    if (typeof filterExempt === 'boolean' && Boolean(art.filterExempt) !== filterExempt) {
+      art.filterExempt = filterExempt;
       changed = true;
     }
     if (changed) {

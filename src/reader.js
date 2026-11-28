@@ -19,6 +19,7 @@ import {
   countBuiltinRuleMatches,
   getBuiltinFilterRules,
   isArticleHidden,
+  matchingHideRules,
 } from './lib/filters.js';
 import {
   PAGE_SIZE,
@@ -119,6 +120,7 @@ const els = {
   countAll: document.getElementById('countAll'),
   countUnread: document.getElementById('countUnread'),
   countStarred: document.getElementById('countStarred'),
+  countHidden: document.getElementById('countHidden'),
   feedTree: document.getElementById('feedTree'),
   importOpmlBtn: document.getElementById('importOpmlBtn'),
   exportOpmlBtn: document.getElementById('exportOpmlBtn'),
@@ -579,7 +581,16 @@ function updateSidebarCounts(stats = null) {
   els.countAll.textContent = String(counts.visibleTotal);
   els.countUnread.textContent = String(counts.unreadCount);
   els.countStarred.textContent = String(counts.starredCount);
+  els.countHidden.textContent = String(counts.hiddenCount || 0);
   applyFeedBadges(counts.unreadByFeed);
+}
+
+/** Switch the second pane's view (also used by the "hidden by rules" notice). */
+function setView(view) {
+  ui.view = view;
+  ui.visibleLimit = PAGE_SIZE;
+  updateActiveNavSelection();
+  renderArticleList();
 }
 
 function updateActiveNavSelection() {
@@ -789,6 +800,17 @@ function buildArticleCard(art, highlighted) {
     timeSpan.title = formatFullDateTime(art.publishedAt);
     meta.append(feedSpan, sep, timeSpan);
 
+    // An exempted article stays in the normal list; say so and make it undoable.
+    if (art.filterExempt) {
+      const exemptChip = document.createElement('button');
+      exemptChip.type = 'button';
+      exemptChip.className = 'card-exempt-chip';
+      exemptChip.dataset.cardAction = 'refilter';
+      exemptChip.textContent = t('cardExempt');
+      exemptChip.title = t('cardExemptHint');
+      meta.append(exemptChip);
+    }
+
     const starBtn = document.createElement('button');
     starBtn.className = `card-star-btn${art.starred ? ' starred' : ''}`;
     starBtn.dataset.cardAction = 'star';
@@ -806,6 +828,27 @@ function buildArticleCard(art, highlighted) {
     excerpt.textContent = art.excerpt || '';
 
     card.append(top, title, excerpt);
+
+    if (ui.view === 'hidden') {
+      const bar = document.createElement('div');
+      bar.className = 'card-hidden-bar';
+      for (const rule of matchingHideRules(art, compiledRules).slice(0, 2)) {
+        const chip = document.createElement('span');
+        chip.className = 'card-rule-chip';
+        chip.textContent = t('cardHiddenBy', { rule: filterRuleLabel(rule) });
+        bar.appendChild(chip);
+      }
+      const keepBtn = document.createElement('button');
+      keepBtn.type = 'button';
+      keepBtn.className = 'card-keep-btn';
+      keepBtn.dataset.cardAction = 'keep';
+      setIcon(keepBtn, 'check');
+      const keepLabel = document.createElement('span');
+      keepLabel.textContent = t('cardKeep');
+      keepBtn.appendChild(keepLabel);
+      bar.appendChild(keepBtn);
+      card.append(bar);
+    }
   return card;
 }
 
@@ -813,6 +856,7 @@ function renderArticleList() {
   if (ui.view === 'all') els.currentViewTitle.textContent = t('allArticles');
   else if (ui.view === 'unread') els.currentViewTitle.textContent = t('unreadArticles');
   else if (ui.view === 'starred') els.currentViewTitle.textContent = t('starredArticles');
+  else if (ui.view === 'hidden') els.currentViewTitle.textContent = t('hiddenArticles');
   else if (ui.view.startsWith('feed:')) {
     const f = feedById.get(ui.view.slice(5));
     els.currentViewTitle.textContent = f ? f.title : t('allArticles');
@@ -852,7 +896,7 @@ function renderArticleList() {
   if (filtered.length === 0) {
     const empty = document.createElement('div');
     empty.className = 'list-empty';
-    empty.textContent = t('emptyArticleList');
+    empty.textContent = ui.view === 'hidden' ? t('hiddenEmptyList') : t('emptyArticleList');
     frag.appendChild(empty);
   } else {
     for (const art of visible) {
@@ -873,11 +917,12 @@ function renderArticleList() {
     }
   }
 
-  if (hiddenCount > 0) {
+  // In the hidden view the notice would just describe the list itself.
+  if (hiddenCount > 0 && ui.view !== 'hidden') {
     const notice = document.createElement('button');
     notice.type = 'button';
     notice.className = 'hidden-notice';
-    notice.dataset.listAction = 'open-filters';
+    notice.dataset.listAction = 'show-hidden';
     notice.textContent = t('filterHiddenNotice', { n: hiddenCount });
     frag.appendChild(notice);
   }
@@ -1156,6 +1201,12 @@ function filterFieldLabel(field) {
   return t('filterFieldAll');
 }
 
+/** Human label for a compiled rule: built-ins carry a translated name, user rules their regex. */
+function filterRuleLabel(rule) {
+  if (rule.builtin && rule.nameKey) return t(rule.nameKey);
+  return rule.pattern || rule.id;
+}
+
 function filterActionLabel(action) {
   if (action === 'markRead') return t('filterActionMarkRead');
   if (action === 'star') return t('filterActionStar');
@@ -1413,8 +1464,8 @@ on(els.articleList, 'click', async (e) => {
     renderArticleList();
     return;
   }
-  if (e.target.closest('[data-list-action="open-filters"]')) {
-    openFilterModal();
+  if (e.target.closest('[data-list-action="show-hidden"]')) {
+    setView('hidden');
     return;
   }
   const card = e.target.closest('.article-card[data-article-id]');
@@ -1424,16 +1475,19 @@ on(els.articleList, 'click', async (e) => {
     await toggleArticleStar(articleId);
     return;
   }
+  if (e.target.closest('[data-card-action="keep"]')) {
+    await setFilterExempt(articleId, true);
+    return;
+  }
+  if (e.target.closest('[data-card-action="refilter"]')) {
+    await setFilterExempt(articleId, false);
+    return;
+  }
   await selectArticle(articleId);
 });
 
 document.querySelectorAll('.nav-item[data-view]').forEach((btn) => {
-  on(btn, 'click', () => {
-    ui.view = btn.dataset.view;
-    ui.visibleLimit = PAGE_SIZE;
-    updateActiveNavSelection();
-    renderArticleList();
-  });
+  on(btn, 'click', () => setView(btn.dataset.view));
 });
 
 document.querySelectorAll('.pill[data-filter]').forEach((pill) => {
@@ -1544,6 +1598,26 @@ on(els.filterRulesList, 'change', async (e) => {
     }
   }
 });
+
+/**
+ * "Keep this article" / "filter it again". The per-article hidden verdict is cached
+ * against the compiled rule set, so a fresh compile is what actually invalidates it.
+ */
+async function setFilterExempt(articleId, exempt) {
+  const art = articleById.get(articleId);
+  if (!art) return;
+  if (Boolean(art.filterExempt) === exempt) return;
+
+  const res = await sendMessage({ type: 'SET_ARTICLE_FLAGS', articleId, filterExempt: exempt });
+  if (!res?.ok) {
+    showToast(t('genericError'));
+    return;
+  }
+  art.filterExempt = exempt;
+  rebuildIndexes();
+  renderAll(false);
+  showToast(exempt ? t('articleKept') : t('articleRefiltered'));
+}
 
 on(els.filterBuiltinList, 'change', async (e) => {
   const checkbox = e.target.closest('input[data-builtin-action="toggle"]');

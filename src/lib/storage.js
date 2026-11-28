@@ -164,10 +164,12 @@ function repairArticle(article) {
   const publishedAt = Number(article.publishedAt);
   const needsDate = !Number.isFinite(publishedAt);
   const needsFlags = typeof article.read !== 'boolean' || typeof article.starred !== 'boolean';
-  if (!needsTitle && !needsExcerpt && !needsAuthor && !needsLink && !needsDate && !needsFlags) {
+  // Only touch the exemption when it is present: most articles never carry the key.
+  const needsExempt = article.filterExempt !== undefined && typeof article.filterExempt !== 'boolean';
+  if (!needsTitle && !needsExcerpt && !needsAuthor && !needsLink && !needsDate && !needsFlags && !needsExempt) {
     return article;
   }
-  return {
+  const repaired = {
     ...article,
     title: needsTitle ? String(article.title ?? '') : article.title,
     excerpt: needsExcerpt ? String(article.excerpt ?? '') : article.excerpt,
@@ -178,6 +180,8 @@ function repairArticle(article) {
     read: Boolean(article.read),
     starred: Boolean(article.starred),
   };
+  if (needsExempt) repaired.filterExempt = Boolean(article.filterExempt);
+  return repaired;
 }
 
 function normalizeArticles(raw) {

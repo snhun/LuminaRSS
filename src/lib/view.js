@@ -48,6 +48,8 @@ export function selectArticles(articles, ui, compiledRules, now = Date.now()) {
   const query = (ui.search || '').trim().toLowerCase();
   const feedId = viewFeedId(ui.view);
   const cutoff = getTimeRangeCutoff(ui.timeRange, now);
+  // The hidden view inverts the visibility test instead of adding a parallel code path.
+  const wantHidden = ui.view === 'hidden';
   const items = [];
   let hiddenCount = 0;
 
@@ -56,10 +58,9 @@ export function selectArticles(articles, ui, compiledRules, now = Date.now()) {
     if (cutoff > 0 && (article.publishedAt || 0) < cutoff) continue;
     // Counted before the text search so the "hidden by rules" hint stays stable
     // while the user types.
-    if (isArticleHidden(article, compiledRules)) {
-      hiddenCount += 1;
-      continue;
-    }
+    const hidden = isArticleHidden(article, compiledRules);
+    if (hidden) hiddenCount += 1;
+    if (hidden !== wantHidden) continue;
     if (query && !getArticleSearchText(article).includes(query)) continue;
     items.push(article);
   }
@@ -73,10 +74,14 @@ export function countArticles(articles, compiledRules) {
   let visibleTotal = 0;
   let unreadCount = 0;
   let starredCount = 0;
+  let hiddenCount = 0;
   const unreadByFeed = new Map();
 
   for (const article of articles) {
-    if (isArticleHidden(article, compiledRules)) continue;
+    if (isArticleHidden(article, compiledRules)) {
+      hiddenCount += 1;
+      continue;
+    }
     visibleTotal += 1;
     if (!article.read) {
       unreadCount += 1;
@@ -84,7 +89,7 @@ export function countArticles(articles, compiledRules) {
     }
     if (article.starred) starredCount += 1;
   }
-  return { visibleTotal, unreadCount, starredCount, unreadByFeed };
+  return { visibleTotal, unreadCount, starredCount, hiddenCount, unreadByFeed };
 }
 
 /**
@@ -193,6 +198,7 @@ export function buildListSignature({
       article.id,
       article.read ? '1' : '0',
       article.starred ? '1' : '0',
+      article.filterExempt ? '1' : '0',
       article.title || '',
       article.excerpt || '',
       feedTitleOf(article.feedId) || '',

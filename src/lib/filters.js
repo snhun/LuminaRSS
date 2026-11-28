@@ -298,6 +298,10 @@ export function compileFilterRules(rules, settings = null) {
         field: VALID_FILTER_FIELDS.has(r.field) ? r.field : 'all',
         feedId: r.feedId || '',
         action: VALID_FILTER_ACTIONS.has(r.action) ? r.action : 'hide',
+        // Kept for display: the hidden-article view has to name the rule that hid a post.
+        pattern: r.pattern || '',
+        nameKey: r.nameKey || '',
+        builtin: Boolean(r.builtin),
         matcher,
       });
     }
@@ -348,6 +352,8 @@ function matchesRule(rule, article) {
 }
 
 export function isArticleHidden(article, compiledRules) {
+  // "Keep this one" wins over every rule, including the built-in pack.
+  if (article && article.filterExempt) return false;
   if (!compiledRules || !compiledRules.hasHide) return false;
   const cached = hiddenCache.get(article);
   if (cached && cached.rules === compiledRules) return cached.hidden;
@@ -360,6 +366,12 @@ export function isArticleHidden(article, compiledRules) {
   }
   hiddenCache.set(article, { rules: compiledRules, hidden });
   return hidden;
+}
+
+/** Which hide rules match this article (used to explain an entry in the hidden view). */
+export function matchingHideRules(article, compiledRules) {
+  if (!compiledRules || !compiledRules.hasHide) return [];
+  return compiledRules.byAction.hide.filter((rule) => matchesRule(rule, article));
 }
 
 export function isArticleHighlighted(article, compiledRules) {

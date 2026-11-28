@@ -40,6 +40,7 @@ import {
   applyIngestionRules,
   getTimeRangeCutoff,
   getArticleSearchText,
+  matchingHideRules,
 } from '../src/lib/filters.js';
 import { buildAll, validateManifest, validateHtmlAssets, validateModuleImports } from '../scripts/build.mjs';
 import { decodeResponseBytes, readResponseWithLimit, MAX_FEED_BYTES } from '../src/lib/http.js';
@@ -539,6 +540,19 @@ assert.deepEqual(idsOf(run({ search: 'zzz' })), []);
 assert.equal(run({ search: 'zzz' }).hiddenCount, 1, 'hidden rows are counted before the text search');
 assert.deepEqual(idsOf(run({ sortOrder: 'oldest' })), ['v4', 'v3', 'v1']);
 
+// The hidden view inverts visibility instead of duplicating the filter logic
+assert.deepEqual(idsOf(run({ view: 'hidden' })), ['v2'], 'the hidden view lists exactly what the rules suppress');
+assert.equal(run({ view: 'hidden' }).hiddenCount, 1);
+assert.deepEqual(idsOf(run({ view: 'hidden', search: 'beta' })), ['v2'], 'search still applies inside the hidden view');
+assert.deepEqual(idsOf(run({ view: 'hidden', search: 'alpha' })), []);
+
+// A kept article is exempt from every rule and leaves the hidden view
+const exemptArticles = viewArticles.map((art) => (art.id === 'v2' ? { ...art, filterExempt: true } : art));
+const exemptRun = (patch) => selectArticles(exemptArticles, { ...uiBase, ...patch }, viewRules, viewNow);
+assert.deepEqual(idsOf(exemptRun({})), ['v1', 'v2', 'v3', 'v4'], 'an exempt article returns to the normal list');
+assert.deepEqual(idsOf(exemptRun({ view: 'hidden' })), [], 'and disappears from the hidden view');
+assert.equal(countArticles(exemptArticles, viewRules).hiddenCount, 0);
+
 const untouched = [...viewArticles];
 selectArticles(untouched, { ...uiBase, sortOrder: 'oldest' }, viewRules, viewNow);
 assert.equal(untouched[0].id, 'v1', 'selecting must not reorder the caller array');
@@ -547,6 +561,7 @@ const viewCounts = countArticles(viewArticles, viewRules);
 assert.equal(viewCounts.visibleTotal, 3);
 assert.equal(viewCounts.unreadCount, 3);
 assert.equal(viewCounts.starredCount, 1);
+assert.equal(viewCounts.hiddenCount, 1, 'the sidebar can count what is being suppressed');
 assert.deepEqual([...viewCounts.unreadByFeed.entries()].sort(), [['fA', 1], ['fB', 2]]);
 assert.deepEqual(highlightIdsFor(viewArticles, viewRules), new Set(['v1']));
 assert.equal(highlightIdsFor(viewArticles, compileFilterRules([])).size, 0);
@@ -1274,5 +1289,62 @@ assert.ok(
   !/\.narrow-sidebar\s+\.brand-title\s*\{[^}]*display:\s*none/.test(layoutCss),
   'the wordmark must stay visible at the minimum sidebar width'
 );
+
+// 40. Hidden view: "keep" beats every rule, and every hidden row can name its rule
+const exemptArticle = {
+  id: 'x1', feedId: 'f1', title: '【广告】三招提效', excerpt: '', author: '', read: false, starred: false,
+};
+const packRules = compileFilterRules([], {});
+assert.equal(isArticleHidden(exemptArticle, packRules), true);
+assert.equal(isArticleHidden({ ...exemptArticle, filterExempt: true }, packRules), false, 'kept beats the built-in pack');
+assert.equal(
+  isArticleHidden({ ...exemptArticle, filterExempt: true }, compileFilterRules([
+    { id: 'u1', pattern: '提效', field: 'title', action: 'hide', enabled: true },
+  ])),
+  false,
+  'kept beats user rules too'
+);
+
+const spamMatches = matchingHideRules(
+  { id: 'y1', feedId: 'f1', title: '[推广] 加群', excerpt: '', author: '' },
+  packRules
+);
+assert.deepEqual(spamMatches.map((r) => r.id), ['builtinSpamTag']);
+assert.equal(spamMatches[0].builtin, true, 'the hidden view labels built-ins by name');
+assert.equal(spamMatches[0].nameKey, 'builtinRuleSpamTag');
+assert.ok(spamMatches[0].pattern.length > 0, 'the compiled rule keeps its pattern for display');
+assert.deepEqual(
+  matchingHideRules({ id: 'z1', feedId: 'f1', title: '普通文章', excerpt: '', author: '' }, packRules),
+  []
+);
+const userOnly = compileFilterRules([{ id: 'mine', pattern: 'spam', field: 'title', action: 'hide', enabled: true }]);
+const userMatches = matchingHideRules({ id: 'w1', feedId: 'f1', title: 'spam 文章', excerpt: '', author: '' }, userOnly);
+assert.deepEqual(userMatches.map((r) => r.id), ['mine']);
+assert.equal(userMatches[0].builtin, false);
+assert.equal(userMatches[0].pattern, 'spam', 'user rules are labelled by their own pattern');
+
+// A stored exemption is normalised on load, and never invented for plain articles
+memStore.set('articles', [
+  {
+    id: 'ex1', feedId: 'f1', title: 'X', excerpt: '', author: '', link: 'https://x.test/1',
+    publishedAt: 1, read: false, starred: false, filterExempt: 'yes',
+  },
+  {
+    id: 'ex2', feedId: 'f1', title: 'Y', excerpt: '', author: '', link: 'https://x.test/2',
+    publishedAt: 2, read: false, starred: false,
+  },
+]);
+const exemptState = await storageMod.getStorageState();
+assert.equal(exemptState.articles.find((a) => a.id === 'ex1').filterExempt, true);
+assert.equal('filterExempt' in exemptState.articles.find((a) => a.id === 'ex2'), false);
+
+// Both languages carry the new surface
+setLanguage('zh_CN');
+assert.equal(t('hiddenArticles'), '被过滤');
+assert.ok(t('cardHiddenBy', { rule: '广告与赞助' }).includes('广告与赞助'));
+setLanguage('en');
+assert.equal(t('hiddenArticles'), 'Filtered');
+assert.equal(t('cardKeep'), 'Keep');
+setLanguage('zh_CN');
 
 console.log('ALL TESTS PASSED: parser (item cap + type coercion), HTML discovery, strict XSS sanitizer (shared deny-lists), bounded excerpts, filter rules + ReDoS guard, reader view derivation (filter/count/change signatures), HTTP charset + byte-ceiling helpers, storage (quota recovery, articles-only writes, badge dedupe, row normalisation, tag-safe body cap, per-write body budget, global budget eviction), feed cap, refresh back-off, layout preferences, collapsed-header summary, OPML, i18n, CSS regression, localised errors, JS syntax, CSP/i18n/a11y wiring, bilingual README + Chinese release notes, settings wiring, article-width CSS, manifest contract, build validation, CI runtime, and build stamping verified.');

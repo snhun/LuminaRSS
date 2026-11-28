@@ -404,7 +404,48 @@ assert.match(spamTagRow.title, /推广/, 'the tooltip names an example title');
 assertNoToast('built-in hit counts');
 byId('filterModal').querySelector('[data-close="filterModal"]').dispatchEvent({ type: 'click' });
 
-// A malformed stored record must not blank the list or raise a toast
+// Hidden view: the full loop — see what was filtered, keep one, undo the keep
+// Clear the search left behind by the earlier search test: the hidden view still honours it.
+byId('searchInput').value = '';
+byId('searchInput').dispatchEvent({ type: 'input' });
+await tick(200);
+doc.querySelector('.nav-item[data-view="hidden"]').dispatchEvent({ type: 'click' });
+await tick(20);
+assert.equal(byId('currentViewTitle').textContent, '被过滤', 'the hidden view has its own title');
+assert.equal(byId('countHidden').textContent, '1', 'the sidebar counts what the rules suppress');
+const hiddenCards = byId('articleList').querySelectorAll('.article-card');
+assert.equal(hiddenCards.length, 1, 'the suppressed article is listed here');
+const ruleChip = hiddenCards[0].querySelector('.card-rule-chip');
+assert.ok(ruleChip && ruleChip.textContent.includes('论坛引流标签'), 'the row names the rule that hid it');
+
+hiddenCards[0].querySelector('[data-card-action="keep"]').dispatchEvent({ type: 'click' });
+await tick(40);
+assert.ok(
+  sent.some((m) => m.type === 'SET_ARTICLE_FLAGS' && m.filterExempt === true),
+  'keep is persisted through the background'
+);
+assert.equal(byId('articleList').querySelectorAll('.article-card').length, 0, 'a kept article leaves the hidden view');
+assert.equal(toast.textContent, '已保留这篇，不再被过滤');
+
+doc.querySelector('.nav-item[data-view="all"]').dispatchEvent({ type: 'click' });
+await tick(20);
+const keptCard = byId('articleList').querySelector('.article-card[data-article-id="a3"]');
+assert.ok(keptCard, 'a kept article returns to the normal list');
+assert.ok(keptCard.querySelector('.card-exempt-chip'), 'and is marked as exempt');
+keptCard.querySelector('.card-exempt-chip').dispatchEvent({ type: 'click' });
+await tick(40);
+assert.equal(
+  byId('articleList').querySelector('.article-card[data-article-id="a3"]'),
+  null,
+  'undoing the exemption hides it again'
+);
+assert.equal(toast.textContent, '已恢复过滤');
+assert.equal(handlerErrors.length, 0, `hidden view threw: ${handlerErrors.map(String).join(' | ')}`);
+// Both success toasts are asserted above; clear the last one so later steps can still
+// prove that unrelated actions surface nothing.
+toast.textContent = '';
+
+// A malformed stored record must not blank the list or raise a toast// A malformed stored record must not blank the list or raise a toast
 store.set('articles', [
   {
     id: 'bad1', feedId: 'f1', title: 123, excerpt: null, author: {},
