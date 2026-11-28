@@ -309,9 +309,13 @@ els.quickAddForm.addEventListener('submit', async (e) => {
   }
 });
 
+// `articleFlags` is a separate key (read/star/kept live there), so a change made in another
+// tab has to trigger a reload here as well or the unread badge and list go stale.
+const DATA_CHANGE_KEYS = ['feeds', 'articles', 'articleFlags', 'settings', 'filterRules'];
+
 extApi.storage.onChanged.addListener((changes, area) => {
   if (area !== 'local') return;
-  if (changes.feeds || changes.articles || changes.settings || changes.filterRules) {
+  if (DATA_CHANGE_KEYS.some((key) => changes[key])) {
     reloadState();
   }
 });

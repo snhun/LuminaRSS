@@ -44,7 +44,8 @@
 
 ### 快捷键
 
-`J` / `K` 切换文章 · `M` 已读 · `S` 收藏 · `O` 打开原文 · `R` 全部刷新 · `/` 搜索。
+`J` / `K` 切换文章 · `M` 已读 · `S` 收藏 · `O` 打开原文 · `R` 全部刷新 · `/` 搜索 ·
+`Shift+F10` 打开订阅源菜单（刷新 / 编辑 / 删除）。
 
 ### 隐私与权限
 
@@ -103,7 +104,8 @@ It is built for subscribing: no account, no server, no recommendation feed — e
 
 ### Shortcuts
 
-`J` / `K` next / previous · `M` toggle read · `S` star · `O` open original · `R` refresh all · `/` search.
+`J` / `K` next / previous · `M` toggle read · `S` star · `O` open original · `R` refresh all · `/` search ·
+`Shift+F10` the subscription menu (refresh / edit / delete).
 
 ### Privacy & permissions
 

@@ -602,6 +602,19 @@ await tick(40);
 assert.ok(refreshCalls() > before, 'the card feed title refreshes its feed');
 assert.equal(byId('currentViewTitle').textContent, '全部文章', 'and does not switch the list view');
 
+// Keyboard focus survives a sidebar rebuild (a feed title arriving from the server, say)
+const focusedRow = byId('feedTree').querySelector('[data-feed-id="f2"]');
+focusedRow.focus();
+assert.equal(doc.activeElement, focusedRow, 'rows are focusable');
+store.set('feeds', store.get('feeds').map((f) => (
+  f.id === 'f2' ? { ...f, title: 'B 订阅源（更新）' } : f
+)));
+for (const listener of storageListeners) listener({ feeds: {} }, 'local');
+await tick(200);
+const rebuiltRow = byId('feedTree').querySelector('[data-feed-id="f2"]');
+assert.notEqual(rebuiltRow, focusedRow, 'the row was rebuilt');
+assert.equal(doc.activeElement, rebuiltRow, 'focus stays on the same feed');
+
 // "Delete" unsubscribes after the confirmation
 toast.textContent = '';
 byId('feedTree').dispatchEvent({ type: 'contextmenu', target: feedRow, clientX: 40, clientY: 90 });
@@ -611,6 +624,49 @@ await tick(40);
 assert.ok(sent.some((m) => m.type === 'DELETE_FEED' && m.feedId === 'f1'), 'menu "delete" unsubscribes');
 assert.equal(byId('feedTree').querySelector('[data-feed-id="f1"]'), null, 'the row is gone');
 assertNoToast('feed menu actions');
+
+// A read/star change written by another tab only touches the flags key; it must still repaint.
+// Everything is marked read before this point, so clearing the table has to flip both counts:
+// a1 and a2 become unread again (a3 stays filtered by the built-in tag rule).
+assert.equal(byId('countUnread').textContent, '0', 'precondition: the list starts fully read');
+store.set('articleFlags', {});
+for (const listener of storageListeners) listener({ articleFlags: {} }, 'local');
+await tick(200);
+assert.equal(
+  byId('countUnread').textContent,
+  '2',
+  'a flags-only change from another tab is applied'
+);
+assert.equal(byId('countStarred').textContent, '0', 'and its star changes show up too');
+
+// A settings-only change repaints without reloading the article store.
+const settingsBeforeTheme = store.get('settings');
+store.set('settings', { ...settingsBeforeTheme, theme: 'dark' });
+for (const listener of storageListeners) listener({ settings: {} }, 'local');
+await tick(200);
+assert.equal(doc.documentElement.getAttribute('data-theme'), 'dark', 'a settings-only change is applied');
+store.set('settings', settingsBeforeTheme);
+for (const listener of storageListeners) listener({ settings: {} }, 'local');
+await tick(200);
+assert.equal(doc.documentElement.getAttribute('data-theme'), null, 'back to system clears the override');
+
+// A data change and a settings change inside the same debounce window must both land: the
+// settings-only fast path must never downgrade the pending full reload.
+const themeNow = store.get('settings');
+store.set('feeds', store.get('feeds').map((f) => (f.id === 'f2' ? { ...f, title: 'B 二次更新' } : f)));
+store.set('settings', { ...themeNow, theme: 'light' });
+for (const listener of storageListeners) listener({ feeds: {} }, 'local');
+for (const listener of storageListeners) listener({ settings: {} }, 'local');
+await tick(200);
+assert.equal(doc.documentElement.getAttribute('data-theme'), 'light', 'the settings change landed');
+assert.equal(
+  byId('feedTree').querySelector('[data-feed-id="f2"] .feed-name').textContent,
+  'B 二次更新',
+  'and the feed change did too'
+);
+store.set('settings', themeNow);
+for (const listener of storageListeners) listener({ settings: {} }, 'local');
+await tick(200);
 
 // A malformed stored record must not blank the list or raise a toast
 store.set('articles', [

@@ -31,7 +31,8 @@ export const MAX_FEEDS = 100;
 const STORAGE_BUDGET_BYTES = 200 * 1024 * 1024;
 const STORAGE_TARGET_RATIO = 0.8;
 const TRIM_MAX_PASSES = 5;
-const BODY_KEY_PREFIX = 'body:';
+/** Prefix of the per-article body cache keys (`body:<articleId>`). */
+export const BODY_KEY_PREFIX = 'body:';
 const VALID_THEMES = new Set(['system', 'light', 'dark']);
 const VALID_FONT_SIZES = new Set(['small', 'medium', 'large']);
 const VALID_CLICK_ACTIONS = new Set(['popup', 'reader']);

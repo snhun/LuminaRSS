@@ -10,7 +10,9 @@ import {
 import {
   getStorageState,
   getArticleBody,
+  getSettings,
   getStorageUsage,
+  BODY_KEY_PREFIX,
   MAX_FEEDS,
   DEFAULT_MAX_ARTICLES_PER_FEED,
   ARTICLE_RETENTION_LIMITS,
@@ -60,7 +62,6 @@ const BODY_CACHE_LIMIT = 32;
 // Soft ceiling on cached article HTML so a long reading session cannot pin tens of MB.
 const BODY_CACHE_MAX_CHARS = 4_000_000;
 const MAX_OPML_BYTES = 5 * 1024 * 1024;
-const BODY_KEY_PREFIX = 'body:';
 const AUTO_READ_FLUSH_MS = 800;
 // Bounded retry for a read-flush that hit a restarting worker (never spins on a dead context).
 const READ_FLUSH_MAX_RETRIES = 2;
@@ -762,7 +763,9 @@ function buildFeedRow(feed, unreadCount) {
   // Keyboard users reach the same menu with Shift+F10 / the context-menu key.
   row.tabIndex = 0;
   row.setAttribute('role', 'button');
-  row.setAttribute('aria-haspopup', 'menu');
+  // Activation opens the feed; the menu is a secondary path, so this is a shortcut hint
+  // rather than aria-haspopup (which would claim Enter opens a menu).
+  row.setAttribute('aria-keyshortcuts', 'Shift+F10');
   feedRowEls.set(feed.id, { row, right, badge: badgeEl });
   return row;
 }
@@ -817,7 +820,13 @@ function renderSidebar() {
   }
 
   const prevScroll = els.feedTree.scrollTop;
+  // A rebuild replaces every row, which would drop keyboard focus to the document body.
+  const active = document.activeElement;
+  const focusedFeedId = active && active.closest
+    ? (active.closest('.feed-row[data-feed-id]')?.dataset.feedId || '')
+    : '';
   els.feedTree.replaceChildren(frag);
+  if (focusedFeedId) feedRowEls.get(focusedFeedId)?.row?.focus?.({ preventScroll: true });
   els.feedTree.scrollTop = prevScroll;
 }
 
@@ -1222,12 +1231,33 @@ function reloadState() {
   return reloadInFlight;
 }
 
-function scheduleReloadState() {
+/**
+ * A settings-only change (theme, language, font, pane widths) needs a repaint, not a reload of
+ * the article store: reading them all back would clone and hydrate thousands of rows for a
+ * property that affects none of them.
+ */
+async function reloadSettingsOnly() {
+  state.settings = await getSettings();
+  setLanguage(state.settings.lang);
+  renderAll(false);
+}
+
+// The debounce shares one timer, so it has to remember which kind of reload is owed: a
+// settings write landing right after a data write must not downgrade the pending full
+// reload (the article change would silently never be applied).
+let pendingReloadKind = '';
+function scheduleReload(kind) {
+  pendingReloadKind = kind === 'full' || pendingReloadKind === 'full' ? 'full' : 'settings';
   clearTimeout(reloadTimer);
   reloadTimer = setTimeout(() => {
-    reloadState().catch((err) => console.error('[Lumina RSS]', err));
+    const full = pendingReloadKind === 'full';
+    pendingReloadKind = '';
+    (full ? reloadState() : reloadSettingsOnly()).catch((err) => console.error('[Lumina RSS]', err));
   }, RELOAD_DEBOUNCE_MS);
 }
+
+const scheduleReloadState = () => scheduleReload('full');
+const scheduleSettingsReload = () => scheduleReload('settings');
 
 function openFeedModal(editFeed = null) {
   const frag = document.createDocumentFragment();
@@ -2534,6 +2564,10 @@ extApi.runtime.onMessage.addListener((message, _sender, sendResponse) => {
   return false;
 });
 
+// Keys that change the article set or its flags. `articleFlags` is a separate key since the
+// flags moved out of the rows, and forgetting it here froze read/star state in other tabs.
+const DATA_CHANGE_KEYS = ['feeds', 'articles', 'articleFlags', 'filterRules'];
+
 extApi.storage.onChanged.addListener((changes, area) => {
   if (area !== 'local') return;
   for (const key of Object.keys(changes)) {
@@ -2546,8 +2580,10 @@ extApi.storage.onChanged.addListener((changes, area) => {
     }
   }
   // Always reconcile: a refresh finishing behind our own write must not be dropped.
-  if (changes.feeds || changes.articles || changes.settings || changes.filterRules) {
+  if (DATA_CHANGE_KEYS.some((key) => changes[key])) {
     scheduleReloadState();
+  } else if (changes.settings) {
+    scheduleSettingsReload();
   }
 });
 
