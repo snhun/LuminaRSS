@@ -946,19 +946,24 @@ assert.match(workflowYml, /RELEASE_NOTES\.md/, 'releases must read the bilingual
 assert.match(workflowYml, /--notes-file "\$NOTES"/, 'releases must publish the rendered notes file');
 assert.match(workflowYml, /s\/<版本>\/\$\{VER\}\/g/, 'release notes must have the version substituted');
 assert.ok(!workflowYml.includes('--generate-notes'), 'release body must not be auto-generated commit notes');
-// The version is never hand-typed: a stale literal in the form (the old "1.0.0") would
-// rebuild old-version artifacts from new code and clobber that release's assets.
-assert.ok(
-  !/^ {6}version:\s*$/m.test(workflowYml),
-  'the workflow must not offer a version input; package.json is the single source of truth'
+// The version is entered when the workflow runs, and defaults to 1.0.0 (by request).
+assert.match(workflowYml, /^ {6}version:\s*$/m, 'the run form offers a version input');
+assert.match(workflowYml, /^ {8}default: '1\.0\.0'$/m, 'and it defaults to 1.0.0');
+assert.match(
+  workflowYml,
+  /RAW_VERSION: \$\{\{ inputs\.version \}\}/,
+  'the input is the single source of the version'
 );
-assert.match(workflowYml, /sed[^\n]*package\.json/, 'the workflow reads the version from package.json');
+assert.ok(
+  !/sed[^\n]*package\.json/.test(workflowYml),
+  'the version must not be silently overridden from package.json'
+);
 assert.match(
   workflowYml,
   /build\.mjs --version "\$\{\{ steps\.meta\.outputs\.version \}\}"/,
-  'the build is stamped with the resolved version'
+  'the build is stamped with the entered version'
 );
-assert.match(workflowYml, /GITHUB_STEP_SUMMARY/, 'a manual run should show the version it built');
+assert.match(workflowYml, /GITHUB_STEP_SUMMARY/, 'a manual run shows the version it built');
 assert.match(workflowYml, /^ {6}publish_release:\s*$/m, 'publishing stays an explicit checkbox');
 assert.match(
   workflowYml,
@@ -1604,14 +1609,14 @@ delete globalThis.chrome.storage.local.getBytesInUse;
 assert.equal(await storageMod.getStorageUsage(), 0, 'a browser without getBytesInUse reports 0');
 globalThis.chrome.storage.local.getBytesInUse = savedGetBytes;
 
-// 47. Version is single-sourced: package.json drives the workflow default and the manifest
+// 47. Version metadata: the source manifests and package.json must not drift apart. The
+// version that actually ships is the one entered when the workflow runs (default 1.0.0).
 const pkg = JSON.parse(fs.readFileSync(path.join(ROOT, 'package.json'), 'utf8'));
 assert.match(pkg.version, /^\d+\.\d+\.\d+$/, 'package.json must carry a numeric SemVer');
 for (const manifestFile of ['manifests/chromium.json', 'manifests/firefox.json']) {
   const manifest = JSON.parse(fs.readFileSync(path.join(ROOT, manifestFile), 'utf8'));
   assert.equal(manifest.version, pkg.version, `${manifestFile} must match package.json`);
 }
-assert.match(workflowYml, /sed[^\n]*package\.json/, 'the workflow read-falls-back to package.json');
 
 // 48. Article bodies cannot escape the reading column
 assert.match(

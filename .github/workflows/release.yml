@@ -1,10 +1,14 @@
 name: Build & Release
 
 # 纯手动：只有 Run workflow 会构建；勾选 publish_release 才发布到 Releases。
-# 版本号一律取自 package.json —— 发版前先改它，产物、tag 与发布说明才会一致。
+# 版本号在运行时填写（默认 1.0.0），产物、tag 与发布说明都以它为准。
 on:
   workflow_dispatch:
     inputs:
+      version:
+        description: '版本号，默认 1.0.0'
+        type: string
+        default: '1.0.0'
       publish_release:
         description: '发布到 GitHub Releases'
         type: boolean
@@ -31,10 +35,12 @@ jobs:
 
       - name: Resolve version
         id: meta
+        env:
+          RAW_VERSION: ${{ inputs.version }}
         run: |
-          VER="$(sed -n 's/.*"version": *"\([^"]*\)".*/\1/p' package.json | head -n 1)"
-          if [[ ! "$VER" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-            echo "::error::package.json version '$VER' is not SemVer"; exit 1
+          VER="${RAW_VERSION#v}"
+          if [[ ! "$VER" =~ ^[0-9]+\.[0-9]+\.[0-9]+(\.[0-9]+)?$ ]]; then
+            echo "::error::Invalid version '$RAW_VERSION' (expected 1.0.0)"; exit 1
           fi
           echo "version=$VER" >> "$GITHUB_OUTPUT"
           echo "### Lumina RSS v$VER" >> "$GITHUB_STEP_SUMMARY"

@@ -137,8 +137,8 @@ node scripts/build.mjs --version 1.2.0    # 产出 dist/ 下的 Chromium 与 Fir
   由 `npm test` 直接覆盖；`tests/background.test.mjs` 用模拟的 `chrome` API 与 `fetch` 跑通
   订阅、去重、增量刷新、304 短路、重定向与删除的完整状态机。
 - CI（`.github/workflows/release.yml`）**纯手动运行**：只有点击 *Run workflow* 才会构建，推送与 PR 都不会触发；
-  勾选「发布到 GitHub Releases」才会打 tag 并发版。**版本号只取自 `package.json`**（发版前先改它），
-  工作流不再提供手填版本，运行摘要里会显示本次实际构建的版本。
+  勾选「发布到 GitHub Releases」才会打 tag 并发版。**版本号在运行工作流时填写（默认 `1.0.0`）**，
+  产物文件名、tag 与发布说明都以它为准，运行摘要里会显示本次实际构建的版本。
 - Release 正文取自 [`RELEASE_NOTES.md`](RELEASE_NOTES.md)（默认中文简介），可在发布前按需更新；正文中的 `<版本>` 会自动替换为本次版本号。
 
 ## 许可证 / License
