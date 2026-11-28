@@ -403,7 +403,7 @@ assert.ok(Date.now() - excerptStart < 500, 'excerpt generation must not scan the
 assert.equal(makeExcerpt('<img src="data:image/png;base64,' + 'A'.repeat(30000) + '">tail'), 'tail');
 assert.ok(!makeExcerpt('<p>' + '<br>'.repeat(5000) + 'after</p>').includes('<'));
 
-// 16. Storage: articles-only writes, structural normalisation, and badge write de-duplication
+// 16. Storage: flag-only writes (rows + flags split), structural normalisation, badge de-duplication
 let setCalls = [];
 let badgeWrites = 0;
 globalThis.chrome.storage.local.set = async (obj) => {
@@ -426,21 +426,60 @@ await storageMod.saveFeedsAndArticles(
   []
 );
 assert.equal(badgeText, '2');
+// Rows are stored without the mutable flags; the flags live in their own table.
+assert.deepEqual(memStore.get('articles').map((row) => Object.keys(row).sort()), [
+  ['author', 'excerpt', 'feedId', 'id', 'link', 'publishedAt', 'title'],
+  ['author', 'excerpt', 'feedId', 'id', 'link', 'publishedAt', 'title'],
+]);
+assert.deepEqual(memStore.get('articleFlags'), {}, 'untouched articles add no flag entries');
 
 setCalls = [];
 badgeWrites = 0;
-const onlyArticles = await storageMod.saveArticlesOnly([
+const onlyArticles = await storageMod.saveArticleFlags([
   { id: 'a9', feedId: 'f9', title: 'Keep 1', read: true, starred: false, publishedAt: 2 },
   { id: 'a10', feedId: 'f9', title: 'Keep 2', read: false, starred: false, publishedAt: 1 },
 ], []);
-assert.deepEqual(setCalls, [['articles']], 'flag toggles must not rewrite feeds or bodies');
+assert.deepEqual(setCalls, [['articleFlags']], 'a flag toggle writes the flag table and nothing else');
+assert.deepEqual(memStore.get('articleFlags'), { a9: 1 }, 'read is the low bit');
 assert.equal(onlyArticles.length, 2);
 assert.equal(badgeText, '1');
 assert.equal(badgeWrites, 1);
 
+// Hydration puts the flags back for every reader of the state
+const hydrated = await storageMod.getStorageState();
+assert.equal(hydrated.articles.find((a) => a.id === 'a9').read, true);
+assert.equal(hydrated.articles.find((a) => a.id === 'a10').read, false);
+assert.equal(hydrated.articles.find((a) => a.id === 'a10').starred, false);
+assert.equal('filterExempt' in hydrated.articles.find((a) => a.id === 'a9'), false);
+
+// All three flags round-trip through one table entry
+await storageMod.saveArticleFlags([
+  { id: 'a9', feedId: 'f9', title: 'Keep 1', read: true, starred: true, filterExempt: true, publishedAt: 2 },
+]);
+assert.equal(memStore.get('articleFlags').a9, 7, 'read|starred|kept');
+const allFlags = (await storageMod.getStorageState()).articles.find((a) => a.id === 'a9');
+assert.deepEqual([allFlags.read, allFlags.starred, allFlags.filterExempt], [true, true, true]);
+await storageMod.saveArticleFlags([{ id: 'a9', feedId: 'f9', title: 'Keep 1', read: false, starred: false, publishedAt: 2 }]);
+assert.equal('a9' in memStore.get('articleFlags'), false, 'cleared flags leave no entry');
+
+// A store written by an older version (flags inside the rows, no table) still hydrates
+memStore.delete('articleFlags');
+memStore.set('articles', [
+  { id: 'legacy1', feedId: 'f9', title: 'Legacy read', read: true, starred: false, publishedAt: 3 },
+  { id: 'legacy2', feedId: 'f9', title: 'Legacy starred', read: false, starred: true, publishedAt: 2 },
+]);
+const legacyState = await storageMod.getStorageState();
+assert.deepEqual(
+  legacyState.articles.map((a) => [a.id, a.read, a.starred]),
+  [['legacy1', true, false], ['legacy2', false, true]],
+  'rows carrying their own flags are still understood'
+);
+assert.equal(memStore.has('articleFlags'), false, 'reading a legacy store does not rewrite it');
+
 // Same unread total -> the badge IPC must be skipped entirely
-await storageMod.updateUnreadBadge(onlyArticles, []);
-assert.equal(badgeWrites, 1, 'unchanged badge text must not be re-pushed');
+badgeWrites = 0;
+await storageMod.updateUnreadBadge((await storageMod.getStorageState()).articles, []);
+assert.equal(badgeWrites, 0, 'unchanged badge text must not be re-pushed');
 
 // Broken rows (missing ids / non-objects) are dropped instead of crashing the UI
 memStore.set('articles', [
@@ -1338,7 +1377,9 @@ assert.deepEqual(userMatches.map((r) => r.id), ['mine']);
 assert.equal(userMatches[0].builtin, false);
 assert.equal(userMatches[0].pattern, 'spam', 'user rules are labelled by their own pattern');
 
-// A stored exemption is normalised on load, and never invented for plain articles
+// A stored exemption is normalised on load, and never invented for plain articles.
+// No flags table here on purpose: this is the shape older versions wrote.
+memStore.delete('articleFlags');
 memStore.set('articles', [
   {
     id: 'ex1', feedId: 'f1', title: 'X', excerpt: '', author: '', link: 'https://x.test/1',
@@ -1643,4 +1684,4 @@ for (const rel of i18nSources) {
 }
 assert.deepEqual(templateProblems, [], 'i18n placeholders must match their call sites');
 
-console.log('ALL TESTS PASSED: parser (item cap, type coercion, stable item ids, Unix epoch dates), HTML discovery, strict XSS sanitizer (quoted ">", slash-separated attributes, class-stripping), bounded excerpts, filter rules + ReDoS guard, reader view derivation (filter/count/change signatures), HTTP charset + byte-ceiling helpers, storage (quota recovery, articles-only writes, badge dedupe, row normalisation, tag-safe body cap, per-write body budget, global budget eviction, usage readout), feed cap, refresh back-off, layout preferences, collapsed-header summary, OPML, i18n, CSS regression (reading-pane containment), localised errors, JS syntax, CSP/i18n/a11y wiring, bilingual README + Chinese release notes, settings wiring, article-width CSS, manifest contract, single-sourced version, build validation, CI runtime, and build stamping verified.');
+console.log('ALL TESTS PASSED: parser (item cap, type coercion, stable item ids, Unix epoch dates), HTML discovery, strict XSS sanitizer (quoted ">", slash-separated attributes, class-stripping), bounded excerpts, filter rules + ReDoS guard, reader view derivation (filter/count/change signatures), HTTP charset + byte-ceiling helpers, storage (quota recovery, flag-only writes + hydration, legacy stores, badge dedupe, row normalisation, tag-safe body cap, per-write body budget, global budget eviction, usage readout), feed cap, refresh back-off, layout preferences, collapsed-header summary, OPML, i18n, CSS regression (reading-pane containment), localised errors, JS syntax, CSP/i18n/a11y wiring, bilingual README + Chinese release notes, settings wiring, article-width CSS, manifest contract, single-sourced version, build validation, CI runtime, and build stamping verified.');

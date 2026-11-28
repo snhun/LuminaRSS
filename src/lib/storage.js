@@ -156,69 +156,106 @@ function normalizeFeeds(raw) {
   return changed ? out : raw;
 }
 
-/**
- * Repair an article record that would otherwise break rendering (a string timestamp
- * makes Intl.format throw, a non-string title leaks "[object Object]" into the list).
- * Healthy records are returned untouched so the WeakMap caches keep working.
+/*
+ * Read/star/kept flags live in their own key (`articleFlags: { [id]: bitfield }`).
+ *
+ * Toggling a flag is by far the most frequent write (every article opened, every star), and
+ * rewriting the whole article array for it cost a JSON serialise of up to tens of thousands
+ * of rows per click. With the flags split out, that write is a small table; the rows only
+ * change when the article list itself does. `articles` therefore stores the immutable half
+ * and every read hydrates the two back together, so nothing else in the code base needs to
+ * know about the split.
  */
-function repairArticle(article) {
-  const needsTitle = typeof article.title !== 'string';
-  const needsExcerpt = typeof article.excerpt !== 'string';
-  const needsAuthor = typeof article.author !== 'string';
-  const needsLink = typeof article.link !== 'string';
-  const publishedAt = Number(article.publishedAt);
-  const needsDate = !Number.isFinite(publishedAt);
-  const needsFlags = typeof article.read !== 'boolean' || typeof article.starred !== 'boolean';
-  // Only touch the exemption when it is present: most articles never carry the key.
-  const needsExempt = article.filterExempt !== undefined && typeof article.filterExempt !== 'boolean';
-  if (!needsTitle && !needsExcerpt && !needsAuthor && !needsLink && !needsDate && !needsFlags && !needsExempt) {
-    return article;
-  }
-  const repaired = {
-    ...article,
-    title: needsTitle ? String(article.title ?? '') : article.title,
-    excerpt: needsExcerpt ? String(article.excerpt ?? '') : article.excerpt,
-    author: needsAuthor ? String(article.author ?? '') : article.author,
-    link: needsLink ? String(article.link ?? '') : article.link,
-    // Unknown timestamps sort last instead of throwing inside Intl.format().
-    publishedAt: needsDate ? 0 : publishedAt,
-    read: Boolean(article.read),
-    starred: Boolean(article.starred),
-  };
-  if (needsExempt) repaired.filterExempt = Boolean(article.filterExempt);
-  return repaired;
+const FLAG_READ = 1;
+const FLAG_STARRED = 2;
+const FLAG_EXEMPT = 4;
+
+function flagsOf(article) {
+  let flags = 0;
+  if (article.read) flags |= FLAG_READ;
+  if (article.starred) flags |= FLAG_STARRED;
+  if (article.filterExempt) flags |= FLAG_EXEMPT;
+  return flags;
 }
 
-function normalizeArticles(raw) {
+/** id -> bitfield, skipping the (majority) untouched rows so the table stays small. */
+function buildFlagsTable(articles) {
+  const table = {};
+  for (const article of articles) {
+    const flags = flagsOf(article);
+    if (flags) table[article.id] = flags;
+  }
+  return table;
+}
+
+/** The stored half of an article: everything that does not change while reading. */
+function toArticleRow(article) {
+  return {
+    id: article.id,
+    feedId: article.feedId,
+    title: article.title,
+    link: article.link,
+    excerpt: article.excerpt,
+    author: article.author,
+    publishedAt: article.publishedAt,
+  };
+}
+
+/**
+ * Rebuild the in-memory article from its row plus its flags. Malformed rows are repaired on
+ * the way (a string timestamp makes Intl.format throw, a non-string title leaks
+ * "[object Object]" into the list).
+ */
+function hydrateArticle(row, flags) {
+  const publishedAt = Number(row.publishedAt);
+  const article = {
+    ...row,
+    title: typeof row.title === 'string' ? row.title : String(row.title ?? ''),
+    excerpt: typeof row.excerpt === 'string' ? row.excerpt : String(row.excerpt ?? ''),
+    author: typeof row.author === 'string' ? row.author : String(row.author ?? ''),
+    link: typeof row.link === 'string' ? row.link : String(row.link ?? ''),
+    // Unknown timestamps sort last instead of throwing inside Intl.format().
+    publishedAt: Number.isFinite(publishedAt) ? publishedAt : 0,
+    read: (flags & FLAG_READ) !== 0,
+    starred: (flags & FLAG_STARRED) !== 0,
+  };
+  // Only carry the key when the article is exempt: most rows never have it, and the filter
+  // engine tests `filterExempt !== undefined` as "present".
+  if (flags & FLAG_EXEMPT) article.filterExempt = true;
+  else delete article.filterExempt;
+  return article;
+}
+
+/**
+ * @param {Array<object>} raw stored rows
+ * @param {object|null|undefined} flagsTable `articleFlags`, absent on stores written by
+ *   versions that kept the flags inside the rows.
+ */
+function normalizeArticles(raw, flagsTable) {
   if (!Array.isArray(raw)) return [];
-  let changed = false;
+  const hasTable = Boolean(flagsTable) && typeof flagsTable === 'object';
   const out = [];
-  for (const article of raw) {
-    if (
-      !article
-      || typeof article !== 'object'
-      || !isNonEmptyString(article.id)
-      || !isNonEmptyString(article.feedId)
-    ) {
-      changed = true;
+  for (const row of raw) {
+    if (!row || typeof row !== 'object' || !isNonEmptyString(row.id) || !isNonEmptyString(row.feedId)) {
       continue;
     }
-    const repaired = repairArticle(article);
-    if (repaired !== article) changed = true;
-    out.push(repaired);
+    const flags = hasTable ? Number(flagsTable[row.id]) || 0 : flagsOf(row);
+    out.push(hydrateArticle(row, flags));
   }
-  return changed ? out : raw;
+  return out;
 }
 
 /**
  * Load lightweight state (feeds, article metadata, settings, filterRules).
  */
 export async function getStorageState() {
-  const data = await extApi.storage.local.get(['feeds', 'articles', 'settings', 'filterRules']);
+  const data = await extApi.storage.local.get([
+    'feeds', 'articles', 'articleFlags', 'settings', 'filterRules',
+  ]);
   const settings = sanitizeSettings(data.settings);
   return {
     feeds: normalizeFeeds(data.feeds),
-    articles: normalizeArticles(data.articles),
+    articles: normalizeArticles(data.articles, data.articleFlags),
     settings,
     filterRules: sanitizeFilterRules(data.filterRules),
   };
@@ -229,9 +266,9 @@ export async function getStorageState() {
  * Used by the read/star hot path, which must not rewrite feeds or article bodies.
  */
 export async function getArticlesOnly() {
-  const data = await extApi.storage.local.get(['articles', 'filterRules']);
+  const data = await extApi.storage.local.get(['articles', 'articleFlags', 'filterRules']);
   return {
-    articles: normalizeArticles(data.articles),
+    articles: normalizeArticles(data.articles, data.articleFlags),
     filterRules: sanitizeFilterRules(data.filterRules),
   };
 }
@@ -321,7 +358,12 @@ function buildPayload(
   bodyLimit = MAX_BODY_CHARS,
   totalBodyBudget = MAX_BODY_CHARS_PER_SAVE
 ) {
-  const payload = { feeds, articles };
+  // Rows and flags are always written together, so they cannot drift apart.
+  const payload = {
+    feeds,
+    articles: articles.map(toArticleRow),
+    articleFlags: buildFlagsTable(articles),
+  };
   if (!newBodies || typeof newBodies !== 'object') return payload;
 
   // Iterating `articles` (newest first) instead of the body map means a tight budget
@@ -342,7 +384,18 @@ function buildPayload(
  * Persist feeds, article metadata, and optional newly fetched body entries (`{ [articleId]: html }`).
  * Serialized and automatically recovers from QuotaExceededError in progressive stages.
  */
-export function saveFeedsAndArticles(feeds, articles, newBodies = null, prune = false, filterRules = null) {
+export function saveFeedsAndArticles(
+  feeds,
+  articles,
+  newBodies = null,
+  prune = false,
+  filterRules = null,
+  options = {}
+) {
+  // `deferMaintenance` is used by a batched refresh: intermediate batches skip the orphan
+  // sweep, the storage budget pass and the badge recompute, and the last batch does them
+  // once over the final state.
+  const deferMaintenance = options.deferMaintenance === true;
   return enqueueStorageWrite(async () => {
     let savedArticles = articles;
     let prunedAlready = false;
@@ -370,10 +423,11 @@ export function saveFeedsAndArticles(feeds, articles, newBodies = null, prune = 
         savedArticles = [...starred, ...unread.slice(0, Math.max(20, Math.floor(unread.length / 2)))]
           .sort((a, b) => (b.publishedAt || 0) - (a.publishedAt || 0));
         await pruneOrphanBodies(savedArticles);
-        await extApi.storage.local.set({ feeds, articles: savedArticles });
+        await extApi.storage.local.set(buildPayload(feeds, savedArticles, null));
       }
     }
 
+    if (deferMaintenance) return savedArticles;
     if (prune && !prunedAlready) {
       await pruneOrphanBodies(savedArticles);
     }
@@ -464,22 +518,23 @@ export async function trimBodyStorage(articles) {
 }
 
 /**
- * Persist only the article array (read/star toggles). Keeps the write payload small and
- * folds the quota-recovery path down to the one key that can actually overflow.
+ * Persist only the read/star/kept flags. This is the hot write (every article opened, every
+ * star), and it must never serialise the article rows: on a large library that array is
+ * megabytes, while this table is a few hundred kilobytes.
  */
-export function saveArticlesOnly(articles, filterRules = null) {
+export function saveArticleFlags(articles, filterRules = null) {
   return enqueueStorageWrite(async () => {
-    let saved = articles;
+    const table = buildFlagsTable(articles);
     try {
-      await extApi.storage.local.set({ articles: saved });
+      await extApi.storage.local.set({ articleFlags: table });
     } catch (err) {
       if (!/quota/i.test(String(err?.message || err))) throw err;
-      saved = saved.filter((a) => !a.read || a.starred);
-      await pruneOrphanBodies(saved);
-      await extApi.storage.local.set({ articles: saved });
+      // Flags themselves are tiny; a quota failure means cached bodies filled the store.
+      await trimBodyStorage(articles);
+      await extApi.storage.local.set({ articleFlags: table });
     }
-    await updateUnreadBadge(saved, filterRules);
-    return saved;
+    await updateUnreadBadge(articles, filterRules);
+    return articles;
   });
 }
 

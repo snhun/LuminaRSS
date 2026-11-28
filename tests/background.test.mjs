@@ -135,6 +135,21 @@ async function waitFor(predicate, timeoutMs = 3000) {
   return false;
 }
 
+/** Stored rows plus the flags table, merged the way the extension reads them back. */
+function readArticles() {
+  const rows = store.get('articles') || [];
+  const flags = store.get('articleFlags') || {};
+  return rows.map((row) => {
+    const bits = Number(flags[row.id]) || 0;
+    return { ...row, read: (bits & 1) !== 0, starred: (bits & 2) !== 0 };
+  });
+}
+
+/** Snapshot of the raw store, with articles hydrated (flags live in their own key). */
+function snapshot() {
+  return { ...Object.fromEntries(store), articles: readArticles() };
+}
+
 const rss = (title, items) => `<?xml version="1.0" encoding="UTF-8"?>
 <rss version="2.0"><channel>
   <title>${title}</title>
@@ -167,7 +182,7 @@ assert.equal(res.feed.idBase, 'https://blog.example/rss', 'the id salt is stored
 assert.equal(res.feed.folder, '科技');
 assert.equal(res.newCount, 2);
 
-let state = Object.fromEntries(store);
+let state = snapshot();
 assert.equal(state.feeds.length, 1);
 assert.equal(state.articles.length, 2);
 assert.ok(store.has(`body:${state.articles[0].id}`), 'the article body is cached under its own key');
@@ -191,7 +206,7 @@ routes.set('https://site.example/feed.xml', feedResponse(rss('Discovered', [twoI
 res = await send({ type: 'ADD_FEED', payload: { url: 'https://site.example/' } });
 assert.equal(res.ok, true, 'an HTML page is resolved to its advertised feed');
 assert.equal(res.feed.url, 'https://site.example/feed.xml');
-state = Object.fromEntries(store);
+state = snapshot();
 assert.equal(state.feeds.length, 2);
 
 // ---------------------------------------------------------------- 4. refresh adds only new items
@@ -199,7 +214,7 @@ routes.set('https://blog.example/rss', feedResponse(rss('Blog', threeItems)));
 res = await send({ type: 'REFRESH_FEEDS' });
 assert.equal(res.ok, true);
 assert.equal(res.newCount, 1, 'only the new item is counted');
-state = Object.fromEntries(store);
+state = snapshot();
 assert.equal(state.articles.length, 4, 'two for the blog feed, one discovered, one new');
 
 // Read/star flags survive the merge
@@ -207,7 +222,7 @@ const blogFeed = state.feeds.find((f) => f.url === 'https://blog.example/rss');
 const one = state.articles.find((a) => a.title === 'One');
 await send({ type: 'SET_ARTICLE_FLAGS', articleId: one.id, read: true, starred: true });
 await send({ type: 'REFRESH_FEEDS', feedId: blogFeed.id });
-state = Object.fromEntries(store);
+state = snapshot();
 const oneAfter = state.articles.find((a) => a.id === one.id);
 assert.equal(oneAfter.read, true, 'a refresh keeps the read flag');
 assert.equal(oneAfter.starred, true, 'a refresh keeps the star');
@@ -222,7 +237,7 @@ assert.equal(res.newCount, 0);
 assert.equal(storageWrites, writesBefore, 'a not-modified response must not rewrite the store');
 
 // ---------------------------------------------------------------- 6. redirect adoption keeps ids
-const blogIdsBefore = Object.fromEntries(store).articles
+const blogIdsBefore = snapshot().articles
   .filter((a) => a.feedId === blogFeed.id)
   .map((a) => a.id)
   .sort();
@@ -231,7 +246,7 @@ routes.set('https://moved.example/rss', feedResponse(rss('Blog', threeItems)));
 res = await send({ type: 'REFRESH_FEEDS', feedId: blogFeed.id });
 assert.equal(res.ok, true);
 assert.equal(res.newCount, 0, 'a redirect must not look like brand new articles');
-state = Object.fromEntries(store);
+state = snapshot();
 const movedFeed = state.feeds.find((f) => f.id === blogFeed.id);
 assert.equal(movedFeed.url, 'https://moved.example/rss', 'the feed adopts the canonical URL');
 assert.equal(movedFeed.idBase, 'https://blog.example/rss', 'the id salt never moves');
@@ -248,7 +263,7 @@ res = await send({ type: 'REFRESH_FEEDS', feedId: blogFeed.id });
 assert.equal(res.ok, true, 'a failing feed does not fail the whole refresh');
 assert.equal(res.errors.length, 1);
 assert.match(res.errors[0].error, /HTTP 500/);
-state = Object.fromEntries(store);
+state = snapshot();
 const failedFeed = state.feeds.find((f) => f.id === blogFeed.id);
 assert.equal(failedFeed.failCount, 1);
 assert.equal(failedFeed.lastError, 'HTTP 500');
@@ -258,7 +273,7 @@ assert.ok(failedFeed.lastFetched > 0);
 routes.set('https://moved.example/rss', feedResponse(rss('Blog', threeItems)));
 res = await send({ type: 'REFRESH_FEEDS', feedId: blogFeed.id });
 assert.equal(res.errors.length, 0);
-state = Object.fromEntries(store);
+state = snapshot();
 assert.equal(state.feeds.find((f) => f.id === blogFeed.id).lastError, '');
 assert.equal(state.feeds.find((f) => f.id === blogFeed.id).failCount, 0);
 
@@ -277,7 +292,7 @@ await waitFor(() => Object.fromEntries(store).feeds
 assert.equal(res.ok, true);
 assert.equal(res.added, 2, 'only new, valid URLs are imported');
 assert.equal(res.limitSkipped, 0);
-state = Object.fromEntries(store);
+state = snapshot();
 assert.equal(state.feeds.length, 4);
 
 // ---------------------------------------------------------------- 9. read + delete semantics
@@ -286,12 +301,12 @@ const starredId = blogArticles.find((a) => a.starred).id;
 const removableIds = blogArticles.filter((a) => !a.starred).map((a) => a.id);
 res = await send({ type: 'MARK_ARTICLES_READ', articleIds: removableIds.slice(0, 1) });
 assert.equal(res.changed, 1);
-state = Object.fromEntries(store);
+state = snapshot();
 assert.equal(state.articles.find((a) => a.id === removableIds[0]).read, true);
 
 res = await send({ type: 'DELETE_FEED', feedId: blogFeed.id });
 assert.equal(res.deleted, true);
-state = Object.fromEntries(store);
+state = snapshot();
 assert.equal(state.feeds.some((f) => f.id === blogFeed.id), false);
 assert.ok(state.articles.some((a) => a.id === starredId), 'starred articles survive unsubscribing');
 assert.equal(state.articles.some((a) => a.feedId === blogFeed.id && !a.starred), false,
@@ -329,7 +344,7 @@ const aItem = { ...twoItems[0], title: 'A one', guid: 'a1', link: 'https://a.exa
 routes.set('https://a.example/rss', feedResponse(rss('A feed', [aItem, twoItems[1]])));
 res = await send({ type: 'REFRESH_FEEDS' });
 assert.equal(res.errors.length, 0);
-state = Object.fromEntries(store);
+state = snapshot();
 const aFeed = state.feeds.find((f) => /^https:\/\/a\.example/.test(f.url));
 const aOne = state.articles.find((art) => art.feedId === aFeed.id && art.title === 'A one');
 assert.ok(aOne, 'the item is stored');
@@ -341,7 +356,7 @@ routes.set('https://a.example/rss', feedResponse(
 ));
 res = await send({ type: 'REFRESH_FEEDS', feedId: aFeed.id });
 assert.equal(res.newCount, 0, 'an edit is not a new article');
-state = Object.fromEntries(store);
+state = snapshot();
 assert.ok(state.articles.some((art) => art.id === aOne.id), 'the article keeps its id');
 assert.match(store.get(`body:${aOne.id}`) || '', /rewritten/, 'a changed body is re-cached');
 
@@ -364,7 +379,7 @@ const bigFeedId = res.feed.id;
 routes.set('https://big.example/rss', feedResponse(rss('Big', bigItems)));
 res = await send({ type: 'REFRESH_FEEDS', feedId: bigFeedId });
 assert.equal(res.newCount, 20, 'only the newly appeared items count as new');
-state = Object.fromEntries(store);
+state = snapshot();
 const bigArticles = state.articles.filter((a) => a.feedId === bigFeedId);
 assert.equal(bigArticles.length, 20, 'retention keeps maxArticlesPerFeed');
 assert.deepEqual(
@@ -377,11 +392,53 @@ for (const art of bigArticles) {
   assert.match(store.get(`body:${art.id}`) || '', /Big \d+ body/, `${art.title} keeps its body`);
 }
 
+// The 20 items retention threw away are still published by the feed. Re-fetching must not
+// report them as news (and must not notify about them) on every single refresh.
+res = await send({ type: 'REFRESH_FEEDS', feedId: bigFeedId });
+assert.equal(res.newCount, 0, 'trimmed overflow is not re-announced as new');
+assert.equal(res.errors.length, 0);
+
 // ---------------------------------------------------------------- 15. bootstrap is idempotent
 emit(listeners.installed);
 emit(listeners.startup);
 await new Promise((r) => setTimeout(r, 20));
-state = Object.fromEntries(store);
+state = snapshot();
 assert.equal(state.settings.refreshInterval, 30, 'bootstrap normalises settings without resetting them');
+
+// ---------------------------------------------------------------- 16. a long list refreshes in bounded batches
+const bulkUrls = Array.from({ length: 51 }, (_v, i) => `https://bulk${i}.example/rss`);
+for (const [i, url] of bulkUrls.entries()) {
+  routes.set(url, feedResponse(rss(`Bulk feed ${i}`, [
+    { ...twoItems[0], title: `Bulk ${i} one`, guid: `bulk-${i}-1`, link: `https://bulk${i}.example/1` },
+  ])));
+}
+res = await send({ type: 'IMPORT_FEEDS', entries: bulkUrls.map((url, i) => ({ url, title: `Bulk ${i}` })) });
+assert.equal(res.added, 51, 'the import accepts the whole list');
+await waitFor(() => snapshot().feeds
+  .filter((f) => f.url.includes('bulk'))
+  .every((f) => f.lastFetched > 0));
+
+// One more item per feed: the refresh has to walk all 51 across two batches (50 + 1).
+for (const [i, url] of bulkUrls.entries()) {
+  routes.set(url, feedResponse(rss(`Bulk feed ${i}`, [
+    { ...twoItems[0], title: `Bulk ${i} two`, guid: `bulk-${i}-2`, link: `https://bulk${i}.example/2` },
+    { ...twoItems[0], title: `Bulk ${i} one`, guid: `bulk-${i}-1`, link: `https://bulk${i}.example/1` },
+  ])));
+}
+const writesBeforeBulk = storageWrites;
+res = await send({ type: 'REFRESH_FEEDS' });
+assert.equal(res.errors.length, 0);
+assert.equal(res.skipped, 0, 'every due feed is visited across the batches');
+assert.equal(res.newCount, 51, 'all 51 feeds contributed through both batches');
+assert.ok(
+  storageWrites - writesBeforeBulk >= 2,
+  `the batch boundary must commit more than once (wrote ${storageWrites - writesBeforeBulk}×)`
+);
+state = snapshot();
+const bulkFeedIds = new Set(state.feeds.filter((f) => f.url.includes('bulk')).map((f) => f.id));
+assert.equal(bulkFeedIds.size, 51);
+assert.equal(state.articles.filter((a) => bulkFeedIds.has(a.feedId)).length, 102, '51 feeds × 2 articles');
+const unreadTotal = state.articles.filter((a) => !a.read).length;
+assert.equal(badge.text, unreadTotal > 999 ? '999+' : String(unreadTotal), 'the badge is recomputed once at the end');
 
 console.log(`BACKGROUND TEST PASSED: subscribe, dedupe, HTML discovery, incremental refresh, 304 fast path, redirect id stability, failure bookkeeping, import, read/delete semantics, alarm settings and background notification (${fetchCount} fetches).`);

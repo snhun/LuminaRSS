@@ -16,7 +16,12 @@ import { decodeResponseBytes, readResponseWithLimit, MAX_FEED_BYTES } from './li
 import { cooldownMsFor, selectFeedsForRefresh } from './lib/schedule.js';
 import { makeExcerpt } from './lib/sanitizer.js';
 import { setLanguage, t } from './lib/i18n.js';
-import { compileFilterRules, applyIngestionRules, sanitizeFilterRules } from './lib/filters.js';
+import {
+  compileFilterRules,
+  applyIngestionRules,
+  sanitizeFilterRules,
+  isArticleHidden,
+} from './lib/filters.js';
 import {
   MAX_FEEDS,
   sanitizeSettings,
@@ -27,7 +32,7 @@ import {
   saveFilterRules,
   saveFeedsOnly,
   saveFeedsAndArticles,
-  saveArticlesOnly,
+  saveArticleFlags,
   trimBodyStorage,
   updateUnreadBadge,
   makeFeedId,
@@ -49,6 +54,10 @@ const STALE_STAMP_MS = 10 * 60 * 1000;
 // is always kept), so a 300-feed first sync must not pin hundreds of megabytes of HTML in
 // the worker before the write-side budget gets a chance to trim them.
 const MAX_REFRESH_BODY_CHARS = 8_000_000;
+// A refresh fetches and merges in slices of this size, so peak memory stays proportional to
+// one slice instead of to the whole subscription list.
+const REFRESH_BATCH_FEEDS = 50;
+const REFRESH_BATCH_BYTES = 32 * 1024 * 1024;
 // MV3 workers are stopped after ~30s without extension-API activity; a long refresh must
 // keep touching the runtime so a 300-feed run can finish instead of dying half-way.
 const KEEPALIVE_INTERVAL_MS = 20_000;
@@ -212,6 +221,7 @@ async function fetchAndParseFeed(feed, useConditionalHeaders = true, bodyLimit =
     return {
       notModified: true,
       finalUrl,
+      bytes: 0,
       etag: res.etag,
       lastModified: res.lastModified,
     };
@@ -224,6 +234,8 @@ async function fetchAndParseFeed(feed, useConditionalHeaders = true, bodyLimit =
     notModified: false,
     finalUrl,
     parsed,
+    // Used by the batched refresh to stop filling a slice once it is big enough.
+    bytes: res.text.length,
     etag: res.etag,
     lastModified: res.lastModified,
   };
@@ -364,51 +376,49 @@ function runRefreshFeeds(targetFeedId = null, isBackground = false) {
   return refreshFeedsJob(targetFeedId, isBackground).finally(stopKeepAlive);
 }
 
-async function refreshFeedsJob(targetFeedId = null, isBackground = false) {
-  const initialState = await getStorageState();
-  setLanguage(initialState.settings.lang);
-
-  // Stalest first, minus feeds that are backing off after repeated failures.
-  const { due: targetFeeds, cooling } = selectFeedsForRefresh(initialState.feeds, {
-    targetFeedId,
-    cooldownMs: cooldownMsFor(initialState.settings.refreshInterval),
-  });
-
-  if (targetFeeds.length === 0) {
-    return { newCount: 0, errors: [], skipped: 0, cooling };
-  }
-
-  const articleCountByFeed = new Map();
-  for (const a of initialState.articles) {
-    articleCountByFeed.set(a.feedId, (articleCountByFeed.get(a.feedId) || 0) + 1);
-  }
-
-  // Network fetching runs outside the storage write lock so UI actions remain responsive
-  const fetchResults = new Map();
-  const errors = [];
-  const deadline = Date.now() + MAX_REFRESH_MS;
-  let cursor = 0;
-
-  const bodyLimit = Number(initialState.settings.maxArticlesPerFeed) || 80;
-  const workerCount = Math.min(MAX_CONCURRENCY, targetFeeds.length);
+/**
+ * Fetch one bounded slice of the queue.
+ *
+ * The slice ends when it holds `REFRESH_BATCH_FEEDS` feeds or `REFRESH_BATCH_BYTES` of feed
+ * text, so the parsed payload (and the bodies kept for the merge) never grows with the size
+ * of the whole subscription list.
+ */
+async function fetchFeedBatch(feeds, start, { deadline, bodyLimit, articleCountByFeed, errors }) {
+  const results = new Map();
+  let bytes = 0;
+  let cursor = start;
+  const workerCount = Math.min(MAX_CONCURRENCY, feeds.length - start);
   const workers = Array.from({ length: workerCount }, async () => {
-    while (cursor < targetFeeds.length) {
-      if (fetchResults.size > 0 && Date.now() > deadline) break;
-      const feed = targetFeeds[cursor++];
+    while (cursor < feeds.length) {
+      if (results.size > 0 && Date.now() > deadline) break;
+      if (results.size >= REFRESH_BATCH_FEEDS) break;
+      if (bytes >= REFRESH_BATCH_BYTES) break;
+      const feed = feeds[cursor++];
       const hasExisting = (articleCountByFeed.get(feed.id) || 0) > 0;
       try {
         const result = await fetchAndParseFeed(feed, hasExisting, bodyLimit);
-        fetchResults.set(feed.id, { ok: true, ...result });
+        results.set(feed.id, { ok: true, ...result });
+        bytes += result.bytes || 0;
       } catch (err) {
         const msg = err?.name === 'AbortError' ? 'Timeout' : (err?.message || 'Network error');
-        fetchResults.set(feed.id, { ok: false, error: msg });
+        results.set(feed.id, { ok: false, error: msg });
         errors.push({ feedId: feed.id, title: feed.title, error: msg });
       }
     }
   });
   await Promise.all(workers);
+  return { results, nextIndex: cursor };
+}
 
-  const { totalNew, notifyCount, shouldNotify } = await enqueueStateMutation(async () => {
+/**
+ * Merge one batch of fetch results into the store.
+ *
+ * Feeds without a result are carried over untouched, so a batch only rewrites the feeds it
+ * actually fetched. `final` (the last batch of the run) is the one that pays for the orphan
+ * sweep, the storage-budget pass and the badge recompute instead of every batch doing it.
+ */
+function mergeFeedResults(fetchResults, { final = true } = {}) {
+  return enqueueStateMutation(async () => {
     const freshState = await getStorageState();
     const maxPerFeed = freshState.settings.maxArticlesPerFeed || 80;
     const compiledRules = compileFilterRules(freshState.filterRules, freshState.settings);
@@ -511,6 +521,8 @@ async function refreshFeedsJob(targetFeedId = null, isBackground = false) {
       const existingById = new Map(existingForFeed.map((a) => [a.id, a]));
       const seenIds = new Set();
       const mergedForFeed = [];
+      // Items that are new to us this round; they only count once retention keeps them.
+      const newIds = new Set();
       // Held per feed and released below, so a huge feed cannot keep its whole payload
       // alive for the rest of the run.
       const pendingBodies = {};
@@ -545,7 +557,7 @@ async function refreshFeedsJob(targetFeedId = null, isBackground = false) {
             author: nextAuthor,
           });
         } else {
-          newCount += 1;
+          newIds.add(item.id);
           articlesMutated = true;
           if (item.content) pendingBodies[item.id] = item.content;
           const nextArt = {
@@ -559,10 +571,7 @@ async function refreshFeedsJob(targetFeedId = null, isBackground = false) {
             read: false,
             starred: false,
           };
-          const outcome = applyIngestionRules(nextArt, compiledRules);
-          if (!nextArt.read && !outcome.hidden) {
-            visibleNewCount += 1;
-          }
+          applyIngestionRules(nextArt, compiledRules);
           mergedForFeed.push(nextArt);
         }
       }
@@ -586,7 +595,8 @@ async function refreshFeedsJob(targetFeedId = null, isBackground = false) {
 
       // Only bodies of articles that survive retention are worth carrying: merging first and
       // filtering afterwards used to pull in every item the feed ever returned.
-      const retainedIds = new Set([...starred, ...nonStarred].map((a) => a.id));
+      const retained = [...starred, ...nonStarred];
+      const retainedIds = new Set(retained.map((a) => a.id));
       for (const art of mergedForFeed) {
         if (bodyChars >= MAX_REFRESH_BODY_CHARS) break;
         const html = pendingBodies[art.id];
@@ -595,7 +605,16 @@ async function refreshFeedsJob(targetFeedId = null, isBackground = false) {
         bodyChars += html.length;
       }
 
-      finalArticles.push(...starred, ...nonStarred);
+      // Count "new" only for articles that are actually kept. A feed publishing more items
+      // than `maxArticlesPerFeed` would otherwise report the same overflow as new on every
+      // single refresh, and announce it in a notification that adds nothing.
+      for (const art of retained) {
+        if (!newIds.has(art.id)) continue;
+        newCount += 1;
+        if (!art.read && !isArticleHidden(art, compiledRules)) visibleNewCount += 1;
+      }
+
+      finalArticles.push(...retained);
     }
 
     const activeFeedIds = new Set(finalFeeds.map((f) => f.id));
@@ -607,19 +626,75 @@ async function refreshFeedsJob(targetFeedId = null, isBackground = false) {
 
     if (articlesMutated) {
       finalArticles.sort((a, b) => (b.publishedAt || 0) - (a.publishedAt || 0));
-      await saveFeedsAndArticles(finalFeeds, finalArticles, candidateBodies, true, freshState.filterRules);
+      await saveFeedsAndArticles(
+        finalFeeds,
+        finalArticles,
+        candidateBodies,
+        final,
+        freshState.filterRules,
+        { deferMaintenance: !final }
+      );
     } else if (feedsMutated) {
       await saveFeedsOnly(finalFeeds);
     }
 
-    return {
-      totalNew: newCount,
-      notifyCount: visibleNewCount,
-      shouldNotify: isBackground && visibleNewCount > 0 && freshState.settings.notifyNew,
-    };
+    return { totalNew: newCount, visibleNewCount };
+  });
+}
+
+async function refreshFeedsJob(targetFeedId = null, isBackground = false) {
+  const initialState = await getStorageState();
+  setLanguage(initialState.settings.lang);
+
+  // Stalest first, minus feeds that are backing off after repeated failures.
+  const { due: targetFeeds, cooling } = selectFeedsForRefresh(initialState.feeds, {
+    targetFeedId,
+    cooldownMs: cooldownMsFor(initialState.settings.refreshInterval),
   });
 
-  if (shouldNotify) {
+  if (targetFeeds.length === 0) {
+    return { newCount: 0, errors: [], skipped: 0, cooling };
+  }
+
+  const articleCountByFeed = new Map();
+  for (const a of initialState.articles) {
+    articleCountByFeed.set(a.feedId, (articleCountByFeed.get(a.feedId) || 0) + 1);
+  }
+
+  const errors = [];
+  const deadline = Date.now() + MAX_REFRESH_MS;
+  const bodyLimit = Number(initialState.settings.maxArticlesPerFeed) || 80;
+  const context = { deadline, bodyLimit, articleCountByFeed, errors };
+
+  let cursor = 0;
+  let processed = 0;
+  let totalNew = 0;
+  let notifyCount = 0;
+  let batchCount = 0;
+
+  // Fetch and merge in bounded batches: each batch's parsed payload (bodies included) is
+  // released as soon as it is written, instead of every feed's payload being held until the
+  // whole run finishes. A run cut short keeps the batches it already committed.
+  while (cursor < targetFeeds.length) {
+    if (processed > 0 && Date.now() > deadline) break;
+    const { results, nextIndex } = await fetchFeedBatch(targetFeeds, cursor, context);
+    if (results.size === 0) break;
+    cursor = nextIndex;
+    processed += results.size;
+    batchCount += 1;
+    const final = cursor >= targetFeeds.length;
+    const merged = await mergeFeedResults(results, { final });
+    totalNew += merged.totalNew;
+    notifyCount += merged.visibleNewCount;
+  }
+
+  if (batchCount > 1) {
+    // Intermediate batches defer the badge, and a final batch with nothing to write would
+    // not refresh it either: recompute once from the settled state.
+    await updateUnreadBadge().catch(() => {});
+  }
+
+  if (isBackground && notifyCount > 0 && initialState.settings.notifyNew) {
     try {
       // A stable id replaces the previous banner instead of stacking one per refresh.
       await extApi.notifications.create(NOTIFICATION_ID, {
@@ -636,7 +711,7 @@ async function refreshFeedsJob(targetFeedId = null, isBackground = false) {
   return {
     newCount: totalNew,
     errors,
-    skipped: targetFeeds.length - fetchResults.size,
+    skipped: targetFeeds.length - processed,
     cooling,
   };
 }
@@ -730,7 +805,7 @@ function setArticleFlags({ articleId, read, starred, filterExempt }) {
       changed = true;
     }
     if (changed) {
-      await saveArticlesOnly(articles, filterRules);
+      await saveArticleFlags(articles, filterRules);
     }
     return { changed };
   });
@@ -749,7 +824,7 @@ function markArticlesRead(articleIds) {
       }
     }
     if (changed > 0) {
-      await saveArticlesOnly(articles, filterRules);
+      await saveArticleFlags(articles, filterRules);
     }
     return { changed };
   });
@@ -826,7 +901,7 @@ function updateFilterRules({ rules, applyToExisting = false }) {
     }
 
     if (articlesChanged) {
-      await saveArticlesOnly(articles, nextRules);
+      await saveArticleFlags(articles, nextRules);
     } else {
       await updateUnreadBadge(articles, nextRules);
     }
@@ -850,7 +925,7 @@ function applyBuiltinRulesToExisting(settings) {
     }
 
     if (articlesChanged) {
-      await saveArticlesOnly(articles, filterRules);
+      await saveArticleFlags(articles, filterRules);
     } else {
       await updateUnreadBadge(articles, filterRules);
     }
