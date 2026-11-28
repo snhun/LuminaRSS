@@ -28,7 +28,11 @@ import {
   describeFeedError,
 } from '../src/lib/i18n.js';
 import {
+  BUILTIN_FILTER_RULES,
   sanitizeFilterRules,
+  sanitizeBuiltinRuleState,
+  getBuiltinFilterRules,
+  resolveFilterRules,
   compileFilterRules,
   isArticleHidden,
   isArticleHighlighted,
@@ -929,6 +933,8 @@ assert.deepEqual(storageMod.sanitizeSettings({}), {
   clickAction: 'popup',
   listCollapsed: true,
   showFavicons: true,
+  builtinFilters: true,
+  builtinRuleState: {},
   columnWidths: { sidebar: 260, list: 340 },
   refreshInterval: 30,
   notifyNew: false,
@@ -1105,6 +1111,97 @@ assert.ok(
   'a fixed cap makes narrow/medium/wide identical on wide screens (observed as "nothing changes")'
 );
 assert.match(layoutCss, /\.narrow-sidebar\s+\.add-feed-btn/, 'the add-feed button collapses on a narrow sidebar');
+
+// 39. Built-in rule pack: conservative patterns, one master switch, per-rule overrides
+const builtinIds = BUILTIN_FILTER_RULES.map((r) => r.id);
+assert.equal(new Set(builtinIds).size, builtinIds.length, 'built-in rule ids must be unique');
+assert.ok(
+  BUILTIN_FILTER_RULES.every((r) => r.field === 'title'),
+  'built-ins must match the title only: an excerpt that merely mentions 广告 must not hide a post'
+);
+for (const rule of BUILTIN_FILTER_RULES) {
+  assert.ok(t(rule.nameKey) && t(rule.nameKey) !== rule.nameKey, `${rule.id} needs a localised name`);
+  assert.ok(rule.pattern.startsWith('/') && rule.pattern.endsWith('/i'), `${rule.id} must be a case-insensitive regex`);
+}
+
+const hidesTitle = (title, settings) => isArticleHidden(
+  { id: title, feedId: 'f1', title, excerpt: '', author: '' },
+  compileFilterRules([], settings)
+);
+
+// Defaults: ads and promos out of the way, ordinary headlines untouched
+assert.equal(hidesTitle('【广告】三招提升效率', {}), true);
+assert.equal(hidesTitle('Sponsored: build faster', {}), true);
+assert.equal(hidesTitle('限时优惠：全场五折', {}), true);
+assert.equal(hidesTitle('互联网广告的衰落', {}), false, 'a headline *about* advertising is not an ad');
+assert.equal(hidesTitle('How sponsored content changed media', {}), false);
+assert.equal(hidesTitle('Rust 1.90 发布', {}), false);
+
+// Master switch
+assert.equal(hidesTitle('【广告】三招提升效率', { builtinFilters: false }), false);
+assert.equal(compileFilterRules([], { builtinFilters: false }).all.length, 0, 'master off compiles nothing');
+assert.equal(compileFilterRules([], {}).all.length, 2, 'two built-ins are on by default');
+
+// Per-rule overrides only affect their own rule
+assert.equal(hidesTitle('【广告】三招提升效率', { builtinRuleState: { builtinAd: false } }), false);
+assert.equal(hidesTitle('限时优惠：全场五折', { builtinRuleState: { builtinAd: false } }), true);
+
+// The digest rule is opt-in and only marks read (nothing disappears)
+const digestArticle = () => ({
+  id: 'd1', feedId: 'f1', title: '每周回顾 #12', excerpt: '', author: '', read: false, starred: false,
+});
+assert.equal(applyIngestionRules(digestArticle(), compileFilterRules([], {})).readChanged, false);
+assert.equal(hidesTitle('每周回顾 #12', {}), false);
+const digestOn = digestArticle();
+assert.equal(
+  applyIngestionRules(digestOn, compileFilterRules([], { builtinRuleState: { builtinDigest: true } })).readChanged,
+  true
+);
+
+// Stored overrides are narrowed to known ids with boolean values
+assert.deepEqual(
+  sanitizeBuiltinRuleState({ builtinAd: false, builtinPromo: true, nope: false, builtinJobs: 'yes' }),
+  { builtinAd: false, builtinPromo: true }
+);
+assert.deepEqual(sanitizeBuiltinRuleState(null), {});
+assert.deepEqual(
+  storageMod.sanitizeSettings({ builtinRuleState: { builtinAd: false, nope: 1 } }).builtinRuleState,
+  { builtinAd: false }
+);
+assert.equal(storageMod.sanitizeSettings({ builtinFilters: 'nope' }).builtinFilters, true, 'only an explicit false disables it');
+assert.deepEqual(getBuiltinFilterRules({ builtinFilters: false }).map((r) => r.enabled), [false, false, false, false]);
+
+// User rules keep working next to the pack, and the pack comes first
+const mixedRules = compileFilterRules(
+  [{ id: 'u1', pattern: 'spam', field: 'title', action: 'hide', enabled: true }],
+  {}
+);
+assert.equal(isArticleHidden({ id: 'x1', feedId: 'f1', title: 'spam 一周精选', excerpt: '', author: '' }, mixedRules), true);
+assert.equal(resolveFilterRules([{ id: 'u1' }], { builtinFilters: false }).length, 1);
+assert.equal(resolveFilterRules([{ id: 'u1' }], {}).length, 3);
+
+// A partial settings save must not wipe the overrides saved before it
+await storageMod.saveSettings({ builtinRuleState: { builtinAd: false, builtinDigest: true } });
+const afterBuiltinSave = await storageMod.saveSettings({ builtinFilters: false });
+assert.deepEqual(afterBuiltinSave.builtinRuleState, { builtinAd: false, builtinDigest: true });
+assert.equal(afterBuiltinSave.builtinFilters, false);
+await storageMod.saveSettings({ builtinFilters: true });
+
+// Every compile call site must pass settings, or the badge and the list disagree silently
+for (const file of ['src/reader.js', 'src/popup.js', 'src/background.js', 'src/lib/storage.js']) {
+  const source = fs.readFileSync(path.join(ROOT, file), 'utf8');
+  for (const line of source.split('\n')) {
+    if (!line.includes('compileFilterRules(')) continue;
+    if (line.includes('compileFilterRules([])')) continue; // pre-state placeholder before the first load
+    assert.match(
+      line,
+      /compileFilterRules\([^)]*,/,
+      `${file}: compileFilterRules() must receive settings → ${line.trim()}`
+    );
+  }
+}
+
+
 assert.ok(
   !/\.narrow-sidebar\s+\.brand-title\s*\{[^}]*display:\s*none/.test(layoutCss),
   'the wordmark must stay visible at the minimum sidebar width'

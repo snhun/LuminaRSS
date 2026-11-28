@@ -14,6 +14,51 @@ const MAX_REGEX_INPUT_LEN = 1200;
 // Reject nested quantifiers such as (a+)+, (.*)*, ([a-z]+){2,} to prevent ReDoS
 const NESTED_QUANTIFIER_RE = /\([^()]*[+*][^()]*\)\s*[+*{]|\([^()]*\{\d+,\d*\}[^()]*\)\s*[+*{]/;
 
+/**
+ * Built-in rule pack. These live in code instead of storage so a pack update reaches
+ * existing installs without re-seeding, and they cannot be deleted by accident.
+ * Every rule matches the title only: an excerpt that merely mentions "广告" or
+ * "sponsored" (a post *about* advertising) must not disappear.
+ * `settings.builtinFilters` is the master switch; `settings.builtinRuleState`
+ * holds per-rule overrides (`{ builtinAd: false }`).
+ */
+export const BUILTIN_FILTER_RULES = Object.freeze([
+  {
+    id: 'builtinAd',
+    nameKey: 'builtinRuleAd',
+    field: 'title',
+    action: 'hide',
+    defaultEnabled: true,
+    // English matches the disclosure *marker* ("Sponsored: …", "[Sponsored]", "paid post"),
+    // so a headline like "How sponsored content changed media" survives.
+    pattern: '/【广告】|\\[广告\\]|（广告）|\\(广告\\)|赞助内容|软文推广|商业推广|\\[sponsored\\]|\\bsponsored\\s*(?:post|content|article)?\\s*[:：|｜–—-]|\\bpaid post\\b|\\badvertorial\\b/i',
+  },
+  {
+    id: 'builtinPromo',
+    nameKey: 'builtinRulePromo',
+    field: 'title',
+    action: 'hide',
+    defaultEnabled: true,
+    pattern: '/限时优惠|优惠券|折扣码|领券|满减|秒杀|拼团|抽奖|开奖公告|中奖名单|\\bcoupon code\\b|\\bdiscount code\\b|\\bgiveaway\\b/i',
+  },
+  {
+    id: 'builtinDigest',
+    nameKey: 'builtinRuleDigest',
+    field: 'title',
+    action: 'markRead',
+    defaultEnabled: false,
+    pattern: '/每周回顾|本周回顾|一周回顾|每周简报|weekly roundup|week in review|newsletter\\s*#?\\s*\\d+/i',
+  },
+  {
+    id: 'builtinJobs',
+    nameKey: 'builtinRuleJobs',
+    field: 'title',
+    action: 'hide',
+    defaultEnabled: false,
+    pattern: '/招聘|诚聘|内推|征稿|\\bwe\'?re hiring\\b|\\bnow hiring\\b/i',
+  },
+]);
+
 const lowerFieldCache = new WeakMap();
 // Hidden verdict per article for one compiled rule set. `compileFilterRules()` returns a
 // fresh object per state reload, so the identity check invalidates automatically while
@@ -82,6 +127,48 @@ export function sanitizeFilterRules(rawRules) {
 }
 
 /**
+ * Keep only known built-in rule ids with boolean values, so a corrupt or stale
+ * override map cannot resurrect a rule that no longer ships.
+ */
+export function sanitizeBuiltinRuleState(raw) {
+  const out = {};
+  if (!raw || typeof raw !== 'object') return out;
+  for (const rule of BUILTIN_FILTER_RULES) {
+    const value = raw[rule.id];
+    if (typeof value === 'boolean') out[rule.id] = value;
+  }
+  return out;
+}
+
+/**
+ * The built-in pack with its `enabled` flag resolved from settings.
+ * The master switch wins over every per-rule override.
+ */
+export function getBuiltinFilterRules(settings) {
+  const masterOn = !settings || settings.builtinFilters !== false;
+  const overrides = settings && settings.builtinRuleState && typeof settings.builtinRuleState === 'object'
+    ? settings.builtinRuleState
+    : {};
+  return BUILTIN_FILTER_RULES.map((rule) => ({
+    id: rule.id,
+    pattern: rule.pattern,
+    field: rule.field,
+    feedId: '',
+    action: rule.action,
+    nameKey: rule.nameKey,
+    builtin: true,
+    enabled: masterOn && (typeof overrides[rule.id] === 'boolean' ? overrides[rule.id] : rule.defaultEnabled),
+  }));
+}
+
+/** Active built-in rules followed by the user's own rules. */
+export function resolveFilterRules(userRules, settings) {
+  const users = Array.isArray(userRules) ? userRules : [];
+  const builtins = getBuiltinFilterRules(settings).filter((rule) => rule.enabled);
+  return builtins.length === 0 ? users : [...builtins, ...users];
+}
+
+/**
  * Parse a pattern string into a fast matcher descriptor.
  * Supports `/pattern/flags` syntax (with ReDoS & invalid-syntax fallback to literal substring)
  * or plain case-insensitive substring matching.
@@ -112,11 +199,13 @@ function compilePattern(pattern) {
 
 /**
  * Pre-compile enabled filter rules into fast matchers grouped by action.
+ * Pass `settings` to prepend the built-in pack; omitting it compiles user rules only.
  */
-export function compileFilterRules(rules) {
+export function compileFilterRules(rules, settings = null) {
+  const source = settings ? resolveFilterRules(rules, settings) : rules;
   const compiled = [];
-  if (Array.isArray(rules)) {
-    for (const r of rules) {
+  if (Array.isArray(source)) {
+    for (const r of source) {
       if (!r || r.enabled === false) continue;
       const matcher = compilePattern(r.pattern);
       if (!matcher) continue;

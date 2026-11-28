@@ -22,6 +22,7 @@ import {
   sanitizeSettings,
   getStorageState,
   getArticlesOnly,
+  getSettings,
   saveSettings,
   saveFilterRules,
   saveFeedsOnly,
@@ -230,7 +231,7 @@ async function addFeed({ url, title, folder }) {
     };
 
     const maxPerFeed = freshState.settings.maxArticlesPerFeed || 80;
-    const compiledRules = compileFilterRules(freshState.filterRules);
+    const compiledRules = compileFilterRules(freshState.filterRules, freshState.settings);
     const seenIds = new Set();
     const dedupedItems = [];
     for (const item of parsed.items) {
@@ -314,7 +315,7 @@ async function runRefreshFeeds(targetFeedId = null, isBackground = false) {
   const { totalNew, notifyCount, shouldNotify } = await enqueueStateMutation(async () => {
     const freshState = await getStorageState();
     const maxPerFeed = freshState.settings.maxArticlesPerFeed || 80;
-    const compiledRules = compileFilterRules(freshState.filterRules);
+    const compiledRules = compileFilterRules(freshState.filterRules, freshState.settings);
     const freshArticlesByFeed = new Map();
 
     for (const art of freshState.articles) {
@@ -659,7 +660,7 @@ function updateFilterRules({ rules, applyToExisting = false }) {
     let articlesChanged = false;
 
     if (applyToExisting) {
-      const compiled = compileFilterRules(nextRules);
+      const compiled = compileFilterRules(nextRules, await getSettings());
       if (compiled.hasIngestionRules) {
         for (const art of articles) {
           const outcome = applyIngestionRules(art, compiled);
@@ -677,6 +678,29 @@ function updateFilterRules({ rules, applyToExisting = false }) {
     }
 
     return { filterRules: nextRules, articlesChanged };
+  });
+}
+
+/** Re-run the ingestion half (auto-mark-read / auto-star) of the built-in pack. */
+function applyBuiltinRulesToExisting(settings) {
+  return enqueueStateMutation(async () => {
+    const { articles, filterRules } = await getArticlesOnly();
+    const compiled = compileFilterRules(filterRules, settings);
+    let articlesChanged = false;
+
+    if (compiled.hasIngestionRules) {
+      for (const art of articles) {
+        const outcome = applyIngestionRules(art, compiled);
+        if (outcome.readChanged || outcome.starredChanged) articlesChanged = true;
+      }
+    }
+
+    if (articlesChanged) {
+      await saveArticlesOnly(articles, filterRules);
+    } else {
+      await updateUnreadBadge(articles, filterRules);
+    }
+    return { articlesChanged };
   });
 }
 
@@ -761,10 +785,17 @@ extApi.runtime.onMessage.addListener((message, sender, sendResponse) => {
           break;
         }
         case 'UPDATE_SETTINGS': {
-          const next = await saveSettings(message.settings || {});
+          const patch = message.settings || {};
+          const next = await saveSettings(patch);
           await configureAlarm(next.refreshInterval);
           await applyClickAction(next.clickAction);
-          reply({ ok: true, settings: next });
+          // Turning a built-in auto-mark-read/star rule back on must also affect articles
+          // that are already stored, exactly like toggling a user rule does.
+          let articlesChanged = false;
+          if ('builtinFilters' in patch || 'builtinRuleState' in patch) {
+            articlesChanged = Boolean((await applyBuiltinRulesToExisting(next))?.articlesChanged);
+          }
+          reply({ ok: true, settings: next, articlesChanged });
           break;
         }
         case 'SAVE_FILTER_RULES': {

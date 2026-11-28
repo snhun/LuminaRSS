@@ -74,7 +74,7 @@ function renderAllUnsafe() {
   const feedMap = new Map(state.feeds.map((f) => [f.id, f]));
   const { unreadCount, top: topUnread } = collectUnread(
     state.articles,
-    compileFilterRules(state.filterRules),
+    compileFilterRules(state.filterRules, state.settings),
     8
   );
 

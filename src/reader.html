@@ -254,7 +254,19 @@
             <button type="submit" class="btn btn-primary btn-sm" data-i18n="filterAddBtn">添加规则</button>
           </div>
         </form>
-        <div id="filterRulesList" class="filter-rules-list"></div>
+        <div class="filter-rules-group">
+          <div class="filter-group-head">
+            <span data-i18n="builtinRulesTitle">内置规则</span>
+            <span id="filterBuiltinHint" class="filter-group-hint" hidden></span>
+          </div>
+          <div id="filterBuiltinList" class="filter-rules-list"></div>
+        </div>
+        <div class="filter-rules-group">
+          <div class="filter-group-head">
+            <span data-i18n="filterCustomTitle">我的规则</span>
+          </div>
+          <div id="filterRulesList" class="filter-rules-list"></div>
+        </div>
       </div>
     </div>
   </div>
@@ -329,6 +341,14 @@
         <label class="checkbox-field">
           <input id="settingShowFavicons" type="checkbox" />
           <span data-i18n="showFaviconsLabel">显示订阅源图标</span>
+        </label>
+
+        <label class="checkbox-field">
+          <input id="settingBuiltinFilters" type="checkbox" />
+          <div>
+            <div data-i18n="builtinFiltersLabel">内置过滤规则</div>
+            <small class="muted-hint" data-i18n="builtinFiltersDesc">自动隐藏广告、促销类标题，可在「过滤规则」中逐条调整</small>
+          </div>
         </label>
 
         <label class="checkbox-field">

@@ -14,7 +14,7 @@ import {
   DEFAULT_COLUMNS,
   COLUMN_LIMITS,
 } from './lib/storage.js';
-import { compileFilterRules, isArticleHidden } from './lib/filters.js';
+import { compileFilterRules, getBuiltinFilterRules, isArticleHidden } from './lib/filters.js';
 import {
   PAGE_SIZE,
   selectArticles,
@@ -173,6 +173,8 @@ const els = {
   filterFieldSelect: document.getElementById('filterFieldSelect'),
   filterScopeSelect: document.getElementById('filterScopeSelect'),
   filterActionSelect: document.getElementById('filterActionSelect'),
+  filterBuiltinList: document.getElementById('filterBuiltinList'),
+  filterBuiltinHint: document.getElementById('filterBuiltinHint'),
   filterRulesList: document.getElementById('filterRulesList'),
 
   settingsModal: document.getElementById('settingsModal'),
@@ -180,6 +182,7 @@ const els = {
   settingTheme: document.getElementById('settingTheme'),
   settingFontSize: document.getElementById('settingFontSize'),
   settingShowFavicons: document.getElementById('settingShowFavicons'),
+  settingBuiltinFilters: document.getElementById('settingBuiltinFilters'),
   settingContentWidth: document.getElementById('settingContentWidth'),
   settingClickAction: document.getElementById('settingClickAction'),
   settingInterval: document.getElementById('settingInterval'),
@@ -230,7 +233,7 @@ const feedRowEls = new Map();
 function rebuildIndexes() {
   feedById = new Map(state.feeds.map((f) => [f.id, f]));
   articleById = new Map(state.articles.map((a) => [a.id, a]));
-  compiledRules = compileFilterRules(state.filterRules);
+  compiledRules = compileFilterRules(state.filterRules, state.settings);
   if (ui.view.startsWith('feed:') && !feedById.has(ui.view.slice(5))) {
     ui.view = 'all';
   }
@@ -1155,6 +1158,55 @@ function filterActionLabel(action) {
   return t('filterActionHide');
 }
 
+/** Built-in pack: always listed, individually switchable, never deletable. */
+function renderBuiltinRulesList() {
+  const rules = getBuiltinFilterRules(state.settings);
+  const masterOn = state.settings.builtinFilters !== false;
+  const frag = document.createDocumentFragment();
+
+  for (const rule of rules) {
+    const item = document.createElement('div');
+    item.className = `filter-rule-item is-builtin${rule.enabled ? '' : ' is-disabled'}`;
+    item.dataset.ruleId = rule.id;
+    // The pattern is the rule's real contract: show it on hover instead of hiding it.
+    item.title = rule.pattern;
+
+    const toggle = document.createElement('input');
+    toggle.type = 'checkbox';
+    toggle.checked = rule.enabled;
+    toggle.disabled = !masterOn;
+    toggle.dataset.builtinAction = 'toggle';
+
+    const info = document.createElement('div');
+    info.className = 'filter-rule-info';
+
+    const nameEl = document.createElement('div');
+    nameEl.className = 'filter-rule-pattern';
+    nameEl.textContent = t(rule.nameKey);
+
+    const tags = document.createElement('div');
+    tags.className = 'filter-rule-tags';
+
+    const actionTag = document.createElement('span');
+    actionTag.className = `rule-tag rule-tag-${rule.action}`;
+    actionTag.textContent = filterActionLabel(rule.action);
+
+    const builtinTag = document.createElement('span');
+    builtinTag.className = 'rule-tag rule-tag-builtin';
+    builtinTag.textContent = t('builtinRuleTag');
+
+    tags.append(actionTag, builtinTag);
+    info.append(nameEl, tags);
+    item.append(toggle, info);
+    frag.appendChild(item);
+  }
+
+  els.filterBuiltinList.replaceChildren(frag);
+  const masterHint = masterOn ? '' : t('builtinRulesDisabledHint');
+  els.filterBuiltinHint.textContent = masterHint;
+  els.filterBuiltinHint.hidden = masterOn;
+}
+
 function renderFilterRulesList() {
   if (state.filterRules.length === 0) {
     const empty = document.createElement('div');
@@ -1233,6 +1285,7 @@ function openFilterModal() {
   } else {
     els.filterScopeSelect.value = '';
   }
+  renderBuiltinRulesList();
   renderFilterRulesList();
   els.filterModal.hidden = false;
   els.filterPatternInput.focus();
@@ -1275,6 +1328,7 @@ function openSettingsModal() {
   els.settingTheme.value = state.settings.theme;
   els.settingFontSize.value = state.settings.fontSize;
   els.settingShowFavicons.checked = state.settings.showFavicons !== false;
+  els.settingBuiltinFilters.checked = state.settings.builtinFilters !== false;
   els.settingContentWidth.value = state.settings.contentWidth || 'medium';
   els.settingClickAction.value = state.settings.clickAction || 'popup';
   syncIntervalOptions(state.settings.refreshInterval);
@@ -1467,6 +1521,32 @@ on(els.filterRulesList, 'change', async (e) => {
       renderReaderPane(false).catch(() => {});
       renderFilterRulesList();
     }
+  }
+});
+
+on(els.filterBuiltinList, 'change', async (e) => {
+  const checkbox = e.target.closest('input[data-builtin-action="toggle"]');
+  if (!checkbox) return;
+  const row = checkbox.closest('.filter-rule-item[data-rule-id]');
+  if (!row) return;
+  const ruleId = row.dataset.ruleId;
+  const nextState = { ...state.settings.builtinRuleState, [ruleId]: checkbox.checked };
+  const res = await sendMessage({ type: 'UPDATE_SETTINGS', settings: { builtinRuleState: nextState } });
+  if (!res?.ok) {
+    checkbox.checked = !checkbox.checked;
+    showToast(t('genericError'));
+    return;
+  }
+  state.settings = res.settings;
+  if (res.articlesChanged) {
+    await reloadState();
+  } else {
+    rebuildIndexes();
+    updateFilterRuleBadge();
+    updateSidebarCounts();
+    renderArticleList();
+    renderReaderPane(false).catch(() => {});
+    renderBuiltinRulesList();
   }
 });
 
@@ -1717,6 +1797,7 @@ on(els.saveSettingsBtn, 'click', async () => {
     fontSize: els.settingFontSize.value,
     contentWidth: els.settingContentWidth.value,
     showFavicons: els.settingShowFavicons.checked,
+    builtinFilters: els.settingBuiltinFilters.checked,
     clickAction: els.settingClickAction.value,
     refreshInterval: Number(els.settingInterval.value) || 0,
     maxArticlesPerFeed: Math.max(20, Math.min(500, Number(els.settingMaxArticles.value) || 80)),

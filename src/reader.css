@@ -1045,6 +1045,39 @@ html, body {
   justify-content: flex-end;
 }
 
+.filter-rules-group {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.filter-group-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-secondary);
+}
+
+.filter-group-hint {
+  font-size: 11.5px;
+  font-weight: 400;
+  color: var(--text-muted);
+}
+
+/* Built-in rows carry a name, not a regex, so they are not typeset as code. */
+.filter-rule-item.is-builtin .filter-rule-pattern {
+  font-family: inherit;
+  font-weight: 600;
+}
+
+.rule-tag-builtin {
+  border-style: dashed;
+  color: var(--text-muted);
+}
+
 .filter-rules-list {
   display: flex;
   flex-direction: column;

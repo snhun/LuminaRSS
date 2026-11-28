@@ -17,6 +17,7 @@
 - **全格式订阅**：RSS 2.0、RSS 1.0、Atom 1.0、JSON Feed 1.0/1.1，一个输入框通吃。
 - **网页订阅源嗅探**：打开任意网站点击工具栏图标，自动列出该页面的订阅链接，一键订阅。
 - **过滤规则**：关键词或 `/正则/`，可限定标题/摘要/作者与指定订阅源，动作为**屏蔽隐藏、自动已读、自动收藏、高亮标记**。
+  另附一组**内置规则**（广告与赞助、促销与抽奖，可选周报与招聘），可在设置里整组开关，也可在规则面板逐条调整。
 - **三栏阅读器**：订阅源分组、未读与收藏视图、实时搜索、时间范围筛选、正文分页。
   三栏宽度可**拖动分配**（双击分隔条恢复默认），第二栏的搜索与筛选默认折叠、点三角展开，
   正文宽度与字号均可调，订阅源图标可一键关闭改用统一灰色 RSS 图标，深浅色可跟随系统。
@@ -61,6 +62,7 @@ It is built for subscribing: no account, no server, no recommendation feed — e
 - **Every common format**: RSS 2.0, RSS 1.0, Atom 1.0 and JSON Feed 1.0/1.1 behind a single input box.
 - **Feed discovery**: open any site, click the toolbar icon, and subscribe to the feeds it advertises.
 - **Filter rules**: keywords or `/regex/`, scoped by title / summary / author and by feed, with **hide, auto-mark read, auto-star and highlight** actions.
+  A **built-in pack** (ads & sponsored, promos & giveaways, optional digests and job posts) can be switched off in settings or tuned rule by rule.
 - **Three-pane reader**: folders, unread and starred views, live search, time-range filters, paged article bodies.
   Drag the dividers to rebalance the panes (double-click to reset), collapse the second pane's filters,
   tune article width and font size, and optionally replace feed icons with a neutral RSS glyph.

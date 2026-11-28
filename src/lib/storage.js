@@ -6,7 +6,12 @@
  */
 import { extApi } from './browser-api.js';
 import { DEFAULT_LANG } from './i18n.js';
-import { sanitizeFilterRules, compileFilterRules, isArticleHidden } from './filters.js';
+import {
+  sanitizeFilterRules,
+  sanitizeBuiltinRuleState,
+  compileFilterRules,
+  isArticleHidden,
+} from './filters.js';
 
 const MAX_BODY_CHARS = 150_000;
 const QUOTA_BODY_CHARS = 40_000;
@@ -55,6 +60,8 @@ export const DEFAULT_SETTINGS = {
   clickAction: 'popup',   // 'popup' | 'reader' — what the toolbar icon opens
   listCollapsed: true,    // second pane starts with its filter rows collapsed
   showFavicons: true,     // false = every feed uses the neutral RSS glyph
+  builtinFilters: true,   // built-in ad/promo rule pack (see filters.js)
+  builtinRuleState: {},   // per-rule overrides: { builtinAd: false }
   columnWidths: { ...DEFAULT_COLUMNS },
   refreshInterval: 30, // minutes (0 = manual)
   notifyNew: false,
@@ -89,6 +96,8 @@ export function sanitizeSettings(raw) {
     clickAction: VALID_CLICK_ACTIONS.has(merged.clickAction) ? merged.clickAction : 'popup',
     listCollapsed: merged.listCollapsed !== false,
     showFavicons: merged.showFavicons !== false,
+    builtinFilters: merged.builtinFilters !== false,
+    builtinRuleState: sanitizeBuiltinRuleState(merged.builtinRuleState),
     columnWidths: sanitizeColumnWidths(merged.columnWidths),
     refreshInterval: Number.isFinite(interval) && interval >= 5 ? Math.round(interval) : 0,
     notifyNew: Boolean(merged.notifyNew),
@@ -197,10 +206,11 @@ function normalizeArticles(raw) {
  */
 export async function getStorageState() {
   const data = await extApi.storage.local.get(['feeds', 'articles', 'settings', 'filterRules']);
+  const settings = sanitizeSettings(data.settings);
   return {
     feeds: normalizeFeeds(data.feeds),
     articles: normalizeArticles(data.articles),
-    settings: sanitizeSettings(data.settings),
+    settings,
     filterRules: sanitizeFilterRules(data.filterRules),
   };
 }
@@ -227,18 +237,28 @@ export async function getArticleBody(articleId) {
   return typeof data[key] === 'string' ? data[key] : '';
 }
 
+/**
+ * Read just the settings object. Callers that need the built-in rule switches but must
+ * not pull feeds and article bodies use this instead of the full state.
+ */
+export async function getSettings() {
+  const data = await extApi.storage.local.get('settings');
+  return sanitizeSettings(data.settings);
+}
+
 export function saveSettings(partial) {
   return enqueueStorageWrite(async () => {
     // Settings are toggled often (theme / font / language): never pull the article list for this.
     const data = await extApi.storage.local.get('settings');
     const current = sanitizeSettings(data.settings);
     const patch = partial && typeof partial === 'object' ? partial : {};
-    // Nested layout values merge field-by-field so a partial update cannot reset the
-    // other pane's width back to its default.
+    // Nested values merge field-by-field so a partial update cannot reset the other
+    // pane's width, or drop a built-in rule override, back to its default.
     const next = sanitizeSettings({
       ...current,
       ...patch,
       columnWidths: { ...current.columnWidths, ...(patch.columnWidths || {}) },
+      builtinRuleState: { ...current.builtinRuleState, ...(patch.builtinRuleState || {}) },
     });
     await extApi.storage.local.set({ settings: next });
     return next;
@@ -363,12 +383,14 @@ export async function updateUnreadBadge(articlesArg = null, filterRulesArg = nul
   try {
     let articles = articlesArg;
     let filterRules = filterRulesArg;
+    let settings = null;
     if (!articles || !filterRules) {
       const state = await getStorageState();
       if (!articles) articles = state.articles;
       if (!filterRules) filterRules = state.filterRules;
+      settings = state.settings;
     }
-    const compiled = compileFilterRules(filterRules);
+    const compiled = compileFilterRules(filterRules, settings || await getSettings());
     let unread = 0;
     for (const a of articles) {
       if (!a.read && !isArticleHidden(a, compiled)) unread += 1;

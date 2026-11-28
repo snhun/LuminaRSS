@@ -270,6 +270,70 @@ await tick(10);
 assert.equal(byId('filterModal').hidden, false, 'filter modal opens');
 assertNoToast('open filter rules');
 
+// Built-in rule pack: listed, individually switchable, never deletable
+const builtinRows = byId('filterBuiltinList').querySelectorAll('.filter-rule-item');
+assert.equal(builtinRows.length, 4, 'the whole built-in pack is listed');
+assert.equal(
+  byId('filterBuiltinList').querySelectorAll('[data-rule-action="delete"]').length,
+  0,
+  'built-in rules carry no delete button'
+);
+assert.ok(Number(byId('filterRuleCount').textContent) >= 2, 'the rule badge counts the active built-ins');
+const adRow = byId('filterBuiltinList').querySelector('[data-rule-id="builtinAd"]');
+assert.ok(adRow, 'the ads rule is rendered');
+assert.ok(adRow.classList.contains('is-builtin'), 'built-in rows are marked for styling');
+const adToggle = adRow.querySelector('input[data-builtin-action="toggle"]');
+assert.equal(adToggle.checked, true, 'the ads rule is on by default');
+adToggle.checked = false;
+adToggle.dispatchEvent({ type: 'change' });
+await tick(30);
+assert.equal(
+  store.get('settings').builtinRuleState.builtinAd,
+  false,
+  'switching a built-in rule off is persisted to settings'
+);
+assert.ok(
+  byId('filterBuiltinList').querySelector('[data-rule-id="builtinAd"]').classList.contains('is-disabled'),
+  'the disabled row is struck through'
+);
+const adToggleAgain = byId('filterBuiltinList')
+  .querySelector('[data-rule-id="builtinAd"]')
+  .querySelector('input[data-builtin-action="toggle"]');
+adToggleAgain.checked = true;
+adToggleAgain.dispatchEvent({ type: 'change' });
+await tick(30);
+assert.equal(store.get('settings').builtinRuleState.builtinAd, true, 'switching it back on is persisted');
+assert.ok(
+  !byId('filterBuiltinList').querySelector('[data-rule-id="builtinAd"]').classList.contains('is-disabled'),
+  'the row is active again'
+);
+assertNoToast('toggle a built-in rule');
+
+// The settings switch disables the whole pack and greys out the per-rule rows
+byId('settingsBtn').dispatchEvent({ type: 'click' });
+await tick(10);
+assert.equal(byId('settingBuiltinFilters').checked, true, 'the pack is on by default');
+byId('settingBuiltinFilters').checked = false;
+byId('saveSettingsBtn').dispatchEvent({ type: 'click' });
+await tick(40);
+assert.equal(store.get('settings').builtinFilters, false, 'the master switch is persisted');
+byId('filterRulesBtn').dispatchEvent({ type: 'click' });
+await tick(10);
+assert.ok(
+  byId('filterBuiltinList').querySelector('input[data-builtin-action="toggle"]').disabled === true,
+  'per-rule switches are locked while the pack is off'
+);
+assert.equal(byId('filterBuiltinHint').hidden, false, 'the modal explains why they are locked');
+byId('filterModal').querySelector('[data-close="filterModal"]').dispatchEvent({ type: 'click' });
+
+byId('settingsBtn').dispatchEvent({ type: 'click' });
+await tick(10);
+byId('settingBuiltinFilters').checked = true;
+byId('saveSettingsBtn').dispatchEvent({ type: 'click' });
+await tick(40);
+assert.equal(store.get('settings').builtinFilters, true, 'the master switch comes back');
+assertNoToast('built-in master switch');
+
 byId('searchInput').value = '第一';
 byId('searchInput').dispatchEvent({ type: 'input' });
 await tick(200);
