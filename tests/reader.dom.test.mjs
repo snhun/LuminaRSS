@@ -284,7 +284,12 @@ assert.ok(placeholders.length >= 8, 'the markup declares its icons');
 for (const el of placeholders) {
   assert.ok(el.querySelector('svg'), `icon "${el.getAttribute('data-icon')}" was not hydrated`);
 }
-assert.ok(byId('feedTree').querySelector('.mini-btn svg'), 'generated feed buttons use SVG');
+assert.ok(byId('feedTree').querySelector('.feed-icon-btn .feed-favicon'), 'the feed icon is rendered');
+assert.equal(
+  byId('feedTree').querySelectorAll('.feed-actions').length,
+  0,
+  'the hover action buttons moved into the right-click menu'
+);
 assert.ok(byId('articleList').querySelector('.card-star-btn svg'), 'generated star buttons use SVG');
 for (const id of ['refreshAllBtn', 'settingsBtn', 'importOpmlBtn', 'exportOpmlBtn', 'themeQuickBtn']) {
   assert.ok(byId(id).querySelector('svg'), `${id} renders an icon`);
@@ -418,6 +423,27 @@ assert.equal(opened.length, 1, 'context menu on a title opens the original');
 assert.match(opened[0], /^https:\/\//);
 assertNoToast('right-click original');
 
+// The right-click behaviour is a setting, on by default and switchable off
+byId('settingsBtn').dispatchEvent({ type: 'click' });
+await tick(10);
+assert.equal(byId('settingRightClickOriginal').checked, true, 'the right-click toggle defaults to on');
+byId('settingRightClickOriginal').checked = false;
+byId('saveSettingsBtn').dispatchEvent({ type: 'click' });
+await tick(40);
+assert.equal(store.get('settings').rightClickOriginal, false, 'the toggle is persisted');
+const openedBeforeOff = opened.length;
+const offTitle = byId('articleList').querySelector('.card-title');
+offTitle.dispatchEvent({ type: 'contextmenu', target: offTitle });
+await tick(10);
+assert.equal(opened.length, openedBeforeOff, 'with the toggle off the browser menu is left alone');
+byId('settingsBtn').dispatchEvent({ type: 'click' });
+await tick(10);
+byId('settingRightClickOriginal').checked = true;
+byId('saveSettingsBtn').dispatchEvent({ type: 'click' });
+await tick(40);
+assert.equal(store.get('settings').rightClickOriginal, true, 'and it can be switched back on');
+assertNoToast('right-click toggle');
+
 // A narrow window clamps the sidebar to its 200px floor; the layout must keep the
 // user's stored widths untouched and switch the header into compact mode.
 globalThis.window.innerWidth = 820;
@@ -532,6 +558,59 @@ assert.equal(handlerErrors.length, 0, `hidden view threw: ${handlerErrors.map(St
 // Both success toasts are asserted above; clear the last one so later steps can still
 // prove that unrelated actions surface nothing.
 toast.textContent = '';
+
+// ---------------------------------------------------------------- feed actions
+// The row icon refreshes; everything else in the row opens the feed.
+const refreshCalls = () => sent.filter((m) => m.type === 'REFRESH_FEEDS' && m.feedId === 'f1').length;
+const feedRow = byId('feedTree').querySelector('[data-feed-id="f1"]');
+const feedIcon = feedRow.querySelector('.feed-icon-btn');
+assert.ok(feedIcon, 'the row exposes an icon control');
+let before = refreshCalls();
+feedIcon.dispatchEvent({ type: 'click', target: feedIcon });
+await tick(40);
+assert.ok(refreshCalls() > before, 'clicking the feed icon refreshes that feed without opening it');
+
+// Right-click opens the three actions, and Escape closes the menu again.
+byId('feedTree').dispatchEvent({ type: 'contextmenu', target: feedRow, clientX: 40, clientY: 60 });
+await tick(10);
+const feedMenu = byId('feedMenu');
+assert.equal(feedMenu.hidden, false, 'right-click opens the feed menu');
+assert.equal(feedMenu.querySelectorAll('[data-menu-action]').length, 3, 'refresh / edit / delete');
+doc.dispatchEvent({ type: 'keydown', key: 'Escape' });
+await tick(10);
+assert.equal(feedMenu.hidden, true, 'Esc closes the feed menu');
+assert.equal(doc.activeElement, byId('feedTree').querySelector('[data-feed-id="f1"]'), 'focus returns to the row');
+
+// "Edit" loads that feed into the existing dialog
+const menuItem = (action) => feedMenu.querySelector(`[data-menu-action="${action}"]`);
+byId('feedTree').dispatchEvent({ type: 'contextmenu', target: feedRow, clientX: 40, clientY: 60 });
+await tick(10);
+menuItem('edit').dispatchEvent({ type: 'click', target: menuItem('edit') });
+await tick(20);
+assert.equal(byId('feedModal').hidden, false, 'menu "edit" opens the feed dialog');
+assert.equal(byId('feedUrlInput').value, 'https://a.test/rss');
+byId('feedModal').querySelector('[data-close="feedModal"]').dispatchEvent({ type: 'click' });
+await tick(10);
+assert.equal(feedMenu.hidden, true, 'choosing an action closes the menu');
+
+// Clicking the feed title printed on a card refreshes that feed
+const cardFeedName = byId('articleList').querySelector('.card-feed-name[data-card-refresh]');
+assert.ok(cardFeedName, 'cards expose their feed title as a refresh control');
+before = refreshCalls();
+cardFeedName.dispatchEvent({ type: 'click', target: cardFeedName });
+await tick(40);
+assert.ok(refreshCalls() > before, 'the card feed title refreshes its feed');
+assert.equal(byId('currentViewTitle').textContent, '全部文章', 'and does not switch the list view');
+
+// "Delete" unsubscribes after the confirmation
+toast.textContent = '';
+byId('feedTree').dispatchEvent({ type: 'contextmenu', target: feedRow, clientX: 40, clientY: 90 });
+await tick(10);
+menuItem('delete').dispatchEvent({ type: 'click', target: menuItem('delete') });
+await tick(40);
+assert.ok(sent.some((m) => m.type === 'DELETE_FEED' && m.feedId === 'f1'), 'menu "delete" unsubscribes');
+assert.equal(byId('feedTree').querySelector('[data-feed-id="f1"]'), null, 'the row is gone');
+assertNoToast('feed menu actions');
 
 // A malformed stored record must not blank the list or raise a toast
 store.set('articles', [

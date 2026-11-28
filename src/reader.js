@@ -215,6 +215,8 @@ const els = {
   settingAutoMarkRead: document.getElementById('settingAutoMarkRead'),
   settingNotifyNew: document.getElementById('settingNotifyNew'),
   clearReadBtn: document.getElementById('clearReadBtn'),
+  settingRightClickOriginal: document.getElementById('settingRightClickOriginal'),
+  feedMenu: document.getElementById('feedMenu'),
   storageSummary: document.getElementById('storageSummary'),
   saveSettingsBtn: document.getElementById('saveSettingsBtn'),
 
@@ -721,10 +723,16 @@ function buildFeedRow(feed, unreadCount) {
   name.textContent = feed.title;
   name.title = feedTooltip(feed);
 
-  main.append(
-    state.settings.showFavicons === false ? createFeedFallbackIcon() : createFeedFavicon(feed),
-    name
+  // The icon is the "refresh this feed" affordance (the per-row buttons moved to a
+  // right-click menu, so nothing in the row competes with selecting the feed any more).
+  const iconBtn = document.createElement('span');
+  iconBtn.className = 'feed-icon-btn';
+  iconBtn.dataset.feedRefresh = feed.id;
+  setLabel(iconBtn, t('refreshFeedHint'));
+  iconBtn.appendChild(
+    state.settings.showFavicons === false ? createFeedFallbackIcon() : createFeedFavicon(feed)
   );
+  main.append(iconBtn, name);
   if (feed.lastError) {
     // Consecutive failures turn the marker into a counter; three or more also escalate
     // the colour so a permanently broken feed is obvious in the sidebar. The stored error
@@ -750,34 +758,11 @@ function buildFeedRow(feed, unreadCount) {
     right.appendChild(badgeEl);
   }
 
-  const actions = document.createElement('div');
-  actions.className = 'feed-actions';
-
-  const refBtn = document.createElement('button');
-  refBtn.type = 'button';
-  refBtn.className = 'mini-btn';
-  refBtn.dataset.feedAction = 'refresh';
-  setIcon(refBtn, 'refresh');
-  setLabel(refBtn, t('refreshFeed'));
-
-  const editBtn = document.createElement('button');
-  editBtn.type = 'button';
-  editBtn.className = 'mini-btn';
-  editBtn.dataset.feedAction = 'edit';
-  setIcon(editBtn, 'edit');
-  setLabel(editBtn, t('edit'));
-
-  const delBtn = document.createElement('button');
-  delBtn.type = 'button';
-  delBtn.className = 'mini-btn';
-  delBtn.dataset.feedAction = 'delete';
-  setIcon(delBtn, 'close');
-  setLabel(delBtn, t('delete'));
-
-  actions.append(refBtn, editBtn, delBtn);
-  right.appendChild(actions);
-
   row.append(main, right);
+  // Keyboard users reach the same menu with Shift+F10 / the context-menu key.
+  row.tabIndex = 0;
+  row.setAttribute('role', 'button');
+  row.setAttribute('aria-haspopup', 'menu');
   feedRowEls.set(feed.id, { row, right, badge: badgeEl });
   return row;
 }
@@ -794,6 +779,8 @@ function renderSidebar() {
   );
   if (signature === feedSignature) return;
   feedSignature = signature;
+  // The rows are about to be replaced; a menu anchored to one of them would be orphaned.
+  closeFeedMenu();
 
   const { unreadByFeed } = counts;
   feedRowEls.clear();
@@ -858,6 +845,11 @@ function buildArticleCard(art, highlighted) {
   // Starred articles survive their feed being removed; label those explicitly.
   const sourceFeed = feedById.get(art.feedId);
   feedSpan.textContent = sourceFeed ? sourceFeed.title : t('unknownFeed');
+  if (sourceFeed) {
+    // Clicking the feed title refreshes that feed instead of selecting the article.
+    feedSpan.dataset.cardRefresh = art.feedId;
+    feedSpan.title = t('refreshFeedHint');
+  }
   const sep = document.createElement('span');
   sep.textContent = '·';
   const timeSpan = document.createElement('span');
@@ -1189,8 +1181,10 @@ async function toggleArticleStar(articleId) {
 }
 
 // Right-clicking an article title opens the original page (the card still selects on
-// left click, and the browser menu stays available everywhere else).
+// left click, and the browser menu stays available everywhere else). It is a setting,
+// because some people rely on the browser's own context menu for links.
 on(els.articleList, 'contextmenu', (event) => {
+  if (state.settings.rightClickOriginal === false) return;
   const titleEl = event.target && event.target.closest('.card-title');
   if (!titleEl) return;
   const card = titleEl.closest('.article-card[data-article-id]');
@@ -1607,6 +1601,7 @@ async function openSettingsModal() {
   els.settingBuiltinFilters.checked = state.settings.builtinFilters !== false;
   els.settingContentWidth.value = state.settings.contentWidth || 'medium';
   els.settingClickAction.value = state.settings.clickAction || 'popup';
+  els.settingRightClickOriginal.checked = state.settings.rightClickOriginal !== false;
   syncIntervalOptions(state.settings.refreshInterval);
   els.settingMaxArticles.value = String(
     state.settings.maxArticlesPerFeed || DEFAULT_MAX_ARTICLES_PER_FEED
@@ -1633,51 +1628,160 @@ on(els.feedTree, 'mouseover', (e) => {
 });
 on(els.feedTree, 'mouseleave', () => { hoveredFeedId = null; });
 
-// Event delegation for feed sidebar
-on(els.feedTree, 'click', async (e) => {
-  const row = e.target.closest('.feed-row[data-feed-id]');
-  if (!row) return;
-  const feedId = row.dataset.feedId;
+/**
+ * Refresh one feed and report the outcome. Shared by the sidebar icon, the feed title on an
+ * article card and the right-click menu.
+ */
+async function refreshFeed(feedId) {
+  if (!feedById.has(feedId)) return;
+  showToast(t('refreshing'));
+  const res = await sendMessage({ type: 'REFRESH_FEEDS', feedId });
+  if (res?.ok && (!res.errors || res.errors.length === 0)) {
+    showToast(res.newCount > 0 ? t('refreshComplete', { count: res.newCount }) : t('refreshNoNew'));
+  } else {
+    showToast(t('feedFetchFailed', { error: describeFeedError(res?.errors?.[0]?.error || res?.error) }));
+  }
+  await reloadState();
+}
+
+/** Unsubscribe, updating the local view before the background confirms. */
+async function deleteFeedFromReader(feedId) {
   const feed = feedById.get(feedId);
   if (!feed) return;
-
-  const actionBtn = e.target.closest('[data-feed-action]');
-  if (actionBtn) {
-    const action = actionBtn.dataset.feedAction;
-    if (action === 'refresh') {
-      showToast(t('refreshing'));
-      const res = await sendMessage({ type: 'REFRESH_FEEDS', feedId });
-      if (res?.ok && (!res.errors || res.errors.length === 0)) {
-        showToast(res.newCount > 0 ? t('refreshComplete', { count: res.newCount }) : t('refreshNoNew'));
-        await reloadState();
-      } else {
-        const errMsg = describeFeedError(res?.errors?.[0]?.error || res?.error);
-        showToast(t('feedFetchFailed', { error: errMsg }));
-        await reloadState();
-      }
-    } else if (action === 'edit') {
-      openFeedModal(feed);
-    } else if (action === 'delete') {
-      if (!window.confirm(t('confirmDeleteFeed', { title: feed.title }))) return;
-      state.feeds = state.feeds.filter((f) => f.id !== feedId);
-      state.articles = state.articles.filter((a) => a.feedId !== feedId || a.starred);
-      state.filterRules = state.filterRules.filter((r) => r.feedId !== feedId);
-      rebuildIndexes();
-      if (ui.selectedArticleId && !articleById.has(ui.selectedArticleId)) {
-        ui.selectedArticleId = null;
-        ui.renderedArticleId = null;
-      }
-      clearBodyCache();
-      renderAll();
-      await sendMessage({ type: 'DELETE_FEED', feedId });
-    }
-    return;
+  if (!window.confirm(t('confirmDeleteFeed', { title: feed.title }))) return;
+  state.feeds = state.feeds.filter((f) => f.id !== feedId);
+  state.articles = state.articles.filter((a) => a.feedId !== feedId || a.starred);
+  state.filterRules = state.filterRules.filter((r) => r.feedId !== feedId);
+  rebuildIndexes();
+  if (ui.selectedArticleId && !articleById.has(ui.selectedArticleId)) {
+    ui.selectedArticleId = null;
+    ui.renderedArticleId = null;
   }
+  clearBodyCache();
+  renderAll();
+  await sendMessage({ type: 'DELETE_FEED', feedId });
+}
 
+function editFeedFromReader(feedId) {
+  const feed = feedById.get(feedId);
+  if (feed) openFeedModal(feed);
+}
+
+function openFeedView(feedId) {
+  if (!feedById.has(feedId)) return;
   ui.view = `feed:${feedId}`;
   ui.visibleLimit = PAGE_SIZE;
   updateActiveNavSelection();
   renderArticleList();
+}
+
+/* ------------------------------------------------------------------ feed menu */
+/**
+ * Subscriptions expose refresh / edit / delete through a right-click menu (Shift+F10 or the
+ * context-menu key from the keyboard). The row itself carries no hover buttons any more, so
+ * a row click always means "open this feed" and its icon means "refresh it".
+ */
+let feedMenuFeedId = null;
+
+function closeFeedMenu(restoreFocus = false) {
+  if (!els.feedMenu || els.feedMenu.hidden) return;
+  els.feedMenu.hidden = true;
+  const feedId = feedMenuFeedId;
+  feedMenuFeedId = null;
+  if (restoreFocus && feedId) feedRowEls.get(feedId)?.row?.focus?.();
+}
+
+function openFeedMenu(feedId, x, y, anchorRow = null) {
+  if (!els.feedMenu || !feedById.has(feedId)) return;
+  feedMenuFeedId = feedId;
+  els.feedMenu.hidden = false;
+  // Measure after showing so the clamp uses the real size; the fallbacks cover the first
+  // paint and headless runs where layout is unavailable.
+  const box = els.feedMenu.getBoundingClientRect?.() || { width: 0, height: 0 };
+  const width = box.width || 184;
+  const height = box.height || 118;
+  const viewportW = window.innerWidth || 1024;
+  const viewportH = window.innerHeight || 768;
+  const margin = 8;
+  let left = x;
+  let top = y;
+  if (anchorRow && !x && !y) {
+    // Shift+F10 reports (0,0): anchor the menu to the row instead of the viewport corner.
+    const rowBox = anchorRow.getBoundingClientRect();
+    left = rowBox.left + 12;
+    top = rowBox.bottom - 2;
+  }
+  els.feedMenu.style.left = `${Math.max(margin, Math.min(left, viewportW - width - margin))}px`;
+  els.feedMenu.style.top = `${Math.max(margin, Math.min(top, viewportH - height - margin))}px`;
+  els.feedMenu.querySelector('[data-menu-action]')?.focus?.();
+}
+
+function runFeedMenuAction(action) {
+  const feedId = feedMenuFeedId;
+  closeFeedMenu();
+  if (!feedId || !action) return;
+  if (action === 'refresh') refreshFeed(feedId);
+  else if (action === 'edit') editFeedFromReader(feedId);
+  else if (action === 'delete') deleteFeedFromReader(feedId);
+}
+
+on(els.feedTree, 'contextmenu', (e) => {
+  const row = e.target && e.target.closest ? e.target.closest('.feed-row[data-feed-id]') : null;
+  if (!row) return;
+  e.preventDefault();
+  const byKeyboard = e.clientX === 0 && e.clientY === 0;
+  openFeedMenu(row.dataset.feedId, byKeyboard ? 0 : e.clientX, byKeyboard ? 0 : e.clientY, row);
+});
+
+on(els.feedMenu, 'click', (e) => {
+  const item = e.target && e.target.closest ? e.target.closest('[data-menu-action]') : null;
+  if (item) runFeedMenuAction(item.dataset.menuAction);
+});
+
+on(els.feedMenu, 'keydown', (e) => {
+  const items = Array.from(els.feedMenu.querySelectorAll('[data-menu-action]'));
+  if (items.length === 0) return;
+  if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+    e.preventDefault();
+    const index = items.indexOf(document.activeElement);
+    const step = e.key === 'ArrowDown' ? 1 : -1;
+    items[(index + step + items.length) % items.length]?.focus?.();
+  }
+});
+
+on(els.feedMenu, 'focusout', (e) => {
+  // Focus leaving the menu (Tab past the last item, or a click elsewhere) closes it.
+  const next = e.relatedTarget;
+  if (!next || !els.feedMenu.contains || !els.feedMenu.contains(next)) closeFeedMenu();
+});
+
+on(document, 'pointerdown', (e) => {
+  if (!els.feedMenu || els.feedMenu.hidden) return;
+  if (e.target && e.target.closest && e.target.closest('#feedMenu')) return;
+  closeFeedMenu();
+});
+
+on(els.feedTree, 'scroll', () => closeFeedMenu());
+
+// Event delegation for feed sidebar
+on(els.feedTree, 'click', async (e) => {
+  const row = e.target && e.target.closest ? e.target.closest('.feed-row[data-feed-id]') : null;
+  if (!row) return;
+  const feedId = row.dataset.feedId;
+  // The icon refreshes; anywhere else in the row opens the feed.
+  if (e.target.closest('[data-feed-refresh]')) {
+    await refreshFeed(feedId);
+    return;
+  }
+  openFeedView(feedId);
+});
+
+on(els.feedTree, 'keydown', (e) => {
+  if (e.key !== 'Enter' && e.key !== ' ') return;
+  const row = e.target && e.target.closest ? e.target.closest('.feed-row[data-feed-id]') : null;
+  if (!row) return;
+  e.preventDefault();
+  openFeedView(row.dataset.feedId);
 });
 
 // Event delegation for article list
@@ -1694,6 +1798,11 @@ on(els.articleList, 'click', async (e) => {
   const card = e.target.closest('.article-card[data-article-id]');
   if (!card) return;
   const articleId = card.dataset.articleId;
+  const refreshTarget = e.target.closest('[data-card-refresh]');
+  if (refreshTarget) {
+    await refreshFeed(refreshTarget.dataset.cardRefresh);
+    return;
+  }
   if (e.target.closest('[data-card-action="star"]')) {
     await toggleArticleStar(articleId);
     return;
@@ -2124,6 +2233,7 @@ relativeTimeTimer.unref?.();
 // Re-clamp on window resize so the reading pane never collapses on a small window.
 let resizeFrame = null;
 window.addEventListener('resize', () => {
+  closeFeedMenu();
   if (resizing || resizeFrame) return;
   resizeFrame = requestAnimationFrame(() => {
     resizeFrame = null;
@@ -2210,6 +2320,7 @@ on(els.saveSettingsBtn, 'click', async () => {
     showFavicons: els.settingShowFavicons.checked,
     builtinFilters: els.settingBuiltinFilters.checked,
     clickAction: els.settingClickAction.value,
+    rightClickOriginal: els.settingRightClickOriginal.checked,
     refreshInterval: Number(els.settingInterval.value) || 0,
     maxArticlesPerFeed: Math.max(
       ARTICLE_RETENTION_LIMITS.min,
@@ -2303,6 +2414,14 @@ function openModalId() {
 
 on(document, 'keydown', (e) => {
   if (e.ctrlKey || e.metaKey || e.altKey) return;
+  // While the feed menu is open it owns the keyboard (its own handler moves between items).
+  if (els.feedMenu && !els.feedMenu.hidden) {
+    if (e.key === 'Escape') {
+      e.preventDefault();
+      closeFeedMenu(true);
+    }
+    return;
+  }
   const active = document.activeElement;
   const openDialog = openModalId();
   if (active && (['INPUT', 'TEXTAREA', 'SELECT'].includes(active.tagName) || active.isContentEditable)) {

@@ -1011,6 +1011,7 @@ assert.deepEqual(storageMod.sanitizeSettings({}), {
   autoMarkRead: true,
   maxArticlesPerFeed: 50,
   defaultsVersion: 2,
+  rightClickOriginal: true,
 });
 
 // One-time upgrade path: the old shipped retention default (80) follows the new one (50),
@@ -1038,6 +1039,11 @@ assert.equal(
   2,
   'the migration stamps the version so it cannot run twice'
 );
+
+// Right-click-to-open-original is opt-out: only an explicit false turns it off.
+assert.equal(storageMod.sanitizeSettings({}).rightClickOriginal, true);
+assert.equal(storageMod.sanitizeSettings({ rightClickOriginal: false }).rightClickOriginal, false);
+assert.equal(storageMod.sanitizeSettings({ rightClickOriginal: 'nope' }).rightClickOriginal, true);
 
 const clampedSettings = storageMod.sanitizeSettings({
   contentWidth: 'gigantic',

@@ -75,6 +75,7 @@ export const DEFAULT_SETTINGS = {
   builtinRuleState: {},   // per-rule switches: { builtinAd: false }
   builtinRuleEdits: {},   // per-rule edits: { builtinAd: { pattern, field, action, feedId } }
   builtinRulesExpanded: false, // the built-in group starts collapsed in the rule panel
+  rightClickOriginal: true,   // right-clicking an article title opens the original page
   columnWidths: { ...DEFAULT_COLUMNS },
   refreshInterval: 30, // minutes (0 = manual)
   notifyNew: false,
@@ -115,6 +116,7 @@ export function sanitizeSettings(raw) {
     builtinRuleState: sanitizeBuiltinRuleState(merged.builtinRuleState),
     builtinRuleEdits: sanitizeBuiltinRuleEdits(merged.builtinRuleEdits),
     builtinRulesExpanded: merged.builtinRulesExpanded === true,
+    rightClickOriginal: merged.rightClickOriginal !== false,
     columnWidths: sanitizeColumnWidths(merged.columnWidths),
     refreshInterval: Number.isFinite(interval) && interval >= 5 ? Math.round(interval) : 0,
     notifyNew: Boolean(merged.notifyNew),

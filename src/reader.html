@@ -335,6 +335,14 @@
           </select>
         </label>
 
+        <label class="checkbox-field">
+          <input id="settingRightClickOriginal" type="checkbox" />
+          <div>
+            <div data-i18n="rightClickOriginalLabel">右键文章标题打开原文</div>
+            <small class="muted-hint" data-i18n="rightClickOriginalDesc">在左侧文章列表里右键点击标题，直接用浏览器打开原文链接</small>
+          </div>
+        </label>
+
         <label class="field">
           <span data-i18n="refreshIntervalLabel">自动刷新间隔</span>
           <select id="settingInterval">
@@ -388,6 +396,19 @@
         </div>
       </div>
     </div>
+  </div>
+
+  <!-- Feed context menu: right-click (or Shift+F10) on a subscription row -->
+  <div id="feedMenu" class="context-menu" role="menu" data-i18n-title="feedMenuTitle" hidden>
+    <button type="button" class="context-menu-item" role="menuitem" data-menu-action="refresh">
+      <span data-icon="refresh"></span><span data-i18n="refreshFeed">刷新此订阅源</span>
+    </button>
+    <button type="button" class="context-menu-item" role="menuitem" data-menu-action="edit">
+      <span data-icon="edit"></span><span data-i18n="edit">编辑</span>
+    </button>
+    <button type="button" class="context-menu-item is-danger" role="menuitem" data-menu-action="delete">
+      <span data-icon="close"></span><span data-i18n="delete">删除</span>
+    </button>
   </div>
 
   <div id="toast" class="toast" role="status" aria-live="polite"></div>
