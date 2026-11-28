@@ -132,6 +132,7 @@ const els = {
   sortOrderIcon: document.getElementById('sortOrderIcon'),
   sortOrderLabel: document.getElementById('sortOrderLabel'),
   listSummary: document.getElementById('listSummary'),
+  listCount: document.getElementById('listCount'),
   listControls: document.getElementById('listControls'),
   controlsToggle: document.getElementById('controlsToggle'),
   articleList: document.getElementById('articleList'),
@@ -221,6 +222,8 @@ let feedSignature = '';
 let listSignature = '';
 let lastListContextKey = '';
 let resizing = false;
+// feedId -> { row, right, badge } so badge/selection updates never re-query the sidebar.
+const feedRowEls = new Map();
 
 function rebuildIndexes() {
   feedById = new Map(state.feeds.map((f) => [f.id, f]));
@@ -521,20 +524,20 @@ function computeCounts() {
 }
 
 function applyFeedBadges(unreadByFeed) {
-  for (const row of els.feedTree.querySelectorAll('.feed-row[data-feed-id]')) {
-    const fUnread = unreadByFeed.get(row.dataset.feedId) || 0;
-    const right = row.querySelector('.feed-right');
-    if (!right) continue;
-    let badge = right.querySelector('.feed-badge');
+  for (const [feedId, entry] of feedRowEls) {
+    const fUnread = unreadByFeed.get(feedId) || 0;
+    let { badge } = entry;
     if (fUnread > 0) {
       if (!badge) {
         badge = document.createElement('span');
         badge.className = 'badge feed-badge';
-        right.prepend(badge);
+        entry.right.prepend(badge);
+        entry.badge = badge;
       }
       badge.textContent = String(fUnread);
     } else if (badge) {
       badge.remove();
+      entry.badge = null;
     }
   }
 }
@@ -554,9 +557,9 @@ function updateActiveNavSelection() {
   document.querySelectorAll('.nav-item[data-view]').forEach((btn) => {
     btn.classList.toggle('active', btn.dataset.view === ui.view);
   });
-  els.feedTree.querySelectorAll('.feed-row[data-feed-id]').forEach((row) => {
-    row.classList.toggle('active', `feed:${row.dataset.feedId}` === ui.view);
-  });
+  for (const [feedId, entry] of feedRowEls) {
+    entry.row.classList.toggle('active', `feed:${feedId}` === ui.view);
+  }
 }
 
 /**
@@ -600,11 +603,12 @@ function buildFeedRow(feed, unreadCount) {
   const right = document.createElement('div');
   right.className = 'feed-right';
 
+  let badgeEl = null;
   if (unreadCount > 0) {
-    const badge = document.createElement('span');
-    badge.className = 'badge feed-badge';
-    badge.textContent = String(unreadCount);
-    right.appendChild(badge);
+    badgeEl = document.createElement('span');
+    badgeEl.className = 'badge feed-badge';
+    badgeEl.textContent = String(unreadCount);
+    right.appendChild(badgeEl);
   }
 
   const actions = document.createElement('div');
@@ -632,6 +636,7 @@ function buildFeedRow(feed, unreadCount) {
   right.appendChild(actions);
 
   row.append(main, right);
+  feedRowEls.set(feed.id, { row, right, badge: badgeEl });
   return row;
 }
 
@@ -645,6 +650,7 @@ function renderSidebar() {
   feedSignature = signature;
 
   const { unreadByFeed } = counts;
+  feedRowEls.clear();
   const grouped = new Map();
   for (const f of state.feeds) {
     const folder = (f.folder || '').trim() || t('defaultFolder');
@@ -749,6 +755,7 @@ function renderArticleList() {
   updateListSummary();
 
   const { items: filtered, hiddenCount } = getFilteredArticlesWithStats();
+  els.listCount.textContent = filtered.length > 0 ? String(filtered.length) : '';
   const visible = filtered.slice(0, ui.visibleLimit);
   // Evaluate highlight rules once per visible article and reuse the result for both
   // the change signature and the cards themselves.

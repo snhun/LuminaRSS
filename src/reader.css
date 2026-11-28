@@ -332,6 +332,14 @@ html, body {
   line-height: 1;
 }
 
+.list-title-main {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+  min-width: 0;
+  flex: 1 1 auto;
+}
+
 .list-title {
   margin: 0;
   font-size: 15px;
@@ -339,6 +347,13 @@ html, body {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+.list-count {
+  flex-shrink: 0;
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--text-muted);
 }
 
 .list-controls {

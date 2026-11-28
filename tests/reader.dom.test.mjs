@@ -133,6 +133,7 @@ assert.ok(byId('feedTree').querySelectorAll('.feed-row[data-feed-id]').length ==
 assert.equal(byId('countAll').textContent, '2');
 assert.equal(byId('countUnread').textContent, '1');
 assert.equal(byId('articleList').querySelectorAll('.article-card[data-article-id]').length, 2, 'list should render both cards');
+assert.equal(byId('listCount').textContent, '2', 'the header shows how many articles match');
 assert.equal(byId('listControls').hidden, true, 'controls start collapsed');
 assert.equal(byId('controlsToggle').textContent, '▶');
 assert.equal(byId('controlsToggle').getAttribute('aria-expanded'), 'false');

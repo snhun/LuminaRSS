@@ -343,8 +343,11 @@ async function runRefreshFeeds(targetFeedId = null, isBackground = false) {
       }
 
       if (!res.ok) {
-        if (feed.lastError !== res.error) feedsMutated = true;
-        finalFeeds.push({ ...feed, lastError: res.error });
+        // Stamp lastFetched even on failure: the refresh queue is ordered stalest-first,
+        // so without it a few dead feeds would sit at the front of every run and eat the
+        // whole time budget, starving the healthy subscriptions behind them.
+        feedsMutated = true;
+        finalFeeds.push({ ...feed, lastError: res.error, lastFetched: Date.now() });
         finalArticles.push(...existingForFeed);
         continue;
       }
