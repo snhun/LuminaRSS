@@ -19,6 +19,7 @@ import {
   UNSAFE_ATTRIBUTES,
 } from '../src/lib/sanitizer.js';
 import { parseOpml, generateOpml } from '../src/lib/opml.js';
+import { refreshSummary } from '../src/lib/i18n.js';
 import {
   MESSAGES,
   DEFAULT_LANG,
@@ -1050,14 +1051,14 @@ assert.deepEqual(storageMod.sanitizeSettings({}), {
   rightClickOriginal: true,
 });
 
-// One-time upgrade path: the old shipped retention default (80) follows the new one (50),
-// but only until the install has been stamped; a value chosen afterwards is kept.
-assert.equal(storageMod.sanitizeSettings({ maxArticlesPerFeed: 80 }).maxArticlesPerFeed, 50);
+// A shipped default is never retro-fitted: 80 is a value the UI offers, so a stored 80
+// cannot be told apart from "never touched", and lowering it would trim real articles.
 assert.equal(
-  storageMod.sanitizeSettings({ maxArticlesPerFeed: 80, defaultsVersion: 2 }).maxArticlesPerFeed,
+  storageMod.sanitizeSettings({ maxArticlesPerFeed: 80 }).maxArticlesPerFeed,
   80,
-  'a value chosen after the upgrade is never revisited'
+  'an existing retention value is left alone'
 );
+assert.equal(storageMod.sanitizeSettings({}).maxArticlesPerFeed, 50, 'fresh installs get the default');
 assert.equal(storageMod.sanitizeSettings({ maxArticlesPerFeed: 120 }).maxArticlesPerFeed, 120);
 assert.equal(
   storageMod.sanitizeSettings({ maxArticlesPerFeed: 5000 }).maxArticlesPerFeed,
@@ -1073,7 +1074,7 @@ assert.equal(storageMod.sanitizeSettings({}).defaultsVersion, 2);
 assert.equal(
   storageMod.sanitizeSettings({ maxArticlesPerFeed: 80 }).defaultsVersion,
   2,
-  'the migration stamps the version so it cannot run twice'
+  'the settings stamp the current defaults version'
 );
 
 // Age-based cleanup is opt-in and only accepts the windows the UI offers.
@@ -1655,6 +1656,148 @@ delete globalThis.chrome.storage.local.getBytesInUse;
 assert.equal(await storageMod.getStorageUsage(), 0, 'a browser without getBytesInUse reports 0');
 globalThis.chrome.storage.local.getBytesInUse = savedGetBytes;
 
+// 46b. Item identity must not depend on the item's position or on the parse clock. Both used
+// to re-key articles on every refresh, which re-added the whole back catalogue as "new".
+const prependFeed = (items) => `<rss version="2.0"><channel><title>Order</title><link>https://order.example</link>
+${items.map((it) => `<item><title>${it.title}</title><pubDate>${it.date}</pubDate><description>x</description></item>`).join('')}
+</channel></rss>`;
+const oldestFirst = [
+  { title: 'Weekly note', date: 'Mon, 02 Nov 2026 10:00:00 GMT' },
+  { title: 'Other', date: 'Sun, 01 Nov 2026 10:00:00 GMT' },
+];
+const before = parseFeed(prependFeed(oldestFirst), 'https://order.example/rss');
+const after = parseFeed(
+  prependFeed([{ title: 'Brand new', date: 'Tue, 03 Nov 2026 10:00:00 GMT' }, ...oldestFirst]),
+  'https://order.example/rss'
+);
+assert.deepEqual(
+  after.items.slice(1).map((item) => item.id),
+  before.items.map((item) => item.id),
+  'prepending an item must not re-key the dated, guid-less items behind it'
+);
+
+const datelessFeed = `<rss version="2.0"><channel><title>Undated</title>
+<item><title>Alpha</title><description>a</description></item>
+<item><title>Beta</title><description>b</description></item>
+</channel></rss>`;
+const datelessA = parseFeed(datelessFeed, 'https://undated.example/rss');
+await new Promise((r) => setTimeout(r, 20));
+const datelessB = parseFeed(datelessFeed, 'https://undated.example/rss');
+assert.deepEqual(
+  datelessB.items.map((item) => item.id),
+  datelessA.items.map((item) => item.id),
+  'an undated feed keeps its ids across refreshes (the parse clock must not leak into them)'
+);
+
+// A CDATA body may legitimately contain the item terminator: the boundary scan must not stop
+// there, or the article arrives with no body at all.
+const cdataTrap = `<rss version="2.0"><channel><title>XML blog</title>
+<item><title>Tricky</title><guid>t1</guid>
+<description><![CDATA[<p>Use </item> to close an item.</p>]]></description></item>
+<item><title>Second</title><guid>t2</guid><description><![CDATA[<p>plain</p>]]></description></item>
+</channel></rss>`;
+const trapItems = parseFeed(cdataTrap, 'https://xml.example/rss').items;
+assert.equal(trapItems.length, 2, 'both items survive a </item> inside CDATA');
+assert.equal(trapItems[0].title, 'Tricky');
+assert.ok(trapItems[0].content.includes('</item>'), 'and the body keeps its literal text');
+assert.equal(trapItems[1].title, 'Second');
+
+// A numeric timestamp outside a plausible window is "no date", never 1970 (where retention
+// would delete it first).
+const paddedEpoch = parseFeed(
+  JSON.stringify({ version: 'https://jsonfeed.org/version/1.1', title: 'Padded', items: [
+    { id: 'p', title: 'Padded epoch', date_published: '17000000000' },
+  ] }),
+  'https://padded.example/feed.json'
+);
+assert.ok(
+  paddedEpoch.items[0].publishedAt > Date.UTC(2020, 0, 1),
+  'an 11-digit pseudo-epoch does not park the article in 1970'
+);
+
+// 46c. A comment between the halves of a tag name must not re-assemble a live element, and
+// an attribute glued to a quoted value (which browsers parse, but the attribute passes
+// cannot see) drops the tag instead of shipping the handler through.
+assert.equal(sanitizeHtml('<scr<!-- -->ipt>alert(1)</scr<!-- -->ipt>'), '', 'comments are stripped first');
+assert.equal(sanitizeHtml('<img src="x"onerror="alert(1)">'), '', 'a glued handler drops the tag');
+assert.equal(
+  sanitizeHtml('<a data-x="1"href="javascript:alert(1)">go</a>').includes('javascript:'),
+  false,
+  'a glued javascript: URL cannot survive'
+);
+
+// 46d. A plain pattern that happens to contain slashes stays a plain pattern, and an
+// exponential one falls back to a literal search instead of freezing the UI.
+const slashRule = compileFilterRules([{ id: 'r1', pattern: '/r/programming', action: 'hide', enabled: true }]);
+assert.equal(slashRule.all[0].matcher.type, 'substring', '"/r/programming" is a path, not /r/ with flags');
+assert.equal(
+  isArticleHidden({ id: 'a', feedId: 'f', title: 'Rust 1.90 发布', excerpt: '', author: '' }, slashRule),
+  false,
+  'and it no longer hides every title containing an "r"'
+);
+const redosRule = compileFilterRules([{ id: 'r2', pattern: '/(a|aa)+$/', action: 'hide', enabled: true }]);
+assert.equal(redosRule.all[0].matcher.type, 'substring', 'a quantified alternation falls back to literal');
+const redosStart = Date.now();
+isArticleHidden({ id: 'b', feedId: 'f', title: `${'a'.repeat(1200)}b`, excerpt: '', author: '' }, redosRule);
+assert.ok(Date.now() - redosStart < 200, 'and evaluating it stays instant');
+for (const rule of getBuiltinFilterRules({})) {
+  const compiledPack = compileFilterRules([{ ...rule, enabled: true }]);
+  assert.equal(compiledPack.all[0].matcher.type, 'regex', `built-in rule ${rule.id} must stay a regex`);
+}
+
+// 46e. Retention: pinned articles (starred or "kept") never count against the per-feed limit
+// and are never dropped by it.
+const retentionArticles = [
+  { id: 'n1', feedId: 'f1', starred: false, publishedAt: 9 },
+  { id: 'n2', feedId: 'f1', starred: false, publishedAt: 8 },
+  { id: 'n3', feedId: 'f1', starred: false, publishedAt: 7 },
+  { id: 'k1', feedId: 'f1', filterExempt: true, publishedAt: 6 },
+  { id: 's1', feedId: 'f1', starred: true, publishedAt: 5 },
+  { id: 'o1', feedId: 'f2', starred: false, publishedAt: 4 },
+];
+const trimmedToTwo = storageMod.trimToRetentionLimit(retentionArticles, 2);
+assert.deepEqual(trimmedToTwo.kept.map((a) => a.id), ['n1', 'n2', 'k1', 's1', 'o1']);
+assert.equal(trimmedToTwo.removed, 1, 'only the third non-pinned article of f1 goes');
+assert.equal(storageMod.trimToRetentionLimit(retentionArticles, 0).removed, 0, '0 disables the limit');
+assert.equal(storageMod.isPinnedArticle({ starred: true }), true);
+assert.equal(storageMod.isPinnedArticle({ filterExempt: true }), true);
+assert.equal(storageMod.isPinnedArticle({}), false);
+
+// 46f. One refresh summary for both surfaces, and it admits what the run did not reach.
+setLanguage('zh_CN');
+assert.equal(refreshSummary({ ok: true, newCount: 0, errors: [], skipped: 0 }, 3), MESSAGES.zh_CN.refreshNoNew);
+assert.equal(
+  refreshSummary({ ok: true, newCount: 4, errors: [], skipped: 2 }, 6),
+  `${MESSAGES.zh_CN.refreshComplete.replace('{count}', '4')} · ${MESSAGES.zh_CN.refreshSkipped.replace('{n}', '2')}`
+);
+assert.equal(
+  refreshSummary({ ok: true, newCount: 0, errors: [{ error: 'HTTP 500' }], skipped: 0 }, 1),
+  MESSAGES.zh_CN.feedFetchFailed.replace('{error}', MESSAGES.zh_CN.errorHttp.replace('{status}', '500'))
+);
+setLanguage('en');
+assert.ok(refreshSummary({ ok: true, newCount: 0, errors: [], skipped: 3 }, 3).includes('3 feed(s) not reached'));
+setLanguage('zh_CN');
+
+// 46g. OPML: legacy feed:// schemes are accepted, one file cannot import the same feed twice,
+// and a flat export re-imports flat.
+const schemeOpml = `<opml version="2.0"><body>
+  <outline xmlUrl="feed://legacy.example/rss" text="Legacy" />
+  <outline xmlUrl="feed:https://modern.example/atom" text="Modern" />
+  <outline xmlUrl="https://dup.example/feed" text="Dup A" />
+  <outline xmlUrl="https://dup.example/feed/" text="Dup B" />
+</body></opml>`;
+const schemeEntries = parseOpml(schemeOpml);
+assert.deepEqual(schemeEntries.map((e) => e.url), [
+  'https://legacy.example/rss',
+  'https://modern.example/atom',
+  'https://dup.example/feed',
+]);
+const flatRoundTrip = parseOpml(generateOpml([
+  { title: 'Flat', url: 'https://flat.example/rss', siteUrl: '', folder: '' },
+]));
+assert.equal(flatRoundTrip.length, 1);
+assert.equal(flatRoundTrip[0].folder, '', 'an ungrouped feed stays ungrouped');
+
 // 47. Version metadata: the source manifests and package.json must not drift apart. The
 // version that actually ships is the one entered when the workflow runs (default 1.0.0).
 const pkg = JSON.parse(fs.readFileSync(path.join(ROOT, 'package.json'), 'utf8'));
@@ -1917,4 +2060,4 @@ try {
   else delete globalThis.chrome.scripting;
 }
 
-console.log('ALL TESTS PASSED: parser (item cap, type coercion, stable item ids, Unix epoch dates), HTML discovery, strict XSS sanitizer (quoted ">", slash-separated attributes, class-stripping), bounded excerpts, filter rules + ReDoS guard, reader view derivation (filter/count/change signatures), HTTP charset + byte-ceiling helpers, storage (quota recovery, flag-only writes + hydration, legacy stores, badge dedupe, row normalisation, tag-safe body cap, per-write body budget, global budget eviction, usage readout), feed cap, refresh back-off, layout preferences, collapsed-header summary, OPML, i18n, CSS regression (reading-pane containment), localised errors, JS syntax, CSP/i18n/a11y wiring, bilingual README + Chinese release notes, settings wiring, article-width CSS, manifest contract, single-sourced version, build validation, CI runtime, and build stamping verified.');
+console.log('ALL TESTS PASSED: parser (item cap, type coercion, position- and clock-independent item ids, CDATA boundaries, Unix epoch window), HTML discovery, strict XSS sanitizer (comment-split tags, glued attributes, quoted ">", slash-separated attributes, class-stripping), bounded excerpts, filter rules (ReDoS and quantified-alternation guard, /path/ fallback, deterministic ids), reader view derivation (filter/count/change signatures), HTTP charset + byte-ceiling helpers, storage (pinned-article retention, quota recovery, flag-only writes + hydration, legacy stores, badge dedupe, row normalisation, tag-safe body cap, per-write body budget, global budget eviction, usage readout), feed cap, refresh back-off, shared refresh summary, layout preferences, collapsed-header summary, OPML (feed:// schemes, duplicate collapsing, flat round trip), i18n, CSS regression (reading-pane containment), localised errors, JS syntax, CSP/i18n/a11y wiring, bilingual README + Chinese release notes, settings wiring, article-width CSS, manifest contract, single-sourced version, build validation, CI runtime, and build stamping verified.');

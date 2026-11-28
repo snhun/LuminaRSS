@@ -181,27 +181,76 @@ function resolveUrl(href, baseUrl) {
   }
 }
 
+// Plausibility window for a numeric epoch. A padded or truncated timestamp (11 digits, say)
+// used to be read as milliseconds and parked the article in 1970, where retention deleted it
+// first. Anything outside this window is treated as "no date" instead of a wrong date.
+const MIN_DATE_MS = Date.UTC(1990, 0, 1);
+const MAX_FUTURE_MS = 5 * 365 * 24 * 60 * 60 * 1000;
+
 /**
- * Parse a feed date into epoch ms.
+ * @param {number} value numeric epoch
+ * @param {boolean} preferSeconds unit the digit count suggested
+ * @returns {number|null} epoch ms, or null when neither unit is plausible
+ */
+function epochToMs(value, preferSeconds) {
+  if (!Number.isFinite(value) || value <= 0) return null;
+  const asSeconds = value * 1000;
+  const asMillis = value;
+  const latest = Date.now() + MAX_FUTURE_MS;
+  const sane = (ms) => ms >= MIN_DATE_MS && ms <= latest;
+  const candidates = preferSeconds ? [asSeconds, asMillis] : [asMillis, asSeconds];
+  for (const candidate of candidates) {
+    if (sane(candidate)) return candidate;
+  }
+  return null;
+}
+
+/**
+ * Parse a feed date into epoch ms plus whether the item actually declared one.
  *
  * Accepts RFC 822 / RFC 3339 / `YYYY-MM-DD HH:MM(:SS)` (space instead of `T`), and the
  * bare Unix epochs JSON Feed producers emit instead of the RFC 3339 string the spec asks
  * for (10 digits = seconds, 13 = milliseconds). Undated items get "now" so they still sort
  * as new instead of vanishing at the bottom of the list.
+ *
+ * `dated` matters beyond display: an undated item must never be keyed by that "now" value,
+ * or every fetch re-keys it (see `makeFallbackKeyer`).
  */
-function parseDateMs(dateStr) {
+function parseDateInfo(dateStr) {
   const s = asText(dateStr).trim();
-  if (!s) return Date.now();
+  if (!s) return { ms: Date.now(), dated: false };
   if (/^\d{9,14}$/.test(s)) {
-    const numeric = Number(s);
-    const asMs = s.length <= 10 ? numeric * 1000 : numeric;
-    if (Number.isFinite(asMs) && asMs > 0) return asMs;
+    const ms = epochToMs(Number(s), s.length <= 10);
+    if (ms !== null) return { ms, dated: true };
   }
   let parsed = Date.parse(s);
   if (!Number.isFinite(parsed) && /^\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}/.test(s)) {
     parsed = Date.parse(s.replace(/\s+/, 'T'));
   }
-  return Number.isFinite(parsed) ? parsed : Date.now();
+  return Number.isFinite(parsed) ? { ms: parsed, dated: true } : { ms: Date.now(), dated: false };
+}
+
+/**
+ * Key generator for items that carry neither a guid nor a link (invalid, but real).
+ *
+ * The key must not depend on the item's *position*: a feed that prepends a new post shifts
+ * every other index, and keying on the index re-added the whole back catalogue as "new" on
+ * every refresh. It must not depend on the parse-time clock either — an undated item gets
+ * "now" from `parseDateInfo`, which would do exactly the same. What is left is the title
+ * (plus the item's own declared timestamp when it has one, so two posts that share a title
+ * stay distinct) and an ordinal among identical titles, which keeps three linkless items
+ * apart without ever moving.
+ *
+ * The counter is per feed parse, so callers create one keyer per feed.
+ */
+function makeFallbackKeyer() {
+  const seen = new Map();
+  return (title, publishedAt, dated) => {
+    const base = `${asText(title).trim() || 'untitled'}#${dated ? publishedAt : 0}`;
+    const ordinal = seen.get(base) || 0;
+    seen.set(base, ordinal + 1);
+    return `${base}#${ordinal}`;
+  };
 }
 
 /**
@@ -209,12 +258,11 @@ function parseDateMs(dateStr) {
  *
  * `idBase` is the feed's *identity* (stored on the feed record), not its current download
  * URL: a feed that starts redirecting must not re-key every article and duplicate the
- * whole list. Items that carry neither a guid nor a link (invalid, but real) fall back to
- * their position so three linkless items do not collapse into one row.
+ * whole list. `fallbackKey` is only consulted for items without a guid or a link.
  */
-function buildItemId(idBase, guid, link, title, publishedAt, index) {
+function buildItemId(idBase, guid, link, fallbackKey) {
   const stable = asText(guid || link).trim();
-  const key = stable || `${asText(title).trim()}#${publishedAt}:${index}`;
+  const key = stable || fallbackKey;
   let hash = 2166136261;
   const full = `${idBase}::${key}`;
   for (let i = 0; i < full.length; i++) {
@@ -222,6 +270,35 @@ function buildItemId(idBase, guid, link, title, publishedAt, index) {
     hash = Math.imul(hash, 16777619);
   }
   return `art_${(hash >>> 0).toString(36)}`;
+}
+
+const CDATA_SECTION_RE = /<!\[CDATA\[[\s\S]*?\]\]>/g;
+// Placeholder wrapper for a masked CDATA section: control characters cannot occur in the
+// markup we scan, so a placeholder can never be confused with feed text.
+const CDATA_PLACEHOLDER_RE = /\u0000(\d+)\u0000/g;
+
+/**
+ * Replace CDATA sections with inert placeholders before the item/entry boundaries are
+ * located.
+ *
+ * A post about XML legitimately contains `</item>` inside its CDATA body; the boundary regex
+ * stopped there, so the block was truncated and the article arrived with no content at all.
+ * Masking keeps the scan blind to markup that lives inside CDATA, and the blocks that are
+ * actually extracted are restored before their tags are read.
+ *
+ * @param {string} xml
+ * @returns {{masked: string, restore: (text: string) => string}}
+ */
+function maskCdata(xml) {
+  const sections = [];
+  const masked = xml.replace(CDATA_SECTION_RE, (match) => {
+    sections.push(match);
+    return `\u0000${sections.length - 1}\u0000`;
+  });
+  const restore = (text) => (text.includes('\u0000')
+    ? text.replace(CDATA_PLACEHOLDER_RE, (whole, index) => sections[Number(index)] ?? whole)
+    : text);
+  return { masked, restore };
 }
 
 function extractImageFromHtml(html) {
@@ -271,14 +348,16 @@ function parseJsonFeed(text, feedUrl, maxItems, idBase) {
   const siteUrl = resolveUrl(data.home_page_url || '', feedUrl);
   const feedTitle = asText(data.title || siteUrl || feedUrl).trim();
   const items = Array.isArray(data.items) ? data.items.filter((it) => it && typeof it === 'object') : [];
+  const fallbackKey = makeFallbackKeyer();
 
   return {
     title: feedTitle,
     siteUrl,
     description: asText(data.description).trim(),
     icon: resolveUrl(data.icon || data.favicon || '', siteUrl || feedUrl),
-    items: items.slice(0, maxItems).map((item, idx) => {
+    items: items.slice(0, maxItems).map((item) => {
       const link = resolveUrl(item.url || item.external_url || '', siteUrl || feedUrl);
+      const title = asText(item.title || link || 'Untitled').trim();
       const summary = asText(item.summary).trim();
       const content = asText(item.content_html)
         || (item.content_text ? `<p>${escapePlainText(asText(item.content_text))}</p>` : '')
@@ -287,10 +366,16 @@ function parseJsonFeed(text, feedUrl, maxItems, idBase) {
         || (Array.isArray(item.authors)
           ? item.authors.map((a) => asText(a?.name)).filter(Boolean).join(', ')
           : '');
-      const publishedAt = parseDateMs(item.date_published || item.date_modified);
+      const dateInfo = parseDateInfo(item.date_published || item.date_modified);
+      const publishedAt = dateInfo.ms;
       return {
-        id: buildItemId(idBase || feedUrl, item.id, link, item.title, publishedAt, idx),
-        title: asText(item.title || link || 'Untitled').trim(),
+        id: buildItemId(
+          idBase || feedUrl,
+          item.id,
+          link,
+          fallbackKey(title, publishedAt, dateInfo.dated)
+        ),
+        title,
         link,
         content,
         summary,
@@ -315,9 +400,9 @@ function formatAtomContent(tag) {
 }
 
 function parseAtom(xml, feedUrl, maxItems, idBase) {
-  const cleaned = stripXmlComments(xml);
-  const firstEntryIdx = cleaned.search(/<entry\b/i);
-  const headerXml = firstEntryIdx >= 0 ? cleaned.slice(0, firstEntryIdx) : cleaned;
+  const { masked, restore } = maskCdata(stripXmlComments(xml));
+  const firstEntryIdx = masked.search(/<entry\b/i);
+  const headerXml = restore(firstEntryIdx >= 0 ? masked.slice(0, firstEntryIdx) : masked);
   const feedTitle = firstTagText(headerXml, ['title']) || feedUrl;
   const description = firstTagText(headerXml, ['subtitle', 'tagline']);
 
@@ -328,10 +413,10 @@ function parseAtom(xml, feedUrl, maxItems, idBase) {
 
   const entryRe = /<entry\b[^>]*>([\s\S]*?)<\/entry>/gi;
   const items = [];
+  const fallbackKey = makeFallbackKeyer();
   let m;
-  let idx = 0;
-  while (items.length < maxItems && (m = entryRe.exec(cleaned)) !== null) {
-    const block = m[1];
+  while (items.length < maxItems && (m = entryRe.exec(masked)) !== null) {
+    const block = restore(m[1]);
     const title = firstTagText(block, ['title']) || 'Untitled';
     const guid = firstTagText(block, ['id']);
     const links = extractTags(block, 'link');
@@ -344,14 +429,20 @@ function parseAtom(xml, feedUrl, maxItems, idBase) {
     const summary = summaryTag?.text.trim() || '';
     const authorBlock = extractTags(block, 'author')[0]?.inner || '';
     const author = firstTagText(authorBlock, ['name']) || firstTagText(block, ['dc:creator', 'author']);
-    const publishedAt = parseDateMs(firstTagText(block, ['published', 'updated', 'dc:date']));
+    const dateInfo = parseDateInfo(firstTagText(block, ['published', 'updated', 'dc:date']));
+    const publishedAt = dateInfo.ms;
 
     const mediaThumb = extractTags(block, 'media:thumbnail')[0]?.attrs?.url
       || extractTags(block, 'media:content').find((e) => !e.attrs.type || e.attrs.type.startsWith('image/'))?.attrs?.url
       || '';
 
     items.push({
-      id: buildItemId(idBase || feedUrl, guid, link, title, publishedAt, idx++),
+      id: buildItemId(
+        idBase || feedUrl,
+        guid,
+        link,
+        fallbackKey(title, publishedAt, dateInfo.dated)
+      ),
       title,
       link,
       content: content || summary,
@@ -366,9 +457,9 @@ function parseAtom(xml, feedUrl, maxItems, idBase) {
 }
 
 function parseRss(xml, feedUrl, maxItems, idBase) {
-  const cleaned = stripXmlComments(xml);
-  const firstItemIdx = cleaned.search(/<item\b/i);
-  const headerXml = firstItemIdx >= 0 ? cleaned.slice(0, firstItemIdx) : cleaned;
+  const { masked, restore } = maskCdata(stripXmlComments(xml));
+  const firstItemIdx = masked.search(/<item\b/i);
+  const headerXml = restore(firstItemIdx >= 0 ? masked.slice(0, firstItemIdx) : masked);
   const feedTitle = firstTagText(headerXml, ['title']) || feedUrl;
   const siteUrl = resolveUrl(firstTagText(headerXml, ['link']), feedUrl);
   const description = firstTagText(headerXml, ['description']);
@@ -378,10 +469,10 @@ function parseRss(xml, feedUrl, maxItems, idBase) {
 
   const itemRe = /<item\b[^>]*>([\s\S]*?)<\/item>/gi;
   const items = [];
+  const fallbackKey = makeFallbackKeyer();
   let m;
-  let idx = 0;
-  while (items.length < maxItems && (m = itemRe.exec(cleaned)) !== null) {
-    const block = m[1];
+  while (items.length < maxItems && (m = itemRe.exec(masked)) !== null) {
+    const block = restore(m[1]);
     const title = firstTagText(block, ['title']) || 'Untitled';
     const guid = firstTagText(block, ['guid']);
     const rawLink = firstTagText(block, ['link']) || (/^https?:\/\//i.test(guid) ? guid : '');
@@ -390,7 +481,8 @@ function parseRss(xml, feedUrl, maxItems, idBase) {
     const desc = firstTagText(block, ['description', 'summary', 'itunes:summary', 'media:description']);
     const content = encoded || desc;
     const author = firstTagText(block, ['dc:creator', 'author', 'itunes:author']);
-    const publishedAt = parseDateMs(firstTagText(block, ['pubDate', 'dc:date', 'published', 'updated']));
+    const dateInfo = parseDateInfo(firstTagText(block, ['pubDate', 'dc:date', 'published', 'updated']));
+    const publishedAt = dateInfo.ms;
 
     const enclosure = extractTags(block, 'enclosure').find((e) => (e.attrs.type || '').startsWith('image/'));
     const mediaThumb = extractTags(block, 'media:thumbnail')[0]?.attrs?.url
@@ -399,7 +491,12 @@ function parseRss(xml, feedUrl, maxItems, idBase) {
       || '';
 
     items.push({
-      id: buildItemId(idBase || feedUrl, guid, link, title, publishedAt, idx++),
+      id: buildItemId(
+        idBase || feedUrl,
+        guid,
+        link,
+        fallbackKey(title, publishedAt, dateInfo.dated)
+      ),
       title,
       link,
       content,

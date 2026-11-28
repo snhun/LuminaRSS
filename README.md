@@ -25,15 +25,17 @@
   每条内置规则会显示**在当前文章里已命中多少篇**并列出示例标题，命中是否合理一眼可判。
   侧栏「被过滤」视图列出被拦下的文章、标明命中哪条规则，可逐篇「保留」；保留过的文章在列表里
   带「已免过滤」标记，点一下即可恢复过滤。
+  只有结尾确实是正则标志的 `/…/i` 才按正则解释，`/r/programming` 这类路径按普通关键词匹配；
+  会引起灾难性回溯的写法（`(a+)+`、`(a|aa)+`）自动降级为普通关键词，不会卡住界面。
 - **三栏阅读器**：订阅源分组、未读与收藏视图、实时搜索、时间范围筛选、正文分页。
   三栏宽度可**拖动分配**（双击分隔条恢复默认），第二栏的搜索与筛选默认折叠、点三角展开，
   正文宽度与字号均可调，订阅源图标可一键关闭改用统一灰色 RSS 图标，深浅色可跟随系统。
-- **顺手的手势**：订阅源图标点一下即刷新该源；右键订阅源行（或按 `Shift+F10`）弹出「刷新 / 编辑 / 删除」；
-  右键文章标题直接开原文（设置里可关）。
-- **可控的本地占用**：最多 100 个订阅源、每个默认只保留 50 篇文章（设置里可调），
-  可按 7 / 30 / 90 / 180 天或 1 年**自动清理**更早的文章（收藏与「保留」的不删，默认不清理），
-  设置面板显示文章数、订阅数与本机占用，也可随时手动清理已读旧文章；
-  正文缓存按「最旧且已读未收藏」优先回收，长期使用也不会无限膨胀。
+- **顺手的手势**：订阅源图标点一下即刷新该源；右键订阅源行（或按 `Shift+F10`）弹出
+  「刷新 / 全部标为已读 / 复制订阅地址 / 编辑 / 删除」；右键文章标题直接开原文（设置里可关）。
+- **可控的本地占用**：最多 100 个订阅源、每个默认只保留 50 篇文章（设置里可调，
+  **调小后立即生效**，不必等下一次刷新），可按 7 / 30 / 90 / 180 天或 1 年**自动清理**更早的文章
+  （收藏与「保留」的不删，默认不清理），设置面板显示文章数、订阅数与本机占用，
+  也可随时手动清理已读旧文章；正文缓存按「最旧且已读未收藏」优先回收，长期使用也不会无限膨胀。
 - **可配置的点击行为**：工具栏图标既可打开弹窗（默认），也可直接进入完整阅读器。
 - **中英文双语**：界面默认简体中文，弹窗与阅读器内一键切换 `中文 / EN`。
 - **OPML 导入导出**：与其它阅读器互通的迁移方式。
@@ -85,18 +87,22 @@ It is built for subscribing: no account, no server, no recommendation feed — e
   Each built-in rule reports **how many stored articles it matches** plus example titles, so an over-eager pattern is obvious.
   A **Filtered** view lists what the rules removed, names the matching rule, and lets you keep individual
   articles; kept ones carry a "Kept" chip in the list and can be filtered again with one click.
+  Only a `/…/i` whose tail really is a flag set is read as a regex — `/r/programming` stays a plain
+  keyword — and patterns that would backtrack catastrophically (`(a+)+`, `(a|aa)+`) fall back to a
+  literal search instead of freezing the UI.
 - **Three-pane reader**: folders, unread and starred views, live search, time-range filters, paged article bodies.
   Drag the dividers to rebalance the panes (double-click to reset), collapse the second pane's filters,
   tune article width and font size, and optionally replace feed icons with a neutral RSS glyph.
   Light / dark / follow-system themes.
 - **Quick gestures**: click a feed's icon to refresh it, right-click a subscription row (or press
-  `Shift+F10`) for refresh / edit / delete, and right-click an article title to open the original
-  (switchable in settings).
-- **Storage you can see**: up to 100 subscriptions and 50 articles per feed by default (adjustable),
-  optional **auto-cleanup** of anything older than 7 / 30 / 90 / 180 days or a year (starred and kept
-  articles are never touched, and it is off by default), a settings panel that reports article/feed
-  counts and the bytes stored locally, one-click cleanup of read articles, and cached bodies evicted
-  oldest-read-first — a long-lived install cannot grow without bound.
+  `Shift+F10`) for refresh / mark all read / copy feed address / edit / delete, and right-click an
+  article title to open the original (switchable in settings).
+- **Storage you can see**: up to 100 subscriptions and 50 articles per feed by default (adjustable,
+  and **a lower limit applies immediately** rather than at the next refresh), optional **auto-cleanup**
+  of anything older than 7 / 30 / 90 / 180 days or a year (starred and kept articles are never touched,
+  and it is off by default), a settings panel that reports article/feed counts and the bytes stored
+  locally, one-click cleanup of read articles, and cached bodies evicted oldest-read-first — a
+  long-lived install cannot grow without bound.
 - **Configurable click action**: the toolbar icon opens the popup (default) or goes straight to the full reader.
 - **Bilingual UI**: Simplified Chinese by default, one-click switch to English.
 - **OPML import & export** for moving subscriptions in and out.

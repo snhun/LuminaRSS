@@ -488,4 +488,121 @@ res = await send({ type: 'REFRESH_FEEDS', feedId: anchorFeedId });
 state = snapshot();
 assert.equal(state.articles.some((a) => a.id === 'art_old_keep'), true, 'switching the rule off stops the cleanup');
 
-console.log(`BACKGROUND TEST PASSED: subscribe, dedupe, HTML discovery, incremental refresh, 304 fast path, redirect id stability, failure bookkeeping, import, read/delete semantics, alarm settings and background notification (${fetchCount} fetches).`);
+// ---------------------------------------------------------------- 18. batch read/unread
+state = snapshot();
+const batchIds = state.articles.slice(0, 3).map((a) => a.id);
+res = await send({ type: 'MARK_ARTICLES_READ', articleIds: batchIds });
+assert.equal(res.ok, true);
+assert.equal(
+  snapshot().articles.filter((a) => batchIds.includes(a.id) && !a.read).length,
+  0,
+  'MARK_ARTICLES_READ marks the whole batch read'
+);
+res = await send({ type: 'MARK_ARTICLES_READ', articleIds: batchIds, read: false });
+assert.equal(res.changed, 3, 'the same batch can be undone');
+assert.equal(
+  snapshot().articles.filter((a) => batchIds.includes(a.id) && a.read).length,
+  0,
+  'and the undo really clears the flags'
+);
+
+// ---------------------------------------------------------------- 19. retention applies immediately
+// Seed one feed with far more articles than the new limit, so the trim has work to do.
+const trimFeed = snapshot().feeds[0];
+store.set('articles', [
+  ...Array.from({ length: 30 }, (_v, i) => ({
+    id: `art_trim_${i}`,
+    feedId: trimFeed.id,
+    title: `Trim ${i}`,
+    link: `https://trim.example/${i}`,
+    excerpt: '',
+    author: '',
+    publishedAt: Date.now() - i * 60_000,
+  })),
+  ...store.get('articles'),
+]);
+res = await send({ type: 'UPDATE_SETTINGS', settings: { maxArticlesPerFeed: 20 } });
+assert.equal(res.ok, true);
+assert.ok(res.trimmed > 0, `lowering the limit trims straight away (trimmed ${res.trimmed})`);
+const perFeedKept = new Map();
+for (const art of snapshot().articles) {
+  if (art.starred || art.filterExempt) continue;
+  perFeedKept.set(art.feedId, (perFeedKept.get(art.feedId) || 0) + 1);
+}
+assert.ok(
+  [...perFeedKept.values()].every((count) => count <= 20),
+  'no feed keeps more than the configured number of unpinned articles'
+);
+
+// ---------------------------------------------------------------- 20. a pinned ("kept") article outlives its feed
+const anchorFeed = snapshot().feeds[0];
+const keptId = 'art_kept_forever';
+store.set('articles', [...store.get('articles'), {
+  id: keptId,
+  feedId: anchorFeed.id,
+  title: 'Kept by the user',
+  link: 'https://kept.example/1',
+  excerpt: '',
+  author: '',
+  publishedAt: Date.now() - 90 * 24 * 60 * 60 * 1000,
+}]);
+store.set('articleFlags', { ...store.get('articleFlags'), [keptId]: 4 });
+res = await send({ type: 'DELETE_FEED', feedId: anchorFeed.id });
+assert.equal(res.deleted, true);
+assert.equal(
+  snapshot().articles.some((a) => a.id === keptId),
+  true,
+  'a "kept" article survives the deletion of its subscription, like a starred one'
+);
+
+// ---------------------------------------------------------------- 21. message hardening
+const rulesBeforeHarden = store.get('filterRules') || [];
+res = await send({ type: 'SAVE_FILTER_RULES' });
+assert.equal(res.ok, false, 'a message without `rules` is rejected');
+assert.deepEqual(store.get('filterRules') || [], rulesBeforeHarden, 'and cannot wipe the stored rules');
+
+const hardenedFeed = snapshot().feeds[0];
+res = await send({ type: 'UPDATE_FEED', feedId: hardenedFeed.id, title: hardenedFeed.title, folder: '保留分组' });
+assert.equal(res.ok, true);
+res = await send({ type: 'UPDATE_FEED', feedId: hardenedFeed.id, title: hardenedFeed.title });
+assert.equal(res.ok, true);
+assert.equal(
+  snapshot().feeds.find((f) => f.id === hardenedFeed.id).folder,
+  '保留分组',
+  'a message without a folder keeps the stored one'
+);
+
+// ---------------------------------------------------------------- 22. one feed, one fetch
+const dedupeTarget = snapshot().feeds.find((f) => f.id !== hardenedFeed.id) || snapshot().feeds[0];
+const fetchesBeforeDedupe = fetchCount;
+await Promise.all([
+  send({ type: 'REFRESH_FEEDS', feedId: dedupeTarget.id }),
+  send({ type: 'REFRESH_FEEDS', feedId: dedupeTarget.id }),
+]);
+assert.equal(fetchCount - fetchesBeforeDedupe, 1, 'two concurrent refreshes of one feed share one fetch');
+
+// ---------------------------------------------------------------- 23. a cold start hydrates flags
+// Rows are stored without `read`/`starred`; a bootstrap that reads them raw would count every
+// article as unread and paint the total count in the badge.
+const allIds = snapshot().articles.map((a) => a.id);
+res = await send({ type: 'MARK_ARTICLES_READ', articleIds: allIds });
+assert.equal(res.ok, true);
+assert.equal(badge.text, '', 'marking everything read clears the badge');
+// Leave one unread so the last badge text ("1") differs from what a correct bootstrap computes.
+await send({ type: 'SET_ARTICLE_FLAGS', articleId: allIds[0], read: false });
+assert.equal(badge.text, '1', 'one unread article shows as 1');
+// Now make every article read in the store *without* going through the badge.
+const allReadTable = {};
+for (const row of store.get('articles')) allReadTable[row.id] = 1;
+for (const id of Object.keys(store.get('articleFlags') || {})) allReadTable[id] = allReadTable[id] || 1;
+store.set('articleFlags', allReadTable);
+badge.text = 'stale';
+emit(listeners.installed);
+await waitFor(() => badge.text !== 'stale');
+assert.equal(
+  badge.text,
+  '',
+  'a cold start recomputes the badge from hydrated flags, not from raw rows with no read bit'
+);
+
+console.log(`BACKGROUND TEST PASSED: subscribe, dedupe, HTML discovery, incremental refresh, 304 fast path, redirect id stability, failure bookkeeping, import, read/delete semantics, batched read/unread, immediate retention, pinned-article survival, hardened messages, single-fetch de-duplication, cold-start hydration, alarm settings and background notification (${fetchCount} fetches).`);

@@ -155,6 +155,11 @@ export const MESSAGES = {
     rightClickOriginalDesc: '在左侧文章列表里右键点击标题，直接用浏览器打开原文链接',
     feedMenuTitle: '订阅源操作',
     refreshFeedHint: '点击图标刷新此订阅源',
+    markFeedRead: '全部标为已读',
+    markFeedReadDone: '已将该订阅源的 {count} 篇文章标为已读',
+    markFeedReadEmpty: '该订阅源没有未读文章',
+    copyFeedUrl: '复制订阅地址',
+    feedUrlCopied: '订阅地址已复制',
     contentWidthLabel: '正文宽度',
     widthNarrow: '窄（62%）',
     widthMedium: '标准（78%）',
@@ -182,6 +187,7 @@ export const MESSAGES = {
     autoPrune180d: '180 天前的文章',
     autoPrune365d: '1 年前的文章',
     autoPruneDone: '已清理 {count} 篇过期文章',
+    retentionTrimmed: '已按保留上限清理 {count} 篇文章',
     feedAddedSuccess: '已成功订阅「{title}」',
     feedAlreadyExists: '该订阅源已在列表中',
     feedFetchFailed: '获取订阅源失败：{error}',
@@ -193,6 +199,7 @@ export const MESSAGES = {
     refreshComplete: '刷新完成，新增 {count} 篇文章',
     refreshPartialError: '刷新完成，新增 {count} 篇（{failed} 个源失败）',
     refreshNoNew: '已是最新，暂无新文章',
+    refreshSkipped: '{n} 个订阅源本次未刷新（用时超限），下一轮会继续',
     refreshCooling: '{n} 个订阅源连续失败，已暂停自动重试（点该源右侧 ↻ 可强制刷新）',
     newArticlesNotifTitle: '流光 RSS 有新内容',
     newArticlesNotifBody: '本次刷新共获取到 {count} 篇新文章',
@@ -356,6 +363,11 @@ export const MESSAGES = {
     rightClickOriginalDesc: 'Right-click a headline in the article list to open it in a new browser tab',
     feedMenuTitle: 'Feed actions',
     refreshFeedHint: 'Click the icon to refresh this feed',
+    markFeedRead: 'Mark all as read',
+    markFeedReadDone: 'Marked {count} article(s) in this feed as read',
+    markFeedReadEmpty: 'This feed has no unread articles',
+    copyFeedUrl: 'Copy feed URL',
+    feedUrlCopied: 'Feed URL copied',
     contentWidthLabel: 'Article width',
     widthNarrow: 'Narrow (62%)',
     widthMedium: 'Standard (78%)',
@@ -383,6 +395,7 @@ export const MESSAGES = {
     autoPrune180d: 'Older than 180 days',
     autoPrune365d: 'Older than 1 year',
     autoPruneDone: 'Removed {count} expired article(s)',
+    retentionTrimmed: 'Trimmed {count} article(s) to the retention limit',
     feedAddedSuccess: 'Subscribed to "{title}"',
     feedAlreadyExists: 'This feed is already in your list',
     feedFetchFailed: 'Failed to fetch feed: {error}',
@@ -394,6 +407,7 @@ export const MESSAGES = {
     refreshComplete: 'Refreshed: {count} new article(s)',
     refreshPartialError: 'Refreshed: {count} new ({failed} feed(s) failed)',
     refreshNoNew: 'Up to date — no new articles',
+    refreshSkipped: '{n} feed(s) not reached in time — they continue next round',
     refreshCooling: '{n} feed(s) paused after repeated failures (press ↻ on the feed to retry now)',
     newArticlesNotifTitle: 'New articles in Lumina RSS',
     newArticlesNotifBody: '{count} new article(s) fetched',
@@ -459,6 +473,35 @@ export function describeFeedError(error) {
     return t('errorUnsupported');
   }
   return raw;
+}
+
+/**
+ * One-line summary of a refresh run, shared by the popup and the reader: the two used to
+ * carry their own copies and drifted (neither mentioned the feeds a time-limited run never
+ * reached, so "up to date" could be a lie).
+ *
+ * @param {object|undefined} result the background reply (`{ newCount, errors, skipped, cooling }`)
+ * @param {number} [feedCount] subscriptions the run was supposed to cover
+ */
+export function refreshSummary(result, feedCount = 0) {
+  if (!result || result.ok === false) {
+    return t('feedFetchFailed', { error: describeFeedError(result?.error) });
+  }
+  const failed = Array.isArray(result.errors) ? result.errors.length : 0;
+  const created = Number(result.newCount) || 0;
+  const skipped = Number(result.skipped) || 0;
+  let message;
+  if (failed > 0 && created === 0 && feedCount > 0 && failed >= feedCount) {
+    // Every single feed failed: the reason is more useful than a "0 new" summary.
+    message = t('feedFetchFailed', { error: describeFeedError(result.errors[0]?.error) });
+  } else if (failed > 0) {
+    message = t('refreshPartialError', { count: created, failed });
+  } else {
+    message = created > 0 ? t('refreshComplete', { count: created }) : t('refreshNoNew');
+  }
+  if (skipped > 0) message += ` · ${t('refreshSkipped', { n: skipped })}`;
+  if (Number(result.cooling) > 0) message += ` · ${t('refreshCooling', { n: result.cooling })}`;
+  return message;
 }
 
 /**

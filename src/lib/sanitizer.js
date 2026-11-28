@@ -48,6 +48,8 @@ const STRIP_BLOCK_RE = /<(script|style|noscript|iframe|object|embed|svg|math)\b[
 const START_TAG_RE = /<([a-zA-Z][a-zA-Z0-9:-]*)((?:[\s/]+[^\s/>=]+(?:\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+))?)*)\s*(\/?)>/g;
 // Excerpts never need more than a few KB of markup; cap the scan on pathological bodies.
 const EXCERPT_SCAN_LIMIT = 20_000;
+// `"name=` directly after a closing quote: an attribute the parser sees but this pass cannot.
+const GLUED_ATTR_RE = /["'][a-zA-Z_:][-a-zA-Z0-9_:.]*\s*=/;
 
 export function escapeHtml(str) {
   return String(str || '')
@@ -178,15 +180,23 @@ export function sanitizeHtml(rawHtml, baseUrl = '') {
   if (!rawHtml) return '';
   let html = String(rawHtml);
 
-  // 1. Remove dangerous block elements and standalone/unclosed dangerous tags
+  // 1. Remove HTML comments *first*. A comment can sit inside a tag name
+  //    (`<scr<!-- -->ipt>`): browsers join the halves and run the result, so stripping
+  //    comments afterwards re-assembled a live <script> out of a tag the pass below had
+  //    already failed to recognise.
+  html = html.replace(HTML_COMMENT_RE, '');
+
+  // 2. Remove dangerous block elements and standalone/unclosed dangerous tags
   html = html.replace(DANGEROUS_BLOCK_RE, '');
   html = html.replace(DANGEROUS_SELF_RE, '');
 
-  // 2. Remove HTML comments
-  html = html.replace(HTML_COMMENT_RE, '');
-
   // 3. Sanitize attributes strictly inside HTML start tags (preserves text inside <pre>/<code>)
   html = html.replace(START_TAG_RE, (_match, tagName, rawAttrs = '', selfClose = '') => {
+    // A quoted value glued to the next attribute name (`<img src="x"onerror="…">`) is not
+    // valid markup, but browsers parse it as two attributes while every attribute pattern
+    // below requires a separator before the name — so the handler would be re-emitted
+    // untouched. No real feed writes this; such a tag is dropped instead.
+    if (GLUED_ATTR_RE.test(rawAttrs)) return '';
     const safeAttrs = sanitizeTagAttributes(tagName, rawAttrs, baseUrl);
     return `<${tagName}${safeAttrs}${selfClose}>`;
   });

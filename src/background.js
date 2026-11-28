@@ -26,6 +26,8 @@ import {
   MAX_FEEDS,
   DEFAULT_MAX_ARTICLES_PER_FEED,
   pruneExpiredArticles,
+  trimToRetentionLimit,
+  isPinnedArticle,
   sanitizeSettings,
   getStorageState,
   getArticlesOnly,
@@ -106,12 +108,15 @@ async function configureAlarm(intervalMinutes) {
     appliedAlarmMinutes = 0;
     return;
   }
-  if (existing && existing.periodInMinutes === mins) {
+  // Compare against the rounded value that is actually created: a stored `7.5` minute
+  // interval used to never match the 8 minute alarm, so every worker boot cleared and
+  // re-created it (and reset the countdown with it).
+  if (existing && existing.periodInMinutes === desired) {
     appliedAlarmMinutes = desired;
     return;
   }
   await extApi.alarms.clear(ALARM_NAME);
-  await extApi.alarms.create(ALARM_NAME, { periodInMinutes: mins });
+  await extApi.alarms.create(ALARM_NAME, { periodInMinutes: desired });
   appliedAlarmMinutes = desired;
 }
 
@@ -359,8 +364,13 @@ async function addFeed({ url, title, folder }) {
 }
 
 /**
- * Touch an extension API on a slow timer while a background refresh runs.
+ * Touch an extension API on a slow timer while a refresh runs.
  * Returns an idempotent stop function.
+ *
+ * This runs for UI-triggered refreshes too, not just scheduled ones: the MV3 watchdog
+ * stops a worker after ~30 s without extension-API activity, and a 100-feed refresh takes
+ * longer than that. Without it the worker died mid-run and the caller only saw
+ * "no response from background" after paying for half the fetches.
  */
 function startWorkerKeepAlive() {
   const runtime = extApi.runtime;
@@ -372,12 +382,14 @@ function startWorkerKeepAlive() {
       // Runtime went away with the worker; nothing to keep alive.
     }
   }, KEEPALIVE_INTERVAL_MS);
+  // No-op in the browser; keeps a Node test that triggers a refresh from hanging.
+  timer.unref?.();
   return () => clearInterval(timer);
 }
 
-function runRefreshFeeds(targetFeedId = null, isBackground = false) {
-  const stopKeepAlive = isBackground ? startWorkerKeepAlive() : () => {};
-  return refreshFeedsJob(targetFeedId, isBackground).finally(stopKeepAlive);
+function runRefreshFeeds(targetFeedId = null, isBackground = false, options = {}) {
+  const stopKeepAlive = startWorkerKeepAlive();
+  return refreshFeedsJob(targetFeedId, isBackground, options).finally(stopKeepAlive);
 }
 
 /**
@@ -387,7 +399,7 @@ function runRefreshFeeds(targetFeedId = null, isBackground = false) {
  * text, so the parsed payload (and the bodies kept for the merge) never grows with the size
  * of the whole subscription list.
  */
-async function fetchFeedBatch(feeds, start, { deadline, bodyLimit, articleCountByFeed, errors }) {
+async function fetchFeedBatch(feeds, start, { deadline, bodyLimit, articleCountByFeed, errors, force }) {
   const results = new Map();
   let bytes = 0;
   let cursor = start;
@@ -398,7 +410,7 @@ async function fetchFeedBatch(feeds, start, { deadline, bodyLimit, articleCountB
       if (results.size >= REFRESH_BATCH_FEEDS) break;
       if (bytes >= REFRESH_BATCH_BYTES) break;
       const feed = feeds[cursor++];
-      const hasExisting = (articleCountByFeed.get(feed.id) || 0) > 0;
+      const hasExisting = !force && (articleCountByFeed.get(feed.id) || 0) > 0;
       try {
         const result = await fetchAndParseFeed(feed, hasExisting, bodyLimit);
         results.set(feed.id, { ok: true, ...result });
@@ -436,6 +448,30 @@ function mergeFeedResults(fetchResults, { final = true } = {}) {
       }
       list.push(art);
     }
+
+    // Lowercased download URL -> feed id, kept current while the loop below adopts redirects.
+    const urlOwners = new Map();
+    for (const feed of freshState.feeds) {
+      const key = normalizeFeedUrl(feed.url).toLowerCase();
+      if (key) urlOwners.set(key, feed.id);
+    }
+
+    /**
+     * Adopt the post-redirect URL unless another subscription already answers to it.
+     * Two records pointing at one address would fetch the same feed twice and store every
+     * article under two ids (two feed ids), which no later pass can undo.
+     */
+    const adoptUrl = (feed, candidate) => {
+      const next = candidate && candidate !== feed.url ? candidate : feed.url;
+      if (next === feed.url) return feed.url;
+      const nextKey = normalizeFeedUrl(next).toLowerCase();
+      const owner = urlOwners.get(nextKey);
+      if (owner && owner !== feed.id) return feed.url;
+      const currentKey = normalizeFeedUrl(feed.url).toLowerCase();
+      if (urlOwners.get(currentKey) === feed.id) urlOwners.delete(currentKey);
+      urlOwners.set(nextKey, feed.id);
+      return next;
+    };
 
     let newCount = 0;
     let visibleNewCount = 0;
@@ -478,7 +514,7 @@ function mergeFeedResults(fetchResults, { final = true } = {}) {
         // the queue is ordered stalest-first, so leaving it behind would keep the same
         // feeds at the head of every run and starve the rest of the rotation.
         const staleStamp = Date.now() - (Number(feed.lastFetched) || 0) > STALE_STAMP_MS;
-        const nextUrl = res.finalUrl && res.finalUrl !== feed.url ? res.finalUrl : feed.url;
+        const nextUrl = adoptUrl(feed, res.finalUrl);
         if (
           feed.lastError
           || feed.failCount
@@ -507,7 +543,7 @@ function mergeFeedResults(fetchResults, { final = true } = {}) {
       const parsed = res.parsed;
       // Adopt the post-redirect URL (http -> https, www moves) so the next fetch skips the
       // hop. `idBase` and the feed id stay untouched, so no article is re-keyed.
-      const nextUrl = res.finalUrl || feed.url;
+      const nextUrl = adoptUrl(feed, res.finalUrl);
       finalFeeds.push({
         ...feed,
         url: nextUrl,
@@ -587,19 +623,19 @@ function mergeFeedResults(fetchResults, { final = true } = {}) {
       }
 
       mergedForFeed.sort((a, b) => (b.publishedAt || 0) - (a.publishedAt || 0));
-      const starred = [];
-      const nonStarred = [];
+      const pinned = [];
+      const rest = [];
       for (const a of mergedForFeed) {
-        if (a.starred) starred.push(a);
-        else if (nonStarred.length < maxPerFeed) nonStarred.push(a);
+        if (isPinnedArticle(a)) pinned.push(a);
+        else if (rest.length < maxPerFeed) rest.push(a);
       }
-      if (starred.length + nonStarred.length !== existingForFeed.length) {
+      if (pinned.length + rest.length !== existingForFeed.length) {
         articlesMutated = true;
       }
 
       // Only bodies of articles that survive retention are worth carrying: merging first and
       // filtering afterwards used to pull in every item the feed ever returned.
-      const retained = [...starred, ...nonStarred];
+      const retained = [...pinned, ...rest];
       const retainedIds = new Set(retained.map((a) => a.id));
       for (const art of mergedForFeed) {
         if (bodyChars >= MAX_REFRESH_BODY_CHARS) break;
@@ -623,7 +659,8 @@ function mergeFeedResults(fetchResults, { final = true } = {}) {
 
     const activeFeedIds = new Set(finalFeeds.map((f) => f.id));
     for (const art of freshState.articles) {
-      if (!activeFeedIds.has(art.feedId) && art.starred) {
+      // A pinned article outlives its subscription (the reader labels it "unsubscribed").
+      if (!activeFeedIds.has(art.feedId) && isPinnedArticle(art)) {
         finalArticles.push(art);
       }
     }
@@ -657,7 +694,7 @@ function mergeFeedResults(fetchResults, { final = true } = {}) {
   });
 }
 
-async function refreshFeedsJob(targetFeedId = null, isBackground = false) {
+async function refreshFeedsJob(targetFeedId = null, isBackground = false, options = {}) {
   const initialState = await getStorageState();
   setLanguage(initialState.settings.lang);
 
@@ -679,13 +716,16 @@ async function refreshFeedsJob(targetFeedId = null, isBackground = false) {
   const errors = [];
   const deadline = Date.now() + MAX_REFRESH_MS;
   const bodyLimit = Number(initialState.settings.maxArticlesPerFeed) || DEFAULT_MAX_ARTICLES_PER_FEED;
-  const context = { deadline, bodyLimit, articleCountByFeed, errors };
+  // `force` skips the conditional-request headers for an explicit single-feed refresh: the
+  // caller wants fresh metadata (a cleared custom title, say), and a `304 Not Modified`
+  // answers with no feed body at all.
+  const context = { deadline, bodyLimit, articleCountByFeed, errors, force: options.force === true };
 
   let cursor = 0;
   let processed = 0;
   let totalNew = 0;
   let notifyCount = 0;
-  let batchCount = 0;
+  let deferredMaintenance = false;
 
   // Fetch and merge in bounded batches: each batch's parsed payload (bodies included) is
   // released as soon as it is written, instead of every feed's payload being held until the
@@ -696,31 +736,22 @@ async function refreshFeedsJob(targetFeedId = null, isBackground = false) {
     if (results.size === 0) break;
     cursor = nextIndex;
     processed += results.size;
-    batchCount += 1;
     const final = cursor >= targetFeeds.length;
+    if (!final) deferredMaintenance = true;
     const merged = await mergeFeedResults(results, { final });
     totalNew += merged.totalNew;
     notifyCount += merged.visibleNewCount;
   }
 
-  if (batchCount > 1) {
-    // Intermediate batches defer the badge, and a final batch with nothing to write would
-    // not refresh it either: recompute once from the settled state.
+  // Any batch that was not the last one wrote with `deferMaintenance`, including the only
+  // batch of a run that the time budget cut short: the badge (and the deferred orphan sweep)
+  // has to be recomputed here or it would keep a stale count.
+  if (deferredMaintenance) {
     await updateUnreadBadge().catch(() => {});
   }
 
-  if (isBackground && notifyCount > 0 && initialState.settings.notifyNew) {
-    try {
-      // A stable id replaces the previous banner instead of stacking one per refresh.
-      await extApi.notifications.create(NOTIFICATION_ID, {
-        type: 'basic',
-        iconUrl: extApi.runtime.getURL('icons/icon128.png'),
-        title: t('newArticlesNotifTitle'),
-        message: t('newArticlesNotifBody', { count: notifyCount }),
-      });
-    } catch (_) {
-      // Ignore notification permission errors
-    }
+  if (isBackground) {
+    await notifyNewArticles(notifyCount, initialState.settings.notifyNew);
   }
 
   return {
@@ -728,21 +759,63 @@ async function refreshFeedsJob(targetFeedId = null, isBackground = false) {
     errors,
     skipped: targetFeeds.length - processed,
     cooling,
+    notifyCount,
+    notifyEnabled: Boolean(initialState.settings.notifyNew),
   };
 }
 
-function refreshFeeds(targetFeedId = null, isBackground = false) {
-  if (!targetFeedId && activeFullRefresh) {
-    return activeFullRefresh;
+/**
+ * Desktop notification for a background run that produced visible new articles.
+ * A stable id replaces the previous banner instead of stacking one per refresh.
+ */
+async function notifyNewArticles(count, enabled) {
+  if (!enabled || !(count > 0)) return;
+  try {
+    await extApi.notifications.create(NOTIFICATION_ID, {
+      type: 'basic',
+      iconUrl: extApi.runtime.getURL('icons/icon128.png'),
+      title: t('newArticlesNotifTitle'),
+      message: t('newArticlesNotifBody', { count }),
+    });
+  } catch (_) {
+    // Ignore notification permission errors
   }
-  const job = runRefreshFeeds(targetFeedId, isBackground);
+}
+
+// In-flight single-feed refreshes, so two tabs (or an icon click racing a menu action)
+// cannot fetch — and merge — the same feed twice at the same time.
+const activeFeedRefreshes = new Map();
+
+function refreshFeeds(targetFeedId = null, isBackground = false, options = {}) {
+  const force = options.force === true;
+  if (targetFeedId && !force) {
+    const running = activeFeedRefreshes.get(targetFeedId);
+    if (running) return running;
+  } else if (!targetFeedId && activeFullRefresh) {
+    if (!isBackground) return activeFullRefresh;
+    // A scheduled run that lands on an in-flight manual run still owes its notification;
+    // without this it silently inherited `isBackground: false` and never announced anything.
+    return activeFullRefresh.then((result) => {
+      const pending = notifyNewArticles(result?.notifyCount, result?.notifyEnabled);
+      return pending.then(() => result);
+    });
+  }
+
+  const job = runRefreshFeeds(targetFeedId, isBackground, { force });
   if (!targetFeedId) {
     activeFullRefresh = job.finally(() => {
       activeFullRefresh = null;
     });
     return activeFullRefresh;
   }
-  return job;
+  // A forced refresh deliberately bypasses the de-duplication above, so it must not claim
+  // the slot (its early cleanup would drop the entry of the run it overtook).
+  if (force) return job;
+  const tracked = job.finally(() => {
+    activeFeedRefreshes.delete(targetFeedId);
+  });
+  activeFeedRefreshes.set(targetFeedId, tracked);
+  return tracked;
 }
 
 async function importFeedList(entries) {
@@ -813,6 +886,21 @@ function pruneArticlesNow(days) {
   });
 }
 
+/**
+ * Apply the per-feed retention limit to the articles that are already stored.
+ * Mirrors what a refresh does when it merges a feed, so lowering the limit in the settings
+ * panel takes effect immediately instead of after the next scheduled refresh.
+ */
+function applyRetentionNow(maxPerFeed) {
+  return enqueueStateMutation(async () => {
+    const state = await getStorageState();
+    const trimmed = trimToRetentionLimit(state.articles, maxPerFeed);
+    if (trimmed.removed === 0) return { removed: 0 };
+    await saveFeedsAndArticles(state.feeds, trimmed.kept, null, true, state.filterRules);
+    return { removed: trimmed.removed };
+  });
+}
+
 function setArticleFlags({ articleId, read, starred, filterExempt }) {
   return enqueueStateMutation(async () => {
     const { articles, filterRules } = await getArticlesOnly();
@@ -839,15 +927,20 @@ function setArticleFlags({ articleId, read, starred, filterExempt }) {
   });
 }
 
-function markArticlesRead(articleIds) {
+/**
+ * Batch read/unread switch. `read` defaults to true, which is the auto-mark-read and
+ * "mark this feed read" path; `read: false` is the undo of those.
+ */
+function markArticlesRead(articleIds, read = true) {
   return enqueueStateMutation(async () => {
     const idSet = new Set(Array.isArray(articleIds) ? articleIds : []);
     if (idSet.size === 0) return { changed: 0 };
+    const wantRead = read !== false;
     const { articles, filterRules } = await getArticlesOnly();
     let changed = 0;
     for (const a of articles) {
-      if (idSet.has(a.id) && !a.read) {
-        a.read = true;
+      if (idSet.has(a.id) && a.read !== wantRead) {
+        a.read = wantRead;
         changed += 1;
       }
     }
@@ -872,13 +965,14 @@ function updateFeedMeta({ feedId, title, folder }) {
     } else if (resetTitle) {
       feed.customTitle = false;
     }
-    feed.folder = (folder || '').trim();
+    // Only a message that actually carries a folder may rewrite it.
+    if (typeof folder === 'string') feed.folder = folder.trim();
     await saveFeedsOnly(state.feeds);
     return { updated: true, resetTitle };
   }).then((result) => {
     // The published title is not stored separately, so ask the feed for it instead of
     // leaving the erased custom name on screen until the next scheduled refresh.
-    if (result?.resetTitle) refreshFeeds(feedId, false).catch(() => {});
+    if (result?.resetTitle) refreshFeeds(feedId, false, { force: true }).catch(() => {});
     return result;
   });
 }
@@ -887,7 +981,7 @@ function deleteFeed(feedId) {
   return enqueueStateMutation(async () => {
     const state = await getStorageState();
     const nextFeeds = state.feeds.filter((f) => f.id !== feedId);
-    const nextArticles = state.articles.filter((a) => a.feedId !== feedId || a.starred);
+    const nextArticles = state.articles.filter((a) => a.feedId !== feedId || isPinnedArticle(a));
     const nextRules = state.filterRules.filter((r) => r.feedId !== feedId);
     if (nextRules.length !== state.filterRules.length) {
       await saveFilterRules(nextRules);
@@ -901,7 +995,7 @@ function clearReadArticles() {
   return enqueueStateMutation(async () => {
     const state = await getStorageState();
     const before = state.articles.length;
-    const nextArticles = state.articles.filter((a) => !a.read || a.starred);
+    const nextArticles = state.articles.filter((a) => !a.read || isPinnedArticle(a));
     const removed = before - nextArticles.length;
     if (removed > 0) {
       await saveFeedsAndArticles(state.feeds, nextArticles, null, true, state.filterRules);
@@ -975,7 +1069,10 @@ async function initBackground() {
     }
     await configureAlarm(settings.refreshInterval);
     await applyClickAction(settings.clickAction);
-    const articles = Array.isArray(raw.articles) ? raw.articles : [];
+    // Read the articles back *through* the flags table: stored rows no longer carry
+    // `read`/`starred`, so the raw rows would mark every article unread (a badge showing the
+    // total count) and leave nothing evictable for the body sweep below.
+    const { articles } = await getArticlesOnly();
     // Sweep oversized body caches left behind by earlier versions or long-lived installs.
     await trimBodyStorage(articles);
     await updateUnreadBadge(articles, filterRules);
@@ -1072,10 +1169,20 @@ extApi.runtime.onMessage.addListener((message, sender, sendResponse) => {
           const pruned = 'autoPruneDays' in patch
             ? (await pruneArticlesNow(next.autoPruneDays))?.removed || 0
             : 0;
-          reply({ ok: true, settings: next, articlesChanged, pruned });
+          // Same reasoning for the retention limit: a lower cap has to trim now, otherwise
+          // "keep 20 per feed" only becomes true after the next successful refresh.
+          const trimmed = 'maxArticlesPerFeed' in patch
+            ? (await applyRetentionNow(next.maxArticlesPerFeed))?.removed || 0
+            : 0;
+          reply({ ok: true, settings: next, articlesChanged, pruned, trimmed });
           break;
         }
         case 'SAVE_FILTER_RULES': {
+          // A message without `rules` used to be read as "delete every rule".
+          if (!Array.isArray(message.rules)) {
+            reply({ ok: false, error: 'INVALID_RULES' });
+            break;
+          }
           const res = await updateFilterRules(message);
           reply({ ok: true, ...res });
           break;
@@ -1086,7 +1193,7 @@ extApi.runtime.onMessage.addListener((message, sender, sendResponse) => {
           break;
         }
         case 'MARK_ARTICLES_READ': {
-          const res = await markArticlesRead(message.articleIds);
+          const res = await markArticlesRead(message.articleIds, message.read !== false);
           reply({ ok: true, ...res });
           break;
         }

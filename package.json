@@ -1,6 +1,6 @@
 {
   "name": "lumina-rss-reader",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "description": "Cross-browser Manifest V3 RSS/Atom/JSON Feed reader for Chromium & Firefox (Chinese default, English supported).",
   "private": true,
   "type": "module",

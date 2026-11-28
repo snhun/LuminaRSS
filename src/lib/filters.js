@@ -11,8 +11,23 @@ const VALID_FILTER_FIELDS = new Set(['all', 'title', 'author']);
 const MAX_FILTER_RULES = 200;
 const MAX_PATTERN_LEN = 200;
 const MAX_REGEX_INPUT_LEN = 1200;
-// Reject nested quantifiers such as (a+)+, (.*)*, ([a-z]+){2,} to prevent ReDoS
-const NESTED_QUANTIFIER_RE = /\([^()]*[+*][^()]*\)\s*[+*{]|\([^()]*\{\d+,\d*\}[^()]*\)\s*[+*{]/;
+// Patterns that backtrack exponentially on a failing match. `(a+)+`, `(.*)*` and
+// `([a-z]+){2,}` are the classic nested-quantifier shapes; `(a|aa)+` is the alternation
+// variant, which the nested-quantifier rule alone does not catch (measured: 80 ms at 32
+// characters, growing four-fold every two characters — a stored rule like that would freeze
+// the reader and the worker outright). Such a pattern falls back to a literal substring
+// search instead of running, which is the same treatment an invalid regex already gets.
+const UNSAFE_QUANTIFIER_RES = [
+  /\([^()]*[+*][^()]*\)\s*[+*{]/,
+  /\([^()]*\{\d+,\d*\}[^()]*\)\s*[+*{]/,
+  /\([^()]*\|[^()]*\)\s*[+*{]/,
+];
+// Only the flags the matcher can honour; anything else means "this was not a /regex/".
+const VALID_REGEX_FLAGS = /^[dgimsuvy]*$/;
+
+function hasUnsafeQuantifiers(body) {
+  return UNSAFE_QUANTIFIER_RES.some((re) => re.test(body));
+}
 
 // --- built-in pack vocabulary ----------------------------------------------
 // Patterns are composed from these lists so the intent stays readable and the tests
@@ -152,8 +167,24 @@ export function getArticleSearchText(article) {
   return combinedFields(getCachedFields(article)).all;
 }
 
+/** FNV-1a over the rule's own content, so a repaired id survives a page reload. */
+function ruleIdFrom(pattern, field, action, feedId) {
+  let hash = 2166136261;
+  const seed = `${pattern}\u0001${field}\u0001${action}\u0001${feedId}`;
+  for (let i = 0; i < seed.length; i++) {
+    hash ^= seed.charCodeAt(i);
+    hash = Math.imul(hash, 16777619);
+  }
+  return `rule_${(hash >>> 0).toString(36)}`;
+}
+
 /**
  * Sanitize and normalize raw filter rule objects loaded from storage or user input.
+ *
+ * A rule without an id (or with an id that collides with an earlier one) gets an id derived
+ * from its own content rather than a timestamp: sanitising runs on every storage read, so a
+ * clock-based id would hand the same rule a different identity each time the page reloaded —
+ * toggles and edits then addressed an id that no longer existed.
  */
 export function sanitizeFilterRules(rawRules) {
   if (!Array.isArray(rawRules)) return [];
@@ -165,18 +196,28 @@ export function sanitizeFilterRules(rawRules) {
     const pattern = String(r.pattern || '').trim().slice(0, MAX_PATTERN_LEN);
     if (!pattern) continue;
 
+    const field = VALID_FILTER_FIELDS.has(r.field) ? r.field : 'all';
+    const action = VALID_FILTER_ACTIONS.has(r.action) ? r.action : 'hide';
+    const feedId = typeof r.feedId === 'string' ? r.feedId.trim() : '';
+
     let id = String(r.id || '').trim();
     if (!id || seenIds.has(id)) {
-      id = `rule_${Date.now().toString(36)}_${cleaned.length}`;
+      const base = ruleIdFrom(pattern, field, action, feedId);
+      id = base;
+      let suffix = 2;
+      while (seenIds.has(id)) {
+        id = `${base}_${suffix}`;
+        suffix += 1;
+      }
     }
     seenIds.add(id);
 
     cleaned.push({
       id,
       pattern,
-      field: VALID_FILTER_FIELDS.has(r.field) ? r.field : 'all',
-      feedId: typeof r.feedId === 'string' ? r.feedId.trim() : '',
-      action: VALID_FILTER_ACTIONS.has(r.action) ? r.action : 'hide',
+      field,
+      feedId,
+      action,
       enabled: r.enabled !== false,
     });
 
@@ -339,8 +380,11 @@ function compilePattern(pattern) {
     if (lastSlash > 0) {
       const body = trimmed.slice(1, lastSlash);
       const rawFlags = trimmed.slice(lastSlash + 1);
-      const safeFlags = rawFlags.replace(/[^iu]/g, '') || 'i';
-      if (body && !NESTED_QUANTIFIER_RE.test(body)) {
+      // Everything after the closing slash has to *look* like flags. A path such as
+      // `/r/programming` used to be read as "pattern r, flags rogramming" — the unknown
+      // flags were dropped and the rule became `/r/i`, hiding every title with an "r" in it.
+      if (body && VALID_REGEX_FLAGS.test(rawFlags) && !hasUnsafeQuantifiers(body)) {
+        const safeFlags = rawFlags.replace(/[^iu]/g, '') || 'i';
         try {
           const re = new RegExp(body, safeFlags);
           return { type: 'regex', re };

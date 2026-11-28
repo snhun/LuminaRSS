@@ -12,7 +12,11 @@ import {
   getArticleBody,
   getSettings,
   getStorageUsage,
+  applyFlagsTable,
+  isPinnedArticle,
+  sanitizeColumnWidths,
   BODY_KEY_PREFIX,
+  STORAGE_DATA_KEYS,
   MAX_FEEDS,
   DEFAULT_MAX_ARTICLES_PER_FEED,
   ARTICLE_RETENTION_LIMITS,
@@ -44,6 +48,7 @@ import {
   applyI18nToDOM,
   importResultMessage,
   describeFeedError,
+  refreshSummary,
   languageSwitchLabel,
   formatRelativeTime,
   formatFullDateTime,
@@ -70,41 +75,56 @@ const RELOAD_DEBOUNCE_MS = 100;
 const MIN_CONTENT_WIDTH = 360;
 const RESIZER_TOTAL = 12; // two 6px drag handles
 
+/** Second sanitising stage: strip what the regex pass cannot see once the HTML is a tree. */
+function scrubElement(element) {
+  for (const attr of Array.from(element.attributes)) {
+    const name = attr.name.toLowerCase();
+    // `data-i18n*` would let feed content rewrite itself (or our chrome) on a language
+    // switch; `class` would let it reuse the reader's own component styles.
+    if (
+      name.startsWith('on')
+      || name.startsWith('data-i18n')
+      || name === 'class'
+      || UNSAFE_ATTRIBUTES.has(name)
+    ) {
+      element.removeAttribute(attr.name);
+      continue;
+    }
+    if (name === 'href' || name === 'src' || name === 'xlink:href' || name === 'poster' || name === 'action') {
+      const val = attr.value.replace(/[\u0000-\u0020]+/g, '');
+      const safeHref = name === 'href' && (val.startsWith('#') || /^mailto:/i.test(val));
+      const safeDataImg = name === 'src' && /^data:image\/(?:png|jpeg|jpg|gif|webp|avif);base64,/i.test(val);
+      if (!isSafeHttpUrl(val) && !safeHref && !safeDataImg) {
+        element.removeAttribute(attr.name);
+      }
+    }
+  }
+}
+
+/**
+ * Walk the parsed body and remove comments, forbidden elements and unsafe attributes.
+ *
+ * Iterative on purpose: article HTML is untrusted, and a body nested a few thousand
+ * elements deep (real feeds do this with generated markup) overflowed the call stack and
+ * left the reading pane blank for that article.
+ */
 function scrubDomSubtree(root) {
-  const nodes = Array.from(root.childNodes);
-  for (const node of nodes) {
-    if (node.nodeType === Node.COMMENT_NODE) {
-      node.remove();
-      continue;
-    }
-    if (node.nodeType !== Node.ELEMENT_NODE) continue;
-    if (FORBIDDEN_TAGS.has(node.tagName.toLowerCase())) {
-      node.remove();
-      continue;
-    }
-    for (const attr of Array.from(node.attributes)) {
-      const name = attr.name.toLowerCase();
-      // `data-i18n*` would let feed content rewrite itself (or our chrome) on a language
-      // switch; `class` would let it reuse the reader's own component styles.
-      if (
-        name.startsWith('on')
-        || name.startsWith('data-i18n')
-        || name === 'class'
-        || UNSAFE_ATTRIBUTES.has(name)
-      ) {
-        node.removeAttribute(attr.name);
+  const stack = [root];
+  while (stack.length > 0) {
+    const parent = stack.pop();
+    for (const node of Array.from(parent.childNodes)) {
+      if (node.nodeType === Node.COMMENT_NODE) {
+        node.remove();
         continue;
       }
-      if (name === 'href' || name === 'src' || name === 'xlink:href' || name === 'poster' || name === 'action') {
-        const val = attr.value.replace(/[\u0000-\u0020]+/g, '');
-        const safeHref = name === 'href' && (val.startsWith('#') || /^mailto:/i.test(val));
-        const safeDataImg = name === 'src' && /^data:image\/(?:png|jpeg|jpg|gif|webp|avif);base64,/i.test(val);
-        if (!isSafeHttpUrl(val) && !safeHref && !safeDataImg) {
-          node.removeAttribute(attr.name);
-        }
+      if (node.nodeType !== Node.ELEMENT_NODE) continue;
+      if (FORBIDDEN_TAGS.has(node.tagName.toLowerCase())) {
+        node.remove();
+        continue;
       }
+      scrubElement(node);
+      stack.push(node);
     }
-    scrubDomSubtree(node);
   }
 }
 
@@ -354,25 +374,6 @@ function clampNumber(value, min, max) {
   return Math.max(min, Math.min(max, value));
 }
 
-/** Clamp a stored pane split to its allowed range (the user's intent). */
-function clampToLimits(raw) {
-  const source = raw && typeof raw === 'object' ? raw : DEFAULT_COLUMNS;
-  const sidebarStored = Number(source.sidebar);
-  const listStored = Number(source.list);
-  return {
-    sidebar: clampNumber(
-      Number.isFinite(sidebarStored) ? Math.round(sidebarStored) : DEFAULT_COLUMNS.sidebar,
-      COLUMN_LIMITS.sidebar.min,
-      COLUMN_LIMITS.sidebar.max
-    ),
-    list: clampNumber(
-      Number.isFinite(listStored) ? Math.round(listStored) : DEFAULT_COLUMNS.list,
-      COLUMN_LIMITS.list.min,
-      COLUMN_LIMITS.list.max
-    ),
-  };
-}
-
 /**
  * Shrink a split that does not fit the current window, so the reading pane always keeps
  * MIN_CONTENT_WIDTH. This is a *display* adjustment only: the stored layout is never
@@ -393,7 +394,7 @@ function fitToViewport(widths) {
 
 /** Paint the split (view only). */
 function applyColumnWidths(raw) {
-  const widths = fitToViewport(clampToLimits(raw));
+  const widths = fitToViewport(sanitizeColumnWidths(raw));
   els.appShell.style.setProperty('--sidebar-w', `${widths.sidebar}px`);
   els.appShell.style.setProperty('--list-w', `${widths.list}px`);
   // Below this the wordmark would be a few pixels wide in English; drop it so the header
@@ -404,7 +405,7 @@ function applyColumnWidths(raw) {
 
 /** Persist the split the user actually chose. */
 function persistColumnWidths(raw) {
-  const widths = clampToLimits(raw);
+  const widths = sanitizeColumnWidths(raw);
   state.settings.columnWidths = widths;
   applyColumnWidths(widths);
   sendMessage({ type: 'UPDATE_SETTINGS', settings: { columnWidths: widths } }).catch(() => {});
@@ -434,7 +435,7 @@ function setupResizers() {
       event.preventDefault();
       pointerId = event.pointerId;
       startX = event.clientX;
-      startWidths = clampToLimits(state.settings.columnWidths);
+      startWidths = sanitizeColumnWidths(state.settings.columnWidths);
       dragWidths = null;
       resizing = true;
       handle.classList.add('is-active');
@@ -469,7 +470,7 @@ function setupResizers() {
       if (event.key !== 'ArrowLeft' && event.key !== 'ArrowRight') return;
       event.preventDefault();
       const step = event.shiftKey ? 40 : 16;
-      const next = clampToLimits(state.settings.columnWidths);
+      const next = sanitizeColumnWidths(state.settings.columnWidths);
       next[key] = clampNumber(
         next[key] + (event.key === 'ArrowRight' ? step : -step),
         COLUMN_LIMITS[key].min,
@@ -658,27 +659,6 @@ function updateActiveNavSelection() {
   }
 }
 
-const SVG_NS = 'http://www.w3.org/2000/svg';
-
-/** Neutral grey RSS glyph, used when the user turns feed icons off. */
-function createFeedFallbackIcon() {
-  const svg = document.createElementNS(SVG_NS, 'svg');
-  svg.setAttribute('class', 'feed-favicon-fallback');
-  svg.setAttribute('viewBox', '0 0 24 24');
-  svg.setAttribute('aria-hidden', 'true');
-  svg.setAttribute('focusable', 'false');
-  const dot = document.createElementNS(SVG_NS, 'circle');
-  dot.setAttribute('cx', '6.5');
-  dot.setAttribute('cy', '17.5');
-  dot.setAttribute('r', '2.4');
-  const inner = document.createElementNS(SVG_NS, 'path');
-  inner.setAttribute('d', 'M4 10a10 10 0 0 1 10 10');
-  const outer = document.createElementNS(SVG_NS, 'path');
-  outer.setAttribute('d', 'M4.5 4a15.5 15.5 0 0 1 15.5 15.5');
-  svg.append(dot, inner, outer);
-  return svg;
-}
-
 /**
  * Row tooltip: address, last successful refresh and the last failure. Kept as a function of
  * the feed record so the hover handler can rebuild it without repainting the sidebar.
@@ -731,8 +711,11 @@ function buildFeedRow(feed, unreadCount) {
   iconBtn.className = 'feed-icon-btn';
   iconBtn.dataset.feedRefresh = feed.id;
   setLabel(iconBtn, t('refreshFeedHint'));
+  // Neutral glyph instead of a favicon when the user turned icons off.
   iconBtn.appendChild(
-    state.settings.showFavicons === false ? createFeedFallbackIcon() : createFeedFavicon(feed)
+    state.settings.showFavicons === false
+      ? createIcon('rss', 'feed-favicon-fallback')
+      : createFeedFavicon(feed)
   );
   main.append(iconBtn, name);
   if (feed.lastError) {
@@ -1259,7 +1242,20 @@ function scheduleReload(kind) {
 const scheduleReloadState = () => scheduleReload('full');
 const scheduleSettingsReload = () => scheduleReload('settings');
 
+/**
+ * Remember where focus came from, so closing a dialog returns the user to the control that
+ * opened it instead of dropping focus onto the document body (which loses the keyboard
+ * position entirely for anyone not using a mouse).
+ */
+function rememberFocus() {
+  const active = document.activeElement;
+  modalReturnFocus = active && active !== document.body ? active : null;
+}
+
+let modalReturnFocus = null;
+
 function openFeedModal(editFeed = null) {
+  rememberFocus();
   const frag = document.createDocumentFragment();
   const folders = [...new Set(state.feeds.map((f) => (f.folder || '').trim()).filter(Boolean))];
   for (const folder of folders) {
@@ -1331,6 +1327,32 @@ async function setBuiltinExpanded(expanded) {
   showToast(t('genericError'));
 }
 
+/**
+ * Built-in rule hit counts, memoised per (article array, pack configuration).
+ *
+ * Only shown while the group is expanded, but every storage change re-renders an open rule
+ * panel, and each render walked every stored article once per rule. The article array and
+ * the settings values are replaced (not mutated) whenever they change, so identity and a
+ * small settings key are sound cache keys; a flag overlay invalidates it explicitly.
+ */
+let builtinHitsCache = null;
+
+function builtinRuleHits() {
+  const key = JSON.stringify([
+    state.settings.builtinFilters,
+    state.settings.builtinRuleState,
+    state.settings.builtinRuleEdits,
+  ]);
+  if (builtinHitsCache
+    && builtinHitsCache.articles === state.articles
+    && builtinHitsCache.key === key) {
+    return builtinHitsCache.hits;
+  }
+  const hits = countBuiltinRuleMatches(state.articles, state.settings);
+  builtinHitsCache = { articles: state.articles, key, hits };
+  return hits;
+}
+
 /** Built-in pack: collapsed by default, individually switchable, editable, never deletable. */
 function renderBuiltinRulesList() {
   const rules = getBuiltinFilterRules(state.settings);
@@ -1339,7 +1361,7 @@ function renderBuiltinRulesList() {
   // Measure the pack against the stored articles so a rule that misfires on these
   // feeds is visible (12 hits) instead of invisible until something disappears.
   // Only worth paying for while the group is open.
-  const hitsByRule = expanded ? countBuiltinRuleMatches(state.articles, state.settings) : new Map();
+  const hitsByRule = expanded ? builtinRuleHits() : new Map();
   const frag = document.createDocumentFragment();
 
   for (const rule of rules) {
@@ -1546,6 +1568,7 @@ function renderFilterRulesList() {
 }
 
 function openFilterModal() {
+  rememberFocus();
   const frag = document.createDocumentFragment();
   const allOpt = document.createElement('option');
   allOpt.value = '';
@@ -1595,11 +1618,30 @@ function restoreSettingsPreview() {
   applyFontSize(state.settings.fontSize);
 }
 
+/**
+ * Hide a dialog and hand focus back to whatever opened it. Kept separate from `closeModal`
+ * because the save handlers close their own dialog after a successful write.
+ */
+function hideModal(id) {
+  const target = MODALS[id];
+  if (!target) return;
+  target.hidden = true;
+  const back = modalReturnFocus;
+  modalReturnFocus = null;
+  if (back && back.isConnected !== false && typeof back.focus === 'function') {
+    try {
+      back.focus();
+    } catch (_) {
+      // The opener is gone (row rebuilt while the dialog was open); focus stays put.
+    }
+  }
+}
+
 /** Close a modal by id, undoing any live preview the settings modal applied. */
 function closeModal(id) {
   const target = MODALS[id];
   if (!target) return;
-  target.hidden = true;
+  hideModal(id);
   if (id === 'settingsModal') restoreSettingsPreview();
   if (id === 'filterModal') cancelRuleEdit();
 }
@@ -1624,6 +1666,7 @@ async function updateStorageSummary() {
 }
 
 async function openSettingsModal() {
+  rememberFocus();
   els.settingLang.value = state.settings.lang;
   els.settingTheme.value = state.settings.theme;
   els.settingFontSize.value = state.settings.fontSize;
@@ -1673,11 +1716,7 @@ async function refreshFeed(feedId) {
   try {
     showToast(t('refreshing'));
     const res = await sendMessage({ type: 'REFRESH_FEEDS', feedId });
-    if (res?.ok && (!res.errors || res.errors.length === 0)) {
-      showToast(res.newCount > 0 ? t('refreshComplete', { count: res.newCount }) : t('refreshNoNew'));
-    } else {
-      showToast(t('feedFetchFailed', { error: describeFeedError(res?.errors?.[0]?.error || res?.error) }));
-    }
+    showToast(refreshSummary(res, 1));
     await reloadState();
   } finally {
     refreshingFeedIds.delete(feedId);
@@ -1690,7 +1729,7 @@ async function deleteFeedFromReader(feedId) {
   if (!feed) return;
   if (!window.confirm(t('confirmDeleteFeed', { title: feed.title }))) return;
   state.feeds = state.feeds.filter((f) => f.id !== feedId);
-  state.articles = state.articles.filter((a) => a.feedId !== feedId || a.starred);
+  state.articles = state.articles.filter((a) => a.feedId !== feedId || isPinnedArticle(a));
   state.filterRules = state.filterRules.filter((r) => r.feedId !== feedId);
   rebuildIndexes();
   if (ui.selectedArticleId && !articleById.has(ui.selectedArticleId)) {
@@ -1700,6 +1739,44 @@ async function deleteFeedFromReader(feedId) {
   clearBodyCache();
   renderAll();
   await sendMessage({ type: 'DELETE_FEED', feedId });
+}
+
+/**
+ * Bulk "read" for one subscription, reached from its context menu. The ids are sent as one
+ * batch so the background performs a single flags write and one badge recompute.
+ */
+async function markFeedRead(feedId) {
+  const targets = state.articles.filter((art) => art.feedId === feedId && !art.read);
+  if (targets.length === 0) {
+    showToast(t('markFeedReadEmpty'));
+    return;
+  }
+  for (const art of targets) art.read = true;
+  updateSidebarCounts();
+  renderArticleList();
+  renderReaderPane(false).catch(() => {});
+  const res = await sendMessage({
+    type: 'MARK_ARTICLES_READ',
+    articleIds: targets.map((art) => art.id),
+  });
+  if (!res?.ok) {
+    showToast(t('genericError'));
+    return;
+  }
+  showToast(t('markFeedReadDone', { count: targets.length }));
+}
+
+/** Copy the (canonical) feed address, for pasting into another reader. */
+async function copyFeedUrl(feedId) {
+  const feed = feedById.get(feedId);
+  if (!feed || !isSafeHttpUrl(feed.url)) return;
+  try {
+    await navigator.clipboard.writeText(feed.url);
+    showToast(t('feedUrlCopied'));
+  } catch (_) {
+    // Clipboard permission denied: nothing was copied, so say so instead of lying.
+    showToast(t('genericError'));
+  }
 }
 
 function editFeedFromReader(feedId) {
@@ -1735,7 +1812,7 @@ function openFeedMenu(feedId, x, y, anchorRow = null) {
   // paint and headless runs where layout is unavailable.
   const box = els.feedMenu.getBoundingClientRect?.() || { width: 0, height: 0 };
   const width = box.width || 184;
-  const height = box.height || 118;
+  const height = box.height || 196;
   const viewportW = window.innerWidth || 1024;
   const viewportH = window.innerHeight || 768;
   const margin = 8;
@@ -1757,6 +1834,8 @@ function runFeedMenuAction(action) {
   closeFeedMenu();
   if (!feedId || !action) return;
   if (action === 'refresh') refreshFeed(feedId);
+  else if (action === 'markRead') markFeedRead(feedId);
+  else if (action === 'copyUrl') copyFeedUrl(feedId);
   else if (action === 'edit') editFeedFromReader(feedId);
   else if (action === 'delete') deleteFeedFromReader(feedId);
 }
@@ -2134,22 +2213,8 @@ on(els.refreshAllBtn, 'click', async () => {
   } finally {
     els.refreshAllBtn.disabled = false;
   }
-  if (res?.ok) {
-    const failed = res.errors?.length || 0;
-    let message;
-    if (failed > 0 && res.newCount === 0 && failed === state.feeds.length) {
-      message = t('feedFetchFailed', { error: describeFeedError(res.errors[0].error) });
-    } else if (failed > 0) {
-      message = t('refreshPartialError', { count: res.newCount, failed });
-    } else {
-      message = res.newCount > 0 ? t('refreshComplete', { count: res.newCount }) : t('refreshNoNew');
-    }
-    if (res.cooling > 0) message = `${message} · ${t('refreshCooling', { n: res.cooling })}`;
-    showToast(message);
-    await reloadState();
-  } else {
-    showToast(t('feedFetchFailed', { error: describeFeedError(res?.error) }));
-  }
+  showToast(refreshSummary(res, state.feeds.length));
+  if (res?.ok) await reloadState();
 });
 
 on(els.markAllReadBtn, 'click', async () => {
@@ -2285,7 +2350,7 @@ on(els.feedForm, 'submit', async (e) => {
         feed.customTitle = true;
       }
       feed.folder = nextFolder;
-      els.feedModal.hidden = true;
+      hideModal('feedModal');
       renderSidebar();
       renderArticleList();
       renderReaderPane(false).catch(() => {});
@@ -2321,7 +2386,7 @@ on(els.feedForm, 'submit', async (e) => {
     els.feedSubmitBtn.textContent = t('subscribe');
   }
   if (res?.ok) {
-    els.feedModal.hidden = true;
+    hideModal('feedModal');
     showToast(t('feedAddedSuccess', { title: res.feed?.title || url }));
     await reloadState();
   } else if (res?.error === 'ALREADY_EXISTS') {
@@ -2368,12 +2433,16 @@ on(els.saveSettingsBtn, 'click', async () => {
   if (res?.ok) {
     state.settings = res.settings;
     setLanguage(state.settings.lang);
-    els.settingsModal.hidden = true;
-    // Turning the cleanup on can remove articles right away, so reload instead of
-    // repainting the stale list.
-    if (res.pruned > 0) {
+    hideModal('settingsModal');
+    // Turning the cleanup on, or lowering the retention limit, can remove articles right
+    // away: reload instead of repainting the stale list.
+    const pruned = Number(res.pruned) || 0;
+    const trimmed = Number(res.trimmed) || 0;
+    if (pruned > 0 || trimmed > 0) {
       await reloadState();
-      showToast(t('autoPruneDone', { count: res.pruned }));
+      showToast(pruned > 0
+        ? t('autoPruneDone', { count: pruned })
+        : t('retentionTrimmed', { count: trimmed }));
     } else {
       renderAll(false);
     }
@@ -2388,7 +2457,7 @@ on(els.clearReadBtn, 'click', async () => {
   const res = await sendMessage({ type: 'CLEAR_READ_ARTICLES' });
   const removed = res?.ok ? (res.removed || 0) : 0;
   if (removed > 0) {
-    state.articles = state.articles.filter((a) => !a.read || a.starred);
+    state.articles = state.articles.filter((a) => !a.read || isPinnedArticle(a));
     rebuildIndexes();
     clearBodyCache();
     if (ui.selectedArticleId && !articleById.has(ui.selectedArticleId)) {
@@ -2412,7 +2481,10 @@ on(els.opmlFileInput, 'change', async (e) => {
       return;
     }
     const text = await file.text();
-    const entries = parseOpml(text, t('defaultFolder'));
+    // No folder argument: an entry that sits outside an outline group stays ungrouped, which
+    // is what the exporter wrote. Giving it the UI label here made every export/import round
+    // trip invent a folder.
+    const entries = parseOpml(text);
     if (entries.length === 0) {
       showToast(t('opmlImportEmpty'));
     } else {
@@ -2573,10 +2645,6 @@ extApi.runtime.onMessage.addListener((message, _sender, sendResponse) => {
   return false;
 });
 
-// Keys that change the article set or its flags. `articleFlags` is a separate key since the
-// flags moved out of the rows, and forgetting it here froze read/star state in other tabs.
-const DATA_CHANGE_KEYS = ['feeds', 'articles', 'articleFlags', 'filterRules'];
-
 extApi.storage.onChanged.addListener((changes, area) => {
   if (area !== 'local') return;
   for (const key of Object.keys(changes)) {
@@ -2588,8 +2656,35 @@ extApi.storage.onChanged.addListener((changes, area) => {
       }
     }
   }
+
+  // A flag-only write (read / star / kept) is the most frequent change by far, and the
+  // background always sends the whole flags table with it. Overlaying that table on the
+  // rows already in memory is a single pass over booleans; re-reading the store instead
+  // meant deserialising and re-hydrating every article just because one was opened.
+  const flagOnly = Boolean(changes.articleFlags)
+    && !STORAGE_DATA_KEYS.some((key) => key !== 'articleFlags' && changes[key]);
+  if (flagOnly) {
+    // A missing `newValue` means the key was removed, i.e. every flag was cleared.
+    let changed = applyFlagsTable(state.articles, changes.articleFlags.newValue || {});
+    // Read marks that are still queued for the background must survive another tab's write,
+    // otherwise an article the user just opened flips back to unread for half a second.
+    if (pendingReadIds.size > 0) {
+      for (const art of state.articles) {
+        if (!art.read && pendingReadIds.has(art.id)) {
+          art.read = true;
+          changed = true;
+        }
+      }
+    }
+    if (!changed) return;
+    builtinHitsCache = null;
+    rebuildIndexes();
+    renderAll(false);
+    return;
+  }
+
   // Always reconcile: a refresh finishing behind our own write must not be dropped.
-  if (DATA_CHANGE_KEYS.some((key) => changes[key])) {
+  if (STORAGE_DATA_KEYS.some((key) => changes[key])) {
     scheduleReloadState();
   } else if (changes.settings) {
     scheduleSettingsReload();

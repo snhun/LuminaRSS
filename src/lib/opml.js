@@ -12,7 +12,29 @@ function escapeXml(str) {
     .replace(/'/g, '&apos;');
 }
 
-export function parseOpml(xmlText, defaultFolder = '默认分组') {
+/**
+ * `feed://` (and its podcast cousins) is a common spelling in exports from older readers.
+ * It means "the HTTP URL that follows", not a distinct protocol, so it is normalised instead
+ * of being dropped as a non-http(s) entry.
+ */
+function normalizeXmlUrl(raw) {
+  const url = String(raw || '').trim();
+  if (!url) return '';
+  const prefixed = url.match(/^(?:feed|itpc|pcast):(.*)$/i);
+  if (!prefixed) return url;
+  const rest = prefixed[1].replace(/^\/\//, '');
+  return /^https?:\/\//i.test(rest) ? rest : `https://${rest}`;
+}
+
+/**
+ * Parse an OPML document.
+ *
+ * @param {string} xmlText
+ * @param {string} [defaultFolder] folder assigned to entries that sit outside any outline
+ *   group. Defaults to none, so exporting flat feeds and importing them again is lossless
+ *   (the reader displays an empty folder under its own "default folder" label).
+ */
+export function parseOpml(xmlText, defaultFolder = '') {
   if (!xmlText || typeof xmlText !== 'string') return [];
   const cleaned = stripXmlComments(xmlText.replace(/^\uFEFF/, ''));
   const results = [];
@@ -35,11 +57,13 @@ export function parseOpml(xmlText, defaultFolder = '默认分组') {
     }
 
     const attrs = parseAttributes(attrStr);
-    const xmlUrl = (attrs.xmlurl || '').trim();
+    const xmlUrl = normalizeXmlUrl(attrs.xmlurl);
     const title = (attrs.title || attrs.text || '').trim();
 
     if (xmlUrl) {
-      const normalizedKey = xmlUrl.toLowerCase();
+      // One file often lists the same feed twice with and without a trailing slash; treating
+      // those as two subscriptions would store every article of that feed twice.
+      const normalizedKey = xmlUrl.replace(/\/+$/, '').toLowerCase();
       if (/^https?:\/\//i.test(xmlUrl) && !seen.has(normalizedKey)) {
         seen.add(normalizedKey);
         results.push({

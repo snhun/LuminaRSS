@@ -52,6 +52,8 @@ store.set('filterRules', []);
 
 const sent = [];
 const storageListeners = [];
+// Every `storage.local.get` is counted: the flags-only fast path must not read the store.
+let storageReads = 0;
 
 globalThis.chrome = {
   runtime: {
@@ -73,6 +75,7 @@ globalThis.chrome = {
   storage: {
     local: {
       async get(keys) {
+        storageReads += 1;
         if (keys === null || keys === undefined) return Object.fromEntries(store);
         const list = Array.isArray(keys) ? keys : [keys];
         const out = {};
@@ -81,7 +84,11 @@ globalThis.chrome = {
       },
       async set(obj) {
         for (const [key, value] of Object.entries(obj)) store.set(key, value);
-        for (const fn of storageListeners) fn(Object.fromEntries(Object.keys(obj).map((k) => [k, {}])), 'local');
+        // Real `chrome.storage.onChanged` events carry `{newValue}`; the reader relies on it
+        // to apply a flags write without re-reading the store.
+        for (const fn of storageListeners) {
+          fn(Object.fromEntries(Object.keys(obj).map((k) => [k, { newValue: obj[k] }])), 'local');
+        }
       },
       async remove(keys) {
         for (const key of Array.isArray(keys) ? keys : [keys]) store.delete(key);
@@ -584,7 +591,11 @@ byId('feedTree').dispatchEvent({ type: 'contextmenu', target: feedRow, clientX: 
 await tick(10);
 const feedMenu = byId('feedMenu');
 assert.equal(feedMenu.hidden, false, 'right-click opens the feed menu');
-assert.equal(feedMenu.querySelectorAll('[data-menu-action]').length, 3, 'refresh / edit / delete');
+assert.equal(
+  feedMenu.querySelectorAll('[data-menu-action]').length,
+  5,
+  'refresh / mark all read / copy address / edit / delete'
+);
 doc.dispatchEvent({ type: 'keydown', key: 'Escape' });
 await tick(10);
 assert.equal(feedMenu.hidden, true, 'Esc closes the feed menu');
@@ -601,6 +612,38 @@ assert.equal(byId('feedUrlInput').value, 'https://a.test/rss');
 byId('feedModal').querySelector('[data-close="feedModal"]').dispatchEvent({ type: 'click' });
 await tick(10);
 assert.equal(feedMenu.hidden, true, 'choosing an action closes the menu');
+
+// Bulk actions in the same menu: "mark all read" is one batched write for that feed only,
+// and "copy address" never touches the background.
+// The flags table is overlaid in place (the store keeps the fixture rows as they are, so a
+// later full reload still sees the original inline flags).
+for (const listener of storageListeners) listener({ articleFlags: { newValue: {} } }, 'local');
+await tick(200);
+assert.equal(byId('countUnread').textContent, '2', 'the fixtures are unread again');
+byId('feedTree').dispatchEvent({ type: 'contextmenu', target: feedRow, clientX: 40, clientY: 60 });
+await tick(10);
+menuItem('markRead').dispatchEvent({ type: 'click', target: menuItem('markRead') });
+await tick(40);
+const markReadMessage = sent.filter((m) => m.type === 'MARK_ARTICLES_READ').pop();
+assert.ok(markReadMessage, 'marking a feed read goes through one batched message');
+assert.equal(markReadMessage.articleIds.length, 3, 'every unread article of that feed is included');
+assert.equal(byId('countUnread').textContent, '0', 'and the unread counter drops to zero');
+assert.match(toast.textContent, /3/, 'the toast reports how many articles were marked');
+toast.textContent = '';
+
+let copiedFeedUrl = '';
+Object.defineProperty(globalThis, 'navigator', {
+  configurable: true,
+  value: { clipboard: { writeText: async (text) => { copiedFeedUrl = text; } } },
+});
+byId('feedTree').dispatchEvent({ type: 'contextmenu', target: feedRow, clientX: 40, clientY: 60 });
+await tick(10);
+menuItem('copyUrl').dispatchEvent({ type: 'click', target: menuItem('copyUrl') });
+await tick(20);
+assert.equal(copiedFeedUrl, 'https://a.test/rss', 'the row menu copies the feed address');
+assert.equal(toast.textContent, '订阅地址已复制');
+toast.textContent = '';
+assertNoToast('feed menu bulk actions');
 
 // The card still selects on click; the feed label is plain text again (no refresh control).
 const cardFeedName = byId('articleList').querySelector('.card-feed-name');
@@ -629,21 +672,36 @@ menuItem('delete').dispatchEvent({ type: 'click', target: menuItem('delete') });
 await tick(40);
 assert.ok(sent.some((m) => m.type === 'DELETE_FEED' && m.feedId === 'f1'), 'menu "delete" unsubscribes');
 assert.equal(byId('feedTree').querySelector('[data-feed-id="f1"]'), null, 'the row is gone');
+// The background rewrote the stored rows when the feed went away. Mirror that in the mock
+// store, or the next flags event would be judged against a state no browser can have.
+store.set(
+  'articles',
+  (store.get('articles') || []).filter((a) => a.feedId !== 'f1' || a.starred)
+);
 assertNoToast('feed menu actions');
 
 // A read/star change written by another tab only touches the flags key; it must still repaint.
-// Everything is marked read before this point, so clearing the table has to flip both counts:
-// a1 and a2 become unread again (a3 stays filtered by the built-in tag rule).
+// Everything is marked read before this point, so clearing the table has to flip the count:
+// the surviving a2 (starred, and therefore kept when its feed was deleted) is unread again.
 assert.equal(byId('countUnread').textContent, '0', 'precondition: the list starts fully read');
 store.set('articleFlags', {});
-for (const listener of storageListeners) listener({ articleFlags: {} }, 'local');
+const readsBeforeFlags = storageReads;
+for (const listener of storageListeners) listener({ articleFlags: { newValue: {} } }, 'local');
 await tick(200);
 assert.equal(
   byId('countUnread').textContent,
-  '2',
+  '1',
   'a flags-only change from another tab is applied'
 );
 assert.equal(byId('countStarred').textContent, '0', 'and its star changes show up too');
+assert.equal(
+  storageReads,
+  readsBeforeFlags,
+  'a flags-only change is applied in place instead of re-reading the whole store'
+);
+const revivedCard = byId('articleList').querySelector('.article-card[data-article-id="a2"]');
+assert.ok(revivedCard, 'the revived article is still listed');
+assert.equal(revivedCard.classList.contains('is-read'), false, 'and it is repainted as unread');
 
 // A settings-only change repaints without reloading the article store.
 const settingsBeforeTheme = store.get('settings');
@@ -708,4 +766,4 @@ await tick(10);
 assert.equal(toast.textContent, '扩展已更新，请刷新此页面');
 
 console.error = originalError;
-console.log(`READER DOM SMOKE PASSED: initial render, collapse toggle, language switch, article selection, mark-all-read, settings and filter modals, search (${sent.length} background messages).`);
+console.log(`READER DOM SMOKE PASSED: initial render, collapse toggle, language switch, article selection, mark-all-read, feed menu actions, settings and filter modals, search (${sent.length} background messages).`);

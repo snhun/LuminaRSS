@@ -90,6 +90,17 @@ const ICONS = {
     ['path', { d: 'M12 4.5V19' }],
     ['path', { d: 'M6 13l6 6 6-6' }],
   ],
+  // Neutral subscription glyph, shown instead of a site favicon when the user turns icons
+  // off. The dot inherits `fill` from the caller's CSS, so it stays solid there.
+  link: [
+    ['path', { d: 'M10 13.5a4 4 0 0 0 5.7 0l2.6-2.6a4 4 0 0 0-5.7-5.7l-1.3 1.3' }],
+    ['path', { d: 'M14 10.5a4 4 0 0 0-5.7 0l-2.6 2.6a4 4 0 0 0 5.7 5.7l1.3-1.3' }],
+  ],
+  rss: [
+    ['circle', { cx: 6.5, cy: 17.5, r: 2.4 }],
+    ['path', { d: 'M4 10a10 10 0 0 1 10 10' }],
+    ['path', { d: 'M4.5 4a15.5 15.5 0 0 1 15.5 15.5' }],
+  ],
 };
 
 /** Build an `<svg>` element for `name` (unknown names yield an empty icon). */

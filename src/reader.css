@@ -337,6 +337,13 @@ html, body {
   background: var(--bg-hover);
 }
 
+/* Separates the destructive action from the everyday ones. */
+.context-menu-sep {
+  height: 1px;
+  margin: 2px 4px;
+  background: var(--border-color);
+}
+
 .context-menu-item.is-danger {
   color: var(--danger);
 }

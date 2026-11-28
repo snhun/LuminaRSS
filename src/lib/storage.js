@@ -72,14 +72,67 @@ export function pruneExpiredArticles(articles, days, now = Date.now()) {
   return removed > 0 ? { kept, removed } : { kept: articles, removed: 0 };
 }
 
+/**
+ * Articles the user explicitly asked to keep: starred, or "kept" (filter-exempt) in the
+ * filtered view. Both are an explicit "I want this one", so every retention path — the
+ * per-feed limit, the age cleanup, quota recovery and "clean up read articles" — has to
+ * honour them the same way.
+ */
+export function isPinnedArticle(article) {
+  return Boolean(article && (article.starred || article.filterExempt));
+}
+
+/**
+ * Enforce the per-feed retention limit over the stored articles.
+ *
+ * Mirrors what a refresh does when it merges a feed (pinned articles are never dropped, the
+ * newest `maxPerFeed` of the rest are kept), so lowering the limit in the settings panel
+ * takes effect immediately instead of waiting for the next scheduled refresh — a manual-only
+ * setup would otherwise keep the old, higher limit forever.
+ *
+ * The array is expected newest-first, which is how every save writes it.
+ *
+ * @param {Array<object>} articles
+ * @param {number} maxPerFeed
+ * @returns {{kept: Array<object>, removed: number}}
+ */
+export function trimToRetentionLimit(articles, maxPerFeed) {
+  if (!Array.isArray(articles)) return { kept: [], removed: 0 };
+  const limit = Number(maxPerFeed);
+  if (!Number.isFinite(limit) || limit <= 0) return { kept: articles, removed: 0 };
+  const cap = Math.floor(limit);
+  const perFeed = new Map();
+  const kept = [];
+  let removed = 0;
+
+  for (const article of articles) {
+    if (!article || typeof article !== 'object') {
+      removed += 1;
+      continue;
+    }
+    if (isPinnedArticle(article)) {
+      kept.push(article);
+      continue;
+    }
+    const feedId = article.feedId || '';
+    const used = perFeed.get(feedId) || 0;
+    if (used >= cap) {
+      removed += 1;
+      continue;
+    }
+    perFeed.set(feedId, used + 1);
+    kept.push(article);
+  }
+  return removed > 0 ? { kept, removed } : { kept: articles, removed: 0 };
+}
+
 /** Default and allowed range for the per-feed article retention setting. */
 export const DEFAULT_MAX_ARTICLES_PER_FEED = 50;
 export const ARTICLE_RETENTION_LIMITS = Object.freeze({ min: 20, max: 200 });
-// Retention default shipped before this version; installs still carrying that untouched
-// value are moved to the new default once (see sanitizeSettings).
-const LEGACY_MAX_ARTICLES_DEFAULT = 80;
-// Stamped into the settings so the migration above runs exactly once per install: a value
-// the user picks *after* upgrading must never be overwritten by it again.
+// Stamped into the settings on every write. Kept for future one-time migrations; the value
+// itself is not retro-fitted: `80` is a normal choice in the range the UI offers, so a stored
+// 80 cannot be told apart from "the old default", and silently lowering it to 50 would trim
+// real articles. A shipped default only applies to installs that never chose a value.
 const SETTINGS_DEFAULTS_VERSION = 2;
 
 /** Default split of the three reader panes (sidebar / article list / content). */
@@ -96,6 +149,27 @@ function enqueueStorageWrite(fn) {
   const next = writeQueue.then(fn, fn);
   writeQueue = next.catch(() => {});
   return next;
+}
+
+/**
+ * Storage keys whose change means "the article set or its metadata moved".
+ * Shared with the two UI pages so a new key cannot be added to one listener and forgotten
+ * in the other (which silently froze read/star state in the second tab).
+ */
+export const STORAGE_DATA_KEYS = Object.freeze(['feeds', 'articles', 'articleFlags', 'filterRules']);
+
+/**
+ * Last settings object this context read or wrote.
+ *
+ * Only the background worker writes settings, so within it this stays authoritative; it
+ * spares the unread-badge pass (which runs after every single read/star toggle) a fresh
+ * `storage.local.get('settings')` round trip.
+ */
+let settingsCache = null;
+
+function rememberSettings(settings) {
+  if (settings && typeof settings === 'object') settingsCache = settings;
+  return settings;
 }
 
 export const DEFAULT_SETTINGS = {
@@ -140,7 +214,6 @@ export function sanitizeSettings(raw) {
   const interval = Number(merged.refreshInterval);
   const maxArt = Number(merged.maxArticlesPerFeed);
   const pruneDays = Number(merged.autoPruneDays);
-  const defaultsVersion = Number((raw && raw.defaultsVersion) || 0);
   const next = {
     lang: merged.lang === 'en' ? 'en' : 'zh_CN',
     theme: VALID_THEMES.has(merged.theme) ? merged.theme : 'system',
@@ -167,13 +240,6 @@ export function sanitizeSettings(raw) {
     autoPruneDays: AUTO_PRUNE_DAYS.includes(pruneDays) ? pruneDays : 0,
     defaultsVersion: SETTINGS_DEFAULTS_VERSION,
   };
-
-  // One-time upgrade: an install that never left the old shipped default follows the new
-  // one. Anything else (the user chose a value) is left untouched, forever.
-  if (defaultsVersion < SETTINGS_DEFAULTS_VERSION
-    && next.maxArticlesPerFeed === LEGACY_MAX_ARTICLES_DEFAULT) {
-    next.maxArticlesPerFeed = DEFAULT_MAX_ARTICLES_PER_FEED;
-  }
   return next;
 }
 
@@ -316,7 +382,7 @@ export async function getStorageState() {
   const data = await extApi.storage.local.get([
     'feeds', 'articles', 'articleFlags', 'settings', 'filterRules',
   ]);
-  const settings = sanitizeSettings(data.settings);
+  const settings = rememberSettings(sanitizeSettings(data.settings));
   return {
     feeds: normalizeFeeds(data.feeds),
     articles: normalizeArticles(data.articles, data.articleFlags),
@@ -353,7 +419,7 @@ export async function getArticleBody(articleId) {
  */
 export async function getSettings() {
   const data = await extApi.storage.local.get('settings');
-  return sanitizeSettings(data.settings);
+  return rememberSettings(sanitizeSettings(data.settings));
 }
 
 export function saveSettings(partial) {
@@ -371,7 +437,7 @@ export function saveSettings(partial) {
       builtinRuleState: { ...current.builtinRuleState, ...(patch.builtinRuleState || {}) },
     });
     await extApi.storage.local.set({ settings: next });
-    return next;
+    return rememberSettings(next);
   });
 }
 
@@ -392,12 +458,31 @@ export function saveFeedsOnly(feeds) {
   });
 }
 
+// `storage.local.getKeys()` (Chromium 130+, Firefox 63+) answers from the key index. Older
+// Chromium has no such method, and the only other way to enumerate keys is `get(null)` —
+// which deserialises *every* body into the worker's heap at once. That is the one call that
+// could turn a routine cleanup into an out-of-memory worker kill, so it is bounded below.
+const ORPHAN_SCAN_MAX_BYTES = 8 * 1024 * 1024;
+
+/** @returns {Promise<string[]|null>} every stored key, or null when that is too expensive. */
 async function getAllStorageKeys() {
-  if (typeof extApi.storage.local.getKeys === 'function') {
-    return await extApi.storage.local.getKeys();
+  const area = extApi.storage ? extApi.storage.local : null;
+  if (!area) return null;
+  if (typeof area.getKeys === 'function') {
+    try {
+      return await area.getKeys();
+    } catch (_) {
+      // Fall through to the bounded dump below.
+    }
   }
-  const all = await extApi.storage.local.get(null);
-  return Object.keys(all || {});
+  const used = await getStorageUsage();
+  if (used > ORPHAN_SCAN_MAX_BYTES) return null;
+  try {
+    const all = await area.get(null);
+    return Object.keys(all || {});
+  } catch (_) {
+    return null;
+  }
 }
 
 /**
@@ -406,6 +491,9 @@ async function getAllStorageKeys() {
 async function pruneOrphanBodies(articles) {
   const validKeys = new Set(articles.map((a) => bodyKey(a.id)));
   const allKeys = await getAllStorageKeys();
+  // A store too large to enumerate stays as it is: the bodies are a cache, and the budget
+  // pass in `trimBodyStorage` still bounds the total.
+  if (!allKeys) return 0;
   const stale = allKeys.filter(
     (k) => (k.startsWith(BODY_KEY_PREFIX) && !validKeys.has(k)) || k === 'articleBodies'
   );
@@ -469,8 +557,8 @@ export function saveFeedsAndArticles(
     } catch (err) {
       if (!/quota/i.test(String(err?.message || err))) throw err;
 
-      // Stage 1: drop read unstarred articles + prune orphan bodies + tighter body cap
-      savedArticles = articles.filter((a) => !a.read || a.starred);
+      // Stage 1: drop read, unpinned articles + prune orphan bodies + tighter body cap
+      savedArticles = articles.filter((a) => !a.read || isPinnedArticle(a));
       await pruneOrphanBodies(savedArticles);
       prunedAlready = true;
 
@@ -481,10 +569,10 @@ export function saveFeedsAndArticles(
       } catch (err2) {
         if (!/quota/i.test(String(err2?.message || err2))) throw err2;
 
-        // Stage 2: keep all starred + newest half of unread unstarred, skip new bodies
-        const starred = savedArticles.filter((a) => a.starred);
-        const unread = savedArticles.filter((a) => !a.starred);
-        savedArticles = [...starred, ...unread.slice(0, Math.max(20, Math.floor(unread.length / 2)))]
+        // Stage 2: keep everything pinned + newest half of the rest, skip new bodies
+        const pinned = savedArticles.filter(isPinnedArticle);
+        const unread = savedArticles.filter((a) => !isPinnedArticle(a));
+        savedArticles = [...pinned, ...unread.slice(0, Math.max(20, Math.floor(unread.length / 2)))]
           .sort((a, b) => (b.publishedAt || 0) - (a.publishedAt || 0));
         await pruneOrphanBodies(savedArticles);
         await extApi.storage.local.set(buildPayload(feeds, savedArticles, null));
@@ -517,7 +605,7 @@ export async function updateUnreadBadge(articlesArg = null, filterRulesArg = nul
       if (!filterRules) filterRules = state.filterRules;
       settings = state.settings;
     }
-    const compiled = compileFilterRules(filterRules, settings || await getSettings());
+    const compiled = compileFilterRules(filterRules, settings || settingsCache || await getSettings());
     let unread = 0;
     for (const a of articles) {
       if (!a.read && !isArticleHidden(a, compiled)) unread += 1;
@@ -579,6 +667,40 @@ export async function trimBodyStorage(articles) {
     }
   }
   return removed;
+}
+
+/**
+ * Overlay a stored flags table onto already-hydrated articles, in place.
+ *
+ * The bit layout stays private to this module, so a page that receives the flags table from
+ * a storage event can update its rows without re-reading (and re-hydrating) the whole store.
+ *
+ * @param {Array<object>} articles hydrated article objects, mutated in place
+ * @param {object|null|undefined} table `articleFlags`
+ * @returns {boolean} whether any flag actually changed
+ */
+export function applyFlagsTable(articles, table) {
+  if (!Array.isArray(articles) || !table || typeof table !== 'object') return false;
+  let changed = false;
+  for (const article of articles) {
+    if (!article || typeof article !== 'object') continue;
+    const flags = Number(table[article.id]) || 0;
+    const read = (flags & FLAG_READ) !== 0;
+    const starred = (flags & FLAG_STARRED) !== 0;
+    const exempt = (flags & FLAG_EXEMPT) !== 0;
+    if (
+      article.read !== read
+      || article.starred !== starred
+      || Boolean(article.filterExempt) !== exempt
+    ) {
+      changed = true;
+    }
+    article.read = read;
+    article.starred = starred;
+    if (exempt) article.filterExempt = true;
+    else delete article.filterExempt;
+  }
+  return changed;
 }
 
 /**

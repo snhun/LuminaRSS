@@ -8,7 +8,7 @@ import {
   openReaderPage,
   detectActiveTabFeeds,
 } from './lib/browser-api.js';
-import { getStorageState, normalizeFeedUrl, MAX_FEEDS } from './lib/storage.js';
+import { getStorageState, normalizeFeedUrl, STORAGE_DATA_KEYS, MAX_FEEDS } from './lib/storage.js';
 import { compileFilterRules } from './lib/filters.js';
 import { hydrateIcons, setIcon, themeIconName } from './lib/icons.js';
 import { collectUnread } from './lib/view.js';
@@ -18,6 +18,7 @@ import {
   t,
   applyI18nToDOM,
   describeFeedError,
+  refreshSummary,
   languageSwitchLabel,
   formatRelativeTime,
 } from './lib/i18n.js';
@@ -276,22 +277,8 @@ els.refreshBtn.addEventListener('click', async () => {
   showToast(t('refreshing'));
   const res = await sendMessage({ type: 'REFRESH_FEEDS' });
   els.refreshBtn.disabled = false;
-  if (res?.ok) {
-    const failed = res.errors?.length || 0;
-    let message;
-    if (failed > 0 && res.newCount === 0 && failed === state.feeds.length) {
-      message = t('feedFetchFailed', { error: describeFeedError(res.errors[0].error) });
-    } else if (failed > 0) {
-      message = t('refreshPartialError', { count: res.newCount, failed });
-    } else {
-      message = res.newCount > 0 ? t('refreshComplete', { count: res.newCount }) : t('refreshNoNew');
-    }
-    if (res.cooling > 0) message = `${message} · ${t('refreshCooling', { n: res.cooling })}`;
-    showToast(message);
-    await reloadState();
-  } else {
-    showToast(t('feedFetchFailed', { error: describeFeedError(res?.error) }));
-  }
+  showToast(refreshSummary(res, state.feeds.length));
+  if (res?.ok) await reloadState();
 });
 
 els.quickAddForm.addEventListener('submit', async (e) => {
@@ -324,11 +311,11 @@ els.quickAddForm.addEventListener('submit', async (e) => {
 
 // `articleFlags` is a separate key (read/star/kept live there), so a change made in another
 // tab has to trigger a reload here as well or the unread badge and list go stale.
-const DATA_CHANGE_KEYS = ['feeds', 'articles', 'articleFlags', 'settings', 'filterRules'];
+const POPUP_CHANGE_KEYS = [...STORAGE_DATA_KEYS, 'settings'];
 
 extApi.storage.onChanged.addListener((changes, area) => {
   if (area !== 'local') return;
-  if (DATA_CHANGE_KEYS.some((key) => changes[key])) {
+  if (POPUP_CHANGE_KEYS.some((key) => changes[key])) {
     reloadState();
   }
 });
