@@ -62,13 +62,19 @@ globalThis.chrome = {
     setPopup: async () => {},
   },
   tabs: {
-    query: async () => [],
+    // The popup runs on this tab, which advertises one feed (see `scripting` below).
+    query: async () => ([{ id: 11, url: 'https://blog.test/post', active: true, currentWindow: true }]),
     update: async () => ({}),
     create: async () => { createdTabs += 1; return { id: 7 }; },
     sendMessage: async () => ({ ok: true }),
   },
   windows: { update: async () => ({}) },
-  scripting: { executeScript: async () => [] },
+  scripting: {
+    executeScript: async () => ([{
+      frameId: 0,
+      result: [{ url: 'https://blog.test/feed.xml', title: 'Blog feed', type: 'application/rss+xml' }],
+    }]),
+  },
 };
 
 const { doc } = installGlobals({ html, url: 'chrome-extension://test/popup.html' });
@@ -89,7 +95,21 @@ assert.equal(byId('unreadBadge').textContent, '2');
 assert.equal(byId('unreadBadge').hidden, false);
 assert.equal(byId('articleList').querySelectorAll('.article-item[data-article-id]').length, 2);
 assert.equal(byId('emptyState').hidden, true);
-assert.equal(byId('detectedSection').hidden, true);
+// Feed discovery: the page's <link rel="alternate"> shows up with a one-click subscribe button
+assert.equal(byId('detectedSection').hidden, false, 'the detected feeds panel is shown');
+assert.equal(byId('detectedTitle').textContent, '当前页面发现的订阅源');
+const detectedRows = byId('detectedList').querySelectorAll('.detected-item');
+assert.equal(detectedRows.length, 1, 'the page feed is listed once');
+assert.ok(detectedRows[0].textContent.includes('https://blog.test/feed.xml'));
+const detectedBtn = detectedRows[0].querySelector('button');
+assert.equal(detectedBtn.textContent, '订阅');
+detectedBtn.dispatchEvent({ type: 'click', target: detectedBtn });
+await tick(20);
+assert.ok(
+  sent.some((m) => m.type === 'ADD_FEED' && m.payload?.url === 'https://blog.test/feed.xml'),
+  'the detected feed is subscribed with one click'
+);
+expectNoError('subscribe from detected feed');
 for (const id of ['themeToggleBtn', 'refreshBtn']) {
   assert.ok(byId(id).querySelector('svg'), `${id} renders an SVG icon`);
   assert.equal(byId(id).textContent.trim(), '', `${id} carries no text glyph`);

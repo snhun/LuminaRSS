@@ -86,6 +86,13 @@ body {
   gap: 6px;
 }
 
+/* "Inspected the page, it advertises no feed" — explains the empty panel. */
+.detected-empty {
+  margin: 0;
+  font-size: 12px;
+  color: var(--text-muted);
+}
+
 .detected-item {
   display: flex;
   align-items: center;

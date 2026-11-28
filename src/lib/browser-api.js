@@ -129,46 +129,71 @@ export async function openReaderPage(articleId = '') {
   }
 }
 
+/**
+ * Feeds advertised by the page in the active tab.
+ *
+ * Returns `null` when the page cannot be inspected at all (nothing to report), and an array
+ * otherwise — an empty array means "inspected, the page advertises no feed", which the popup
+ * shows as a hint instead of an empty panel.
+ */
 export async function detectActiveTabFeeds() {
   try {
     const [tab] = await extApi.tabs.query({ active: true, currentWindow: true });
-    if (!tab || !tab.id || !tab.url || !/^https?:\/\//i.test(tab.url)) {
-      return [];
+    if (!tab || !tab.id || typeof tab.url !== 'string' || !/^https?:\/\//i.test(tab.url)) {
+      return null;
     }
     const results = await extApi.scripting.executeScript({
       target: { tabId: tab.id },
       func: () => {
-        const feedTypes = new Set([
+        const FEED_TYPES = new Set([
           'application/rss+xml',
           'application/atom+xml',
           'application/feed+json',
         ]);
-        const nodes = document.querySelectorAll('link[rel~="alternate"][href]');
+        // Anything else is only a guess, so it has to look like a feed by path as well.
+        const FEED_PATH_RE = /(^|\/)(feed|rss|atom|index\.xml|feed\.xml|rss\.xml|atom\.xml|feed\.json)\/?$/i;
+        const MAX = 8;
         const seen = new Set();
         const found = [];
-        for (const el of nodes) {
-          const type = (el.getAttribute('type') || '').toLowerCase().split(';')[0].trim();
-          if (!feedTypes.has(type)) continue;
-          const href = el.getAttribute('href');
-          if (!href) continue;
+        const add = (href, title, type) => {
+          if (found.length >= MAX || !href) return;
           try {
             const abs = new URL(href, document.baseURI).href;
-            if (!/^https?:\/\//i.test(abs) || seen.has(abs)) continue;
+            if (!/^https?:\/\//i.test(abs) || seen.has(abs)) return;
             seen.add(abs);
-            found.push({
-              url: abs,
-              title: (el.getAttribute('title') || document.title || abs).trim(),
-              type,
-            });
+            found.push({ url: abs, title: (title || '').trim() || abs, type: type || '' });
           } catch (_) {
-            // Ignore malformed URLs
+            // Malformed URL: ignore this candidate.
           }
+        };
+
+        // 1. the authoritative declaration
+        for (const el of document.querySelectorAll('link[rel~="alternate"][href]')) {
+          const type = (el.getAttribute('type') || '').toLowerCase().split(';')[0].trim();
+          if (!FEED_TYPES.has(type)) continue;
+          add(el.getAttribute('href'), el.getAttribute('title') || document.title, type);
         }
+
+        // 2. feeds that are only linked in the page body/footer (`<a href="/feed">`)
+        for (const el of document.querySelectorAll('a[href]')) {
+          if (found.length >= MAX) break;
+          const type = (el.getAttribute('type') || '').toLowerCase().split(';')[0].trim();
+          let pathname = '';
+          try {
+            pathname = new URL(el.getAttribute('href'), document.baseURI).pathname;
+          } catch (_) {
+            continue;
+          }
+          if (!FEED_TYPES.has(type) && !FEED_PATH_RE.test(pathname)) continue;
+          add(el.getAttribute('href'), el.getAttribute('title') || el.textContent, type);
+        }
+
         return found;
       },
     });
-    return results?.[0]?.result || [];
+    const found = results?.[0]?.result;
+    return Array.isArray(found) ? found : null;
   } catch (_) {
-    return [];
+    return null;
   }
 }

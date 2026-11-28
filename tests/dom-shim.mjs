@@ -247,12 +247,15 @@ function parseSelectorPart(part) {
     if (token.startsWith('.')) out.classes.push(token.slice(1));
     else if (token.startsWith('#')) out.id = token.slice(1);
     else {
-      const attr = token.slice(1, -1);
-      const eq = attr.indexOf('=');
-      if (eq < 0) out.attrs.push({ name: attr.trim().toLowerCase(), value: null });
-      else out.attrs.push({
-        name: attr.slice(0, eq).trim().toLowerCase(),
-        value: attr.slice(eq + 1).trim().replace(/^["']|["']$/g, ''),
+      // Supports [attr], [attr=value] and the [attr~=value] / [attr^=] / [attr$=] /
+      // [attr*=] forms the code base actually uses.
+      const attr = token.slice(1, -1).trim();
+      const parsed = attr.match(/^([\w-]+)\s*(?:([~^$*|]?=)\s*(.*))?$/);
+      if (!parsed) continue;
+      out.attrs.push({
+        name: parsed[1].toLowerCase(),
+        op: parsed[2] || null,
+        value: parsed[3] === undefined ? null : parsed[3].trim().replace(/^["']|["']$/g, ''),
       });
     }
   }
@@ -267,7 +270,24 @@ function matchesSimple(el, selector) {
   if (part.classes.some((c) => !el.classList.contains(c))) return false;
   for (const attr of part.attrs) {
     if (!el.hasAttribute(attr.name)) return false;
-    if (attr.value !== null && el.getAttribute(attr.name) !== attr.value) return false;
+    if (attr.value === null) continue;
+    const actual = el.getAttribute(attr.name) || '';
+    switch (attr.op) {
+      case '~=':
+        if (!actual.split(/\s+/).includes(attr.value)) return false;
+        break;
+      case '^=':
+        if (!actual.startsWith(attr.value)) return false;
+        break;
+      case '$=':
+        if (!actual.endsWith(attr.value)) return false;
+        break;
+      case '*=':
+        if (!actual.includes(attr.value)) return false;
+        break;
+      default:
+        if (actual !== attr.value) return false;
+    }
   }
   return true;
 }

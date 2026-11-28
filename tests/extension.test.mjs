@@ -1885,4 +1885,36 @@ assert.deepEqual(
   'the right-click toggle comes before auto-mark-read, which comes before notifications'
 );
 
+// 58. Feed discovery reports three distinct outcomes: "cannot inspect" (null), "inspected,
+// nothing advertised" ([]) and "found". The popup shows a hint for the empty array, so the
+// difference matters.
+const { detectActiveTabFeeds } = await import('../src/lib/browser-api.js');
+const hadTabs = 'tabs' in globalThis.chrome;
+const hadScripting = 'scripting' in globalThis.chrome;
+const tabsBackup = globalThis.chrome.tabs;
+const scriptingBackup = globalThis.chrome.scripting;
+try {
+  globalThis.chrome.tabs = { query: async () => ([]) };
+  assert.equal(await detectActiveTabFeeds(), null, 'no active tab → cannot inspect');
+
+  globalThis.chrome.tabs = { query: async () => ([{ id: 3, url: 'chrome://extensions' }]) };
+  assert.equal(await detectActiveTabFeeds(), null, 'non-http pages are not inspected');
+
+  globalThis.chrome.tabs = { query: async () => ([{ id: 3, url: 'https://site.test/post' }]) };
+  globalThis.chrome.scripting = { executeScript: async () => ([{ result: [] }]) };
+  assert.deepEqual(await detectActiveTabFeeds(), [], 'inspected with nothing advertised → empty array');
+
+  const discovered = [{ url: 'https://site.test/feed.xml', title: 'Site', type: 'application/rss+xml' }];
+  globalThis.chrome.scripting = { executeScript: async () => ([{ result: discovered }]) };
+  assert.deepEqual(await detectActiveTabFeeds(), discovered, 'found feeds are returned as-is');
+
+  globalThis.chrome.scripting = { executeScript: async () => { throw new Error('cannot inject'); } };
+  assert.equal(await detectActiveTabFeeds(), null, 'a failed injection means "cannot inspect", not "no feeds"');
+} finally {
+  if (hadTabs) globalThis.chrome.tabs = tabsBackup;
+  else delete globalThis.chrome.tabs;
+  if (hadScripting) globalThis.chrome.scripting = scriptingBackup;
+  else delete globalThis.chrome.scripting;
+}
+
 console.log('ALL TESTS PASSED: parser (item cap, type coercion, stable item ids, Unix epoch dates), HTML discovery, strict XSS sanitizer (quoted ">", slash-separated attributes, class-stripping), bounded excerpts, filter rules + ReDoS guard, reader view derivation (filter/count/change signatures), HTTP charset + byte-ceiling helpers, storage (quota recovery, flag-only writes + hydration, legacy stores, badge dedupe, row normalisation, tag-safe body cap, per-write body budget, global budget eviction, usage readout), feed cap, refresh back-off, layout preferences, collapsed-header summary, OPML, i18n, CSS regression (reading-pane containment), localised errors, JS syntax, CSP/i18n/a11y wiring, bilingual README + Chinese release notes, settings wiring, article-width CSS, manifest contract, single-sourced version, build validation, CI runtime, and build stamping verified.');

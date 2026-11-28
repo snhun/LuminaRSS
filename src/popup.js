@@ -29,6 +29,7 @@ const els = {
   refreshBtn: document.getElementById('refreshBtn'),
   openReaderBtn: document.getElementById('openReaderBtn'),
   detectedSection: document.getElementById('detectedSection'),
+  detectedTitle: document.getElementById('detectedTitle'),
   detectedList: document.getElementById('detectedList'),
   quickAddForm: document.getElementById('quickAddForm'),
   quickAddInput: document.getElementById('quickAddInput'),
@@ -43,6 +44,8 @@ const showToast = createToast(els.toast, 2400);
 hydrateIcons();
 let state = { feeds: [], articles: [], settings: {}, filterRules: [] };
 let detectedFeeds = [];
+// `null` = the page could not be inspected; `true` = inspected (found or not).
+let detectionRan = false;
 let reloadPending = null;
 let reloadDirty = false;
 let lastI18nLang = '';
@@ -91,6 +94,7 @@ function renderAllUnsafe() {
   );
   if (detectedFeeds.length > 0) {
     els.detectedSection.hidden = false;
+    els.detectedTitle.textContent = t('detectedFeedsTitle');
     const frag = document.createDocumentFragment();
     detectedFeeds.forEach((df, idx) => {
       const row = document.createElement('div');
@@ -117,6 +121,15 @@ function renderAllUnsafe() {
       frag.appendChild(row);
     });
     els.detectedList.replaceChildren(frag);
+  } else if (detectionRan) {
+    // The page was inspected and advertises nothing: say so, instead of leaving the user
+    // wondering whether the feature exists at all.
+    els.detectedSection.hidden = false;
+    els.detectedTitle.textContent = t('noDetectedFeedsTitle');
+    const hint = document.createElement('p');
+    hint.className = 'detected-empty';
+    hint.textContent = t('noDetectedFeedsHint');
+    els.detectedList.replaceChildren(hint);
   } else {
     els.detectedSection.hidden = true;
   }
@@ -323,10 +336,9 @@ extApi.storage.onChanged.addListener((changes, area) => {
 (async () => {
   try {
     const [detected] = await Promise.all([detectActiveTabFeeds(), reloadState()]);
-    if (detected.length > 0) {
-      detectedFeeds = detected;
-      renderAll();
-    }
+    detectionRan = Array.isArray(detected);
+    detectedFeeds = detectionRan ? detected : [];
+    renderAll();
   } catch (err) {
     console.error('[Lumina RSS]', err);
   }

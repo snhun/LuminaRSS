@@ -15,7 +15,8 @@
 ### 主要功能
 
 - **全格式订阅**：RSS 2.0、RSS 1.0、Atom 1.0、JSON Feed 1.0/1.1，一个输入框通吃。
-- **网页订阅源嗅探**：打开任意网站点击工具栏图标，自动列出该页面的订阅链接，一键订阅。
+- **网页订阅源嗅探**：点击工具栏图标即可列出当前页声明的订阅源（`<link rel="alternate">`，
+  以及页脚里 `/feed`、`/rss.xml` 这类链接），一键订阅；页面确实没有订阅源时会明确提示，而不是留一片空白。
 - **过滤规则**：关键词或 `/正则/`，可限定标题/摘要/作者与指定订阅源，动作为**屏蔽隐藏、自动已读、自动收藏、高亮标记**。
   另附一组**内置规则**（广告与赞助、促销与抽奖、论坛引流标签，可选周报与招聘），在规则面板里默认折叠，
   可整组开关、逐条启用；**任意规则（含内置）点一下即可修改**关键词、匹配范围、生效订阅源与动作，
@@ -73,7 +74,9 @@ It is built for subscribing: no account, no server, no recommendation feed — e
 ### Features
 
 - **Every common format**: RSS 2.0, RSS 1.0, Atom 1.0 and JSON Feed 1.0/1.1 behind a single input box.
-- **Feed discovery**: open any site, click the toolbar icon, and subscribe to the feeds it advertises.
+- **Feed discovery**: click the toolbar icon to list the feeds the current page advertises
+  (`<link rel="alternate">`, plus footer links such as `/feed` or `/rss.xml`) and subscribe in one
+  click; when a page genuinely has none, the popup says so instead of showing an empty panel.
 - **Filter rules**: keywords or `/regex/`, scoped by title / summary / author and by feed, with **hide, auto-mark read, auto-star and highlight** actions.
   A **built-in pack** (ads & sponsored, promos & giveaways, forum promo tags, optional digests and job posts) sits collapsed in the
   rule panel, can be switched off in settings or tuned rule by rule, and **any rule — built-in or not — opens an editor on click**
