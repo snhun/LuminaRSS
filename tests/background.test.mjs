@@ -319,7 +319,28 @@ assert.equal(notified, true, 'a background refresh with new articles raises one 
 assert.equal(notifications[0].id, 'lumina_new_articles', 'the notification reuses a stable id');
 assert.match(notifications[0].options.message, /\d+/);
 
-// ---------------------------------------------------------------- 13. bootstrap is idempotent
+// ---------------------------------------------------------------- 13. an edited item refreshes its cached body
+const aItem = { ...twoItems[0], title: 'A one', guid: 'a1', link: 'https://a.example/1' };
+routes.set('https://a.example/rss', feedResponse(rss('A feed', [aItem, twoItems[1]])));
+res = await send({ type: 'REFRESH_FEEDS' });
+assert.equal(res.errors.length, 0);
+state = Object.fromEntries(store);
+const aFeed = state.feeds.find((f) => /^https:\/\/a\.example/.test(f.url));
+const aOne = state.articles.find((art) => art.feedId === aFeed.id && art.title === 'A one');
+assert.ok(aOne, 'the item is stored');
+assert.match(store.get(`body:${aOne.id}`) || '', /A one body/);
+
+// Same guid, edited text: the article keeps its id and the cached HTML follows the content.
+routes.set('https://a.example/rss', feedResponse(
+  rss('A feed', [aItem, twoItems[1]]).replace('A one body', 'A one body rewritten')
+));
+res = await send({ type: 'REFRESH_FEEDS', feedId: aFeed.id });
+assert.equal(res.newCount, 0, 'an edit is not a new article');
+state = Object.fromEntries(store);
+assert.ok(state.articles.some((art) => art.id === aOne.id), 'the article keeps its id');
+assert.match(store.get(`body:${aOne.id}`) || '', /rewritten/, 'a changed body is re-cached');
+
+// ---------------------------------------------------------------- 14. bootstrap is idempotent
 emit(listeners.installed);
 emit(listeners.startup);
 await new Promise((r) => setTimeout(r, 20));

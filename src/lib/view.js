@@ -143,6 +143,9 @@ export function buildFeedSignature(feeds, lang, showFavicons = true) {
       feed.id,
       feed.title || '',
       feed.folder || '',
+      // The row tooltip shows the URL: adopting a redirect would otherwise leave a stale
+      // address on screen until something else forced a repaint.
+      feed.url || '',
       feed.icon || '',
       feed.lastError || '',
       String(feed.failCount || 0)

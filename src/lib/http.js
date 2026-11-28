@@ -67,7 +67,10 @@ export async function readResponseWithLimit(res, controller = null, maxBytes = M
 
   if (!res.body || typeof res.body.getReader !== 'function') {
     const buffer = await res.arrayBuffer();
-    if (buffer.byteLength > maxBytes) throw tooLarge();
+    if (buffer.byteLength > maxBytes) {
+      controller?.abort?.();
+      throw tooLarge();
+    }
     return new Uint8Array(buffer);
   }
 

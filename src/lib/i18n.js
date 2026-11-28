@@ -114,6 +114,7 @@ export const MESSAGES = {
     filterByFeed: '只看该订阅源',
     unknownFeed: '已取消订阅',
     feedFailStreak: '连续 {n} 次失败',
+    feedLastFetched: '上次刷新：{time}',
     copyLink: '复制链接',
     linkCopied: '链接已复制',
     emptyArticleList: '暂无符合条件的文章',
@@ -298,6 +299,7 @@ export const MESSAGES = {
     filterByFeed: 'Show only this feed',
     unknownFeed: 'Unsubscribed',
     feedFailStreak: '{n} failures in a row',
+    feedLastFetched: 'Last refresh: {time}',
     copyLink: 'Copy Link',
     linkCopied: 'Link copied',
     emptyArticleList: 'No matching articles',
@@ -415,9 +417,12 @@ export function describeFeedError(error) {
   if (http) return t('errorHttp', { status: http[1] });
   if (/^timeout$/i.test(raw)) return t('errorTimeout');
   if (/^feed too large/i.test(raw)) return t('errorTooLarge');
-  // "Failed to fetch" (Chromium) and "NetworkError when attempting to fetch resource"
-  // (Firefox) are both network failures, not something to show verbatim.
-  if (/failed to fetch|network ?error|load failed|^fetch error$/i.test(raw)) return t('errorNetwork');
+  // "Failed to fetch" (Chromium), "NetworkError when attempting to fetch resource"
+  // (Firefox), and our own transport errors are all network failures — none of them should
+  // reach the UI as raw English.
+  if (/failed to fetch|network ?error|load failed|fetch error|connection failed|no response from background/i.test(raw)) {
+    return t('errorNetwork');
+  }
   if (/unsupported feed format|invalid json feed|empty feed content/i.test(raw)) {
     return t('errorUnsupported');
   }

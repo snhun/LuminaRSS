@@ -44,6 +44,10 @@ const MAX_REFRESH_MS = 3 * 60 * 1000;
 // A `304 Not Modified` response is a zero-write fast path, but a never-refreshed
 // `lastFetched` would keep the same feeds at the head of the stalest-first queue.
 const STALE_STAMP_MS = 10 * 60 * 1000;
+// Ceiling on article bodies collected across one refresh. Bodies are a cache (the excerpt
+// is always kept), so a 300-feed first sync must not pin hundreds of megabytes of HTML in
+// the worker before the write-side budget gets a chance to trim them.
+const MAX_REFRESH_BODY_CHARS = 8_000_000;
 // MV3 workers are stopped after ~30s without extension-API activity; a long refresh must
 // keep touching the runtime so a 300-feed run can finish instead of dying half-way.
 const KEEPALIVE_INTERVAL_MS = 20_000;
@@ -392,6 +396,7 @@ async function refreshFeedsJob(targetFeedId = null, isBackground = false) {
     let articlesMutated = false;
     let feedsMutated = false;
     const candidateBodies = {};
+    let bodyChars = 0;
     const finalFeeds = [];
     const finalArticles = [];
 
@@ -474,6 +479,9 @@ async function refreshFeedsJob(targetFeedId = null, isBackground = false) {
       const existingById = new Map(existingForFeed.map((a) => [a.id, a]));
       const seenIds = new Set();
       const mergedForFeed = [];
+      // Held per feed and released below, so a huge feed cannot keep its whole payload
+      // alive for the rest of the run.
+      const pendingBodies = {};
 
       for (const item of parsed.items) {
         if (seenIds.has(item.id)) continue;
@@ -495,7 +503,7 @@ async function refreshFeedsJob(targetFeedId = null, isBackground = false) {
             articlesMutated = true;
           }
           if (contentChanged && item.content) {
-            candidateBodies[item.id] = item.content;
+            pendingBodies[item.id] = item.content;
           }
           mergedForFeed.push({
             ...prev,
@@ -507,7 +515,7 @@ async function refreshFeedsJob(targetFeedId = null, isBackground = false) {
         } else {
           newCount += 1;
           articlesMutated = true;
-          if (item.content) candidateBodies[item.id] = item.content;
+          if (item.content) pendingBodies[item.id] = item.content;
           const nextArt = {
             id: item.id,
             feedId: feed.id,
@@ -543,6 +551,18 @@ async function refreshFeedsJob(targetFeedId = null, isBackground = false) {
       if (starred.length + nonStarred.length !== existingForFeed.length) {
         articlesMutated = true;
       }
+
+      // Only bodies of articles that survive retention are worth carrying: merging first and
+      // filtering afterwards used to pull in every item the feed ever returned.
+      const retainedIds = new Set([...starred, ...nonStarred].map((a) => a.id));
+      for (const art of mergedForFeed) {
+        if (bodyChars >= MAX_REFRESH_BODY_CHARS) break;
+        const html = pendingBodies[art.id];
+        if (!html || !retainedIds.has(art.id)) continue;
+        candidateBodies[art.id] = html;
+        bodyChars += html.length;
+      }
+
       finalArticles.push(...starred, ...nonStarred);
     }
 

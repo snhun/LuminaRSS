@@ -138,7 +138,10 @@ const errorDot = byId('feedTree').querySelector('.feed-error-dot');
 assert.ok(errorDot, 'a failing feed shows an error marker');
 assert.equal(errorDot.textContent, '3', 'the marker counts consecutive failures');
 assert.ok(errorDot.classList.contains('is-persistent'), 'a long-running failure is escalated');
-assert.ok(errorDot.getAttribute('title').includes('HTTP 404'), 'the tooltip keeps the last error');
+assert.ok(
+  errorDot.getAttribute('title').includes('服务器返回 404'),
+  'the tooltip shows the error in the UI language, not the stored English token'
+);
 assert.equal(byId('countAll').textContent, '2');
 assert.equal(byId('countUnread').textContent, '1');
 assert.equal(byId('articleList').querySelectorAll('.article-card[data-article-id]').length, 2, 'list should render both cards');
@@ -162,6 +165,25 @@ assert.equal(
   'a 260px sidebar keeps the wordmark'
 );
 assertNoToast('initial render');
+
+// The row tooltip names the feed, its address, the last refresh and the last failure; it is
+// rebuilt on hover so it cannot go stale between sidebar repaints.
+const failingName = byId('feedTree').querySelector('[data-feed-id="f2"] .feed-name');
+assert.match(failingName.getAttribute('title'), /https:\/\/b\.test\/rss/);
+assert.match(failingName.getAttribute('title'), /服务器返回 404/, 'the tooltip explains the failure in zh');
+store.set('feeds', store.get('feeds').map((f) => (
+  f.id === 'f2' ? { ...f, lastFetched: Date.now() - 5 * 60_000 } : f
+)));
+for (const listener of storageListeners) listener({ feeds: {} }, 'local');
+await tick(200);
+const hoverTarget = byId('feedTree').querySelector('[data-feed-id="f2"] .feed-name');
+byId('feedTree').dispatchEvent({ type: 'mouseover', target: hoverTarget });
+assert.match(
+  hoverTarget.getAttribute('title'),
+  /上次刷新：5 分钟前/,
+  'hovering refreshes the tooltip with the new last-refresh time'
+);
+assertNoToast('feed tooltip');
 
 // ---------------------------------------------------------------- interactions
 byId('controlsToggle').dispatchEvent({ type: 'click' });

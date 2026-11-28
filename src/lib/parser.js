@@ -233,7 +233,9 @@ export function discoverFeedsFromHtml(html, baseUrl) {
   if (!html || typeof html !== 'string') return [];
   const headMatch = html.match(/<head\b[^>]*>([\s\S]*?)<\/head>/i);
   const scope = headMatch ? headMatch[1] : html.slice(0, 32_768);
-  const linkRe = /<link\b([^>]*?)\/?>/gi;
+  // Quotes are matched as a unit so a `>` inside an attribute value (a title such as
+  // "A > B") cannot truncate the tag and hide the feed behind it.
+  const linkRe = /<link\b((?:[^>"']|"[^"]*"|'[^']*')*?)\s*\/?>/gi;
   const seen = new Set();
   const found = [];
 

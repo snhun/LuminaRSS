@@ -111,16 +111,20 @@ function getCachedFields(article) {
   let cached = lowerFieldCache.get(article);
   if (!cached) {
     const title = article.title || '';
-    const excerpt = article.excerpt || '';
     const author = article.author || '';
-    const combined = `${title}\n${excerpt}\n${author}`;
     cached = {
       rawTitle: title,
       rawAuthor: author,
-      rawAll: combined,
       title: title.toLowerCase(),
       author: author.toLowerCase(),
-      all: combined.toLowerCase(),
+      // Reference only, never copied.
+      excerpt: article.excerpt || '',
+      // Title+excerpt+author is by far the largest string we could hold per article. The
+      // built-in pack (and most user rules) only look at the title, so this haystack is
+      // materialised on demand instead of for every stored row up front.
+      rawAll: '',
+      all: '',
+      combined: false,
     };
     lowerFieldCache.set(article, cached);
   }
@@ -128,10 +132,24 @@ function getCachedFields(article) {
 }
 
 /**
+ * Build the title+excerpt+author haystack the first time a rule or the search box needs it.
+ * Memoised on the same cache entry, so repeated rules cost one lowercase pass per article.
+ */
+function combinedFields(fields) {
+  if (!fields.combined) {
+    const rawAll = `${fields.rawTitle}\n${fields.excerpt}\n${fields.rawAuthor}`;
+    fields.rawAll = rawAll;
+    fields.all = rawAll.toLowerCase();
+    fields.combined = true;
+  }
+  return fields;
+}
+
+/**
  * Return cached lowercased searchable text for an article (reused by Reader search).
  */
 export function getArticleSearchText(article) {
-  return getCachedFields(article).all;
+  return combinedFields(getCachedFields(article)).all;
 }
 
 /**
@@ -391,7 +409,7 @@ function matchesRule(rule, article) {
       ? fields.title
       : rule.field === 'author'
         ? fields.author
-        : fields.all;
+        : combinedFields(fields).all;
     return target.includes(matcher.needle);
   }
 
@@ -399,7 +417,7 @@ function matchesRule(rule, article) {
     ? fields.rawTitle
     : rule.field === 'author'
       ? fields.rawAuthor
-      : fields.rawAll;
+      : combinedFields(fields).rawAll;
   const bounded = rawTarget.length > MAX_REGEX_INPUT_LEN
     ? rawTarget.slice(0, MAX_REGEX_INPUT_LEN)
     : rawTarget;

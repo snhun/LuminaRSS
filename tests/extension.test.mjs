@@ -765,10 +765,16 @@ await assert.rejects(
 );
 assert.equal(aborted, true, 'exceeding the ceiling must abort the request');
 assert.ok(MAX_FEED_BYTES >= 1024 * 1024);
+let fallbackAborted = false;
 await assert.rejects(
-  () => readResponseWithLimit({ body: null, arrayBuffer: async () => new ArrayBuffer(64) }, null, 32),
+  () => readResponseWithLimit(
+    { body: null, arrayBuffer: async () => new ArrayBuffer(64) },
+    { abort: () => { fallbackAborted = true; } },
+    32
+  ),
   /too large/
 );
+assert.equal(fallbackAborted, true, 'the non-streaming fallback also aborts an oversized download');
 
 // 24. Popup preview and sidebar badge share one unread definition
 const { collectUnread } = await import('../src/lib/view.js');
@@ -1525,5 +1531,107 @@ assert.match(
   /\.reader-body\s*\{[^}]*contain:\s*paint/,
   'feed markup must be clipped to the reading pane'
 );
+
+// 49. Untrusted documents: a literal `>` inside an attribute must not swallow the rest
+const gtOpml = `<opml version="2.0"><body>
+  <outline type="rss" text="A > B" xmlUrl="https://a.example/rss"/>
+  <outline type="rss" text="C" xmlUrl="https://c.example/rss"/>
+</body></opml>`;
+const gtEntries = parseOpml(gtOpml, '默认');
+assert.equal(gtEntries.length, 2, 'one unescaped ">" must not drop every outline after it');
+assert.equal(gtEntries[0].title, 'A > B');
+assert.equal(gtEntries[1].url, 'https://c.example/rss');
+
+const gtHtml = `<html><head>
+<link rel="alternate" type="application/rss+xml" title="A > B" href="/feed.xml">
+<link rel="alternate" type="application/atom+xml" title="Atom" href="/atom.xml">
+</head><body></body></html>`;
+const gtDiscovered = discoverFeedsFromHtml(gtHtml, 'https://site.test/');
+assert.equal(gtDiscovered.length, 2, 'a > inside a <link> attribute must not hide the feed behind it');
+assert.deepEqual(gtDiscovered.map((f) => f.url), ['https://site.test/feed.xml', 'https://site.test/atom.xml']);
+assert.equal(gtDiscovered[0].title, 'A > B');
+
+// 50. The sidebar tooltip paints the feed URL, so it has to take part in the repaint signature
+const urlFeed = { id: 'f1', title: 'T', folder: '', url: 'https://old.example/rss', icon: '', lastError: '' };
+assert.notEqual(
+  buildFeedSignature([urlFeed], 'zh_CN'),
+  buildFeedSignature([{ ...urlFeed, url: 'https://new.example/rss' }], 'zh_CN'),
+  'adopting a redirect must repaint the row (its tooltip shows the URL)'
+);
+
+// 51. Transport failures from our own wrapper are localised instead of shown as English
+setLanguage('zh_CN');
+for (const raw of ['Connection failed', 'No response from background', 'Failed to fetch', 'Load failed']) {
+  assert.equal(describeFeedError(raw), MESSAGES.zh_CN.errorNetwork, `${raw} must map to the network error`);
+}
+assert.equal(describeFeedError('HTTP 503'), MESSAGES.zh_CN.errorHttp.replace('{status}', '503'));
+setLanguage('en');
+assert.equal(describeFeedError('No response from background'), MESSAGES.en.errorNetwork);
+setLanguage('zh_CN');
+
+// 52. The filter haystack is built on demand but must stay identical to the eager version
+const lazyArticle = {
+  id: 'lz', feedId: 'f1', title: 'Alpha', excerpt: 'beta gamma', author: 'Delta', read: false, starred: false,
+};
+assert.equal(getArticleSearchText(lazyArticle), 'alpha\nbeta gamma\ndelta');
+assert.equal(getArticleSearchText(lazyArticle), 'alpha\nbeta gamma\ndelta', 'the haystack is memoised, not lost');
+assert.equal(
+  isArticleHidden(lazyArticle, compileFilterRules([
+    { id: 'all-rule', pattern: 'gamma', field: 'all', action: 'hide', enabled: true },
+  ])),
+  true,
+  'field "all" still searches title + excerpt + author'
+);
+assert.equal(
+  isArticleHidden(lazyArticle, compileFilterRules([
+    { id: 'title-rule', pattern: 'gamma', field: 'title', action: 'hide', enabled: true },
+  ])),
+  false,
+  'field "title" never matches an excerpt'
+);
+
+// 53. Every data-icon name resolves to real geometry (a typo would silently render nothing)
+const { ICON_NAMES: iconNames } = await import('../src/lib/icons.js');
+for (const rel of ['src/reader.html', 'src/popup.html']) {
+  const source = fs.readFileSync(path.join(ROOT, rel), 'utf8');
+  for (const match of source.matchAll(/data-icon="([^"]+)"/g)) {
+    assert.ok(iconNames.includes(match[1]), `${rel} uses unknown icon "${match[1]}"`);
+  }
+}
+for (const rel of ['src/reader.js', 'src/popup.js']) {
+  const source = fs.readFileSync(path.join(ROOT, rel), 'utf8');
+  for (const match of source.matchAll(/setIcon\([^,]+,\s*'([^']+)'/g)) {
+    assert.ok(iconNames.includes(match[1]), `${rel} builds unknown icon "${match[1]}"`);
+  }
+}
+
+// 54. Every t() call passes exactly the placeholders its string declares
+const i18nSources = ['src/reader.js', 'src/popup.js', 'src/background.js', 'src/lib/storage.js', 'src/lib/view.js', 'src/lib/i18n.js'];
+const templateProblems = [];
+for (const rel of i18nSources) {
+  const code = fs.readFileSync(path.join(ROOT, rel), 'utf8');
+  for (const match of code.matchAll(/\bt\(\s*'([A-Za-z0-9_]+)'\s*(?:,\s*\{([^}]*)\})?\s*\)/g)) {
+    const key = match[1];
+    const provided = new Set();
+    for (const part of String(match[2] || '').split(',')) {
+      const token = part.trim();
+      if (!token) continue;
+      const named = token.match(/^([A-Za-z0-9_]+)\s*:/);
+      if (named) provided.add(named[1]);
+      else if (/^[A-Za-z0-9_]+$/.test(token)) provided.add(token);
+    }
+    for (const lang of ['zh_CN', 'en']) {
+      const str = MESSAGES[lang][key] || '';
+      const needed = new Set([...str.matchAll(/\{([a-zA-Z0-9_]+)\}/g)].map((x) => x[1]));
+      for (const name of needed) {
+        if (!provided.has(name)) templateProblems.push(`${rel}: ${lang}.${key} needs {${name}}`);
+      }
+      for (const name of provided) {
+        if (!needed.has(name)) templateProblems.push(`${rel}: ${lang}.${key} ignores {${name}}`);
+      }
+    }
+  }
+}
+assert.deepEqual(templateProblems, [], 'i18n placeholders must match their call sites');
 
 console.log('ALL TESTS PASSED: parser (item cap, type coercion, stable item ids, Unix epoch dates), HTML discovery, strict XSS sanitizer (quoted ">", slash-separated attributes, class-stripping), bounded excerpts, filter rules + ReDoS guard, reader view derivation (filter/count/change signatures), HTTP charset + byte-ceiling helpers, storage (quota recovery, articles-only writes, badge dedupe, row normalisation, tag-safe body cap, per-write body budget, global budget eviction, usage readout), feed cap, refresh back-off, layout preferences, collapsed-header summary, OPML, i18n, CSS regression (reading-pane containment), localised errors, JS syntax, CSP/i18n/a11y wiring, bilingual README + Chinese release notes, settings wiring, article-width CSS, manifest contract, single-sourced version, build validation, CI runtime, and build stamping verified.');

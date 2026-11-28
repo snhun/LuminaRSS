@@ -668,6 +668,20 @@ function createFeedFallbackIcon() {
   return svg;
 }
 
+/**
+ * Row tooltip: address, last successful refresh and the last failure. Kept as a function of
+ * the feed record so the hover handler can rebuild it without repainting the sidebar.
+ */
+function feedTooltip(feed) {
+  if (!feed) return '';
+  return [
+    feed.title,
+    feed.url,
+    feed.lastFetched ? t('feedLastFetched', { time: formatRelativeTime(feed.lastFetched) }) : '',
+    feed.lastError ? describeFeedError(feed.lastError) : '',
+  ].filter(Boolean).join('\n');
+}
+
 function createFeedFavicon(feed) {
   const img = document.createElement('img');
   img.className = 'feed-favicon';
@@ -698,7 +712,7 @@ function buildFeedRow(feed, unreadCount) {
   const name = document.createElement('span');
   name.className = 'feed-name';
   name.textContent = feed.title;
-  name.title = feed.url;
+  name.title = feedTooltip(feed);
 
   main.append(
     state.settings.showFavicons === false ? createFeedFallbackIcon() : createFeedFavicon(feed),
@@ -706,15 +720,15 @@ function buildFeedRow(feed, unreadCount) {
   );
   if (feed.lastError) {
     // Consecutive failures turn the marker into a counter; three or more also escalate
-    // the colour so a permanently broken feed is obvious in the sidebar.
+    // the colour so a permanently broken feed is obvious in the sidebar. The stored error
+    // is an internal token ("HTTP 404"), so it is localised for display only — the record
+    // keeps the raw value that `describeFeedError()` understands.
     const streak = Number(feed.failCount) || 0;
+    const message = describeFeedError(feed.lastError);
     const errDot = document.createElement('span');
     errDot.className = `feed-error-dot${streak >= 3 ? ' is-persistent' : ''}`;
     errDot.textContent = streak >= 2 ? String(streak) : '!';
-    setLabel(
-      errDot,
-      streak >= 2 ? `${feed.lastError} · ${t('feedFailStreak', { n: streak })}` : feed.lastError
-    );
+    setLabel(errDot, streak >= 2 ? `${message} · ${t('feedFailStreak', { n: streak })}` : message);
     main.appendChild(errDot);
   }
 
@@ -1594,6 +1608,19 @@ async function openSettingsModal() {
   updateStorageSummary();
 }
 
+// The tooltip carries the last refresh time, which advances without any other change to the
+// sidebar. Rebuilding it for the row under the pointer costs one lookup instead of a repaint.
+let hoveredFeedId = null;
+on(els.feedTree, 'mouseover', (e) => {
+  const row = e.target && e.target.closest ? e.target.closest('.feed-row[data-feed-id]') : null;
+  const feedId = row ? row.dataset.feedId : '';
+  if (!feedId || feedId === hoveredFeedId) return;
+  hoveredFeedId = feedId;
+  const name = row.querySelector('.feed-name');
+  if (name) name.title = feedTooltip(feedById.get(feedId));
+});
+on(els.feedTree, 'mouseleave', () => { hoveredFeedId = null; });
+
 // Event delegation for feed sidebar
 on(els.feedTree, 'click', async (e) => {
   const row = e.target.closest('.feed-row[data-feed-id]');
@@ -2387,6 +2414,6 @@ window.addEventListener('pagehide', () => {
     if (targetArt) await jumpToArticle(targetArt);
   } catch (err) {
     console.error('[Lumina RSS]', err);
-    showToast(t('genericError'));
+    showToast(isExtensionAlive() ? t('genericError') : t('contextInvalidated'));
   }
 })();

@@ -18,7 +18,10 @@ export function parseOpml(xmlText, defaultFolder = '默认分组') {
   const results = [];
   const seen = new Set();
 
-  const tokenRe = /<(\/?)outline\b([^>]*?)(\/?)>/gi;
+  // Attribute values are matched with their quotes: exporters do emit unescaped `>` in a
+  // title ("A > B"), and a bare `[^>]*?` would stop there and silently drop every outline
+  // that follows it.
+  const tokenRe = /<(\/?)outline\b((?:[^>"']|"[^"]*"|'[^']*')*?)\s*(\/?)>/gi;
   const folderStack = [];
   let m;
   while ((m = tokenRe.exec(cleaned)) !== null) {
