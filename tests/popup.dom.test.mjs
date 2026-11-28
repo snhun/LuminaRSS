@@ -123,13 +123,24 @@ await tick(20);
 assert.equal(createdTabs, 1, 'opening an article must create the reader tab');
 expectNoError('open reader from an article');
 
+// The list is operable from the keyboard (Enter/Space), not only by clicking
+globalThis.chrome.tabs.query = async () => ([]);
+const keyboardItem = byId('articleList').querySelector('.article-item[data-article-id]');
+assert.equal(keyboardItem.getAttribute('tabindex'), '0', 'unread items are keyboard reachable');
+assert.equal(keyboardItem.getAttribute('role'), 'button');
+keyboardItem.dispatchEvent({ type: 'keydown', key: 'Enter', target: keyboardItem });
+await tick(20);
+assert.equal(createdTabs, 2, 'Enter opens the article like a click');
+expectNoError('open reader from the keyboard');
+
 // Reuse path: an already-open reader tab must be focused instead of duplicated
 globalThis.chrome.tabs.query = async () => ([
   { id: 9, url: 'chrome-extension://test/reader.html', windowId: 1 },
 ]);
+const tabsBeforeReuse = createdTabs;
 byId('openReaderBtn').dispatchEvent({ type: 'click' });
 await tick(20);
-assert.equal(createdTabs, 1, 'an existing reader tab must be reused, not duplicated');
+assert.equal(createdTabs, tabsBeforeReuse, 'an existing reader tab must be reused, not duplicated');
 expectNoError('open reader (reuse)');
 
 console.log(`POPUP DOM SMOKE PASSED: render, theme/language toggles, refresh, quick add (${sent.length} background messages).`);

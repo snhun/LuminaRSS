@@ -175,6 +175,11 @@ assert.equal(badge.text, '2', 'the unread badge reflects the new articles');
 
 // ---------------------------------------------------------------- 2. duplicate + invalid
 assert.equal((await send({ type: 'ADD_FEED', payload: { url: 'https://blog.example/rss' } })).error, 'ALREADY_EXISTS');
+assert.equal(
+  (await send({ type: 'ADD_FEED', payload: { url: ' HTTPS://Blog.Example/rss#top ' } })).error,
+  'ALREADY_EXISTS',
+  'scheme/host case, surrounding whitespace and a fragment must not create a second subscription'
+);
 assert.equal((await send({ type: 'ADD_FEED', payload: { url: 'ftp://nope' } })).error, 'INVALID_URL');
 
 // ---------------------------------------------------------------- 3. HTML discovery
@@ -261,7 +266,7 @@ assert.equal(state.feeds.find((f) => f.id === blogFeed.id).failCount, 0);
 res = await send({ type: 'IMPORT_FEEDS', entries: [
   { url: 'https://a.example/rss', title: 'A' },
   { url: 'https://b.example/rss', title: 'B' },
-  { url: 'https://blog.example/rss', title: 'dup' },
+  { url: 'https://BLOG.example/rss#again', title: 'dup variant' },
   { url: 'not-a-url', title: 'bad' },
 ] });
 // The import kicks off a refresh on its own; wait for those feeds to be visited so the
@@ -340,7 +345,39 @@ state = Object.fromEntries(store);
 assert.ok(state.articles.some((art) => art.id === aOne.id), 'the article keeps its id');
 assert.match(store.get(`body:${aOne.id}`) || '', /rewritten/, 'a changed body is re-cached');
 
-// ---------------------------------------------------------------- 14. bootstrap is idempotent
+// ---------------------------------------------------------------- 14. big feeds keep the newest bodies
+await send({ type: 'UPDATE_SETTINGS', settings: { maxArticlesPerFeed: 20 } });
+const bigItems = Array.from({ length: 40 }, (_v, i) => ({
+  title: `Big ${i}`,
+  link: `https://big.example/${i}`,
+  guid: `big-${i}`,
+  // Oldest-first document order on purpose: a "first N items" shortcut would keep the
+  // bodies of the items that retention then throws away.
+  date: new Date(Date.UTC(2026, 4, 1) + i * 3_600_000).toUTCString(),
+}));
+routes.set('https://big.example/rss', feedResponse(rss('Big', bigItems.slice(0, 20))));
+res = await send({ type: 'ADD_FEED', payload: { url: 'https://big.example/rss' } });
+assert.equal(res.ok, true);
+assert.equal(res.newCount, 20);
+const bigFeedId = res.feed.id;
+
+routes.set('https://big.example/rss', feedResponse(rss('Big', bigItems)));
+res = await send({ type: 'REFRESH_FEEDS', feedId: bigFeedId });
+assert.equal(res.newCount, 20, 'only the newly appeared items count as new');
+state = Object.fromEntries(store);
+const bigArticles = state.articles.filter((a) => a.feedId === bigFeedId);
+assert.equal(bigArticles.length, 20, 'retention keeps maxArticlesPerFeed');
+assert.deepEqual(
+  bigArticles.map((a) => a.title).sort(),
+  bigItems.slice(20).map((item) => item.title).sort(),
+  'the newest items are the ones retained'
+);
+for (const art of bigArticles) {
+  assert.ok(art.excerpt.includes('body'), `${art.title} keeps an excerpt`);
+  assert.match(store.get(`body:${art.id}`) || '', /Big \d+ body/, `${art.title} keeps its body`);
+}
+
+// ---------------------------------------------------------------- 15. bootstrap is idempotent
 emit(listeners.installed);
 emit(listeners.startup);
 await new Promise((r) => setTimeout(r, 20));

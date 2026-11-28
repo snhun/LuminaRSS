@@ -1606,6 +1606,9 @@ async function openSettingsModal() {
   els.settingNotifyNew.checked = Boolean(state.settings.notifyNew);
   els.settingsModal.hidden = false;
   updateStorageSummary();
+  // The other dialogs focus their first field; this one has no obvious input, so land on
+  // the first control and let Tab/arrow keys take over from there.
+  els.settingLang.focus();
 }
 
 // The tooltip carries the last refresh time, which advances without any other change to the
@@ -2275,9 +2278,18 @@ on(els.exportOpmlBtn, 'click', () => {
   setTimeout(() => URL.revokeObjectURL(url), 1000);
 });
 
+/** Id of the dialog currently on screen, or '' when none is open. */
+function openModalId() {
+  if (!els.feedModal.hidden) return 'feedModal';
+  if (!els.filterModal.hidden) return 'filterModal';
+  if (!els.settingsModal.hidden) return 'settingsModal';
+  return '';
+}
+
 on(document, 'keydown', (e) => {
   if (e.ctrlKey || e.metaKey || e.altKey) return;
   const active = document.activeElement;
+  const openDialog = openModalId();
   if (active && (['INPUT', 'TEXTAREA', 'SELECT'].includes(active.tagName) || active.isContentEditable)) {
     if (e.key === 'Escape') {
       // First Esc clears an active search, a second one leaves the field.
@@ -2288,16 +2300,18 @@ on(document, 'keydown', (e) => {
         renderArticleList();
         return;
       }
+      // Inside a dialog, Esc closes the dialog instead of only dropping focus: one press
+      // is what every other dialog on the desktop does.
+      if (openDialog) {
+        closeModal(openDialog);
+        return;
+      }
       active.blur();
     }
     return;
   }
-  if (!els.feedModal.hidden || !els.filterModal.hidden || !els.settingsModal.hidden) {
-    if (e.key === 'Escape') {
-      closeModal('feedModal');
-      closeModal('filterModal');
-      closeModal('settingsModal');
-    }
+  if (openDialog) {
+    if (e.key === 'Escape') closeModal(openDialog);
     return;
   }
 

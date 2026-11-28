@@ -1532,7 +1532,16 @@ assert.match(
   'feed markup must be clipped to the reading pane'
 );
 
-// 49. Untrusted documents: a literal `>` inside an attribute must not swallow the rest
+// 49. Feed addresses are canonicalised before they are stored or compared
+assert.equal(storageMod.normalizeFeedUrl(' HTTPS://Example.COM/rss#top '), 'https://example.com/rss');
+assert.equal(storageMod.normalizeFeedUrl('https://example.com'), 'https://example.com/');
+assert.equal(storageMod.normalizeFeedUrl('https://example.com/'), 'https://example.com/');
+assert.equal(storageMod.normalizeFeedUrl('https://example.com/feed?b=2&a=1'), 'https://example.com/feed?b=2&a=1');
+assert.equal(storageMod.normalizeFeedUrl(''), '');
+assert.equal(storageMod.normalizeFeedUrl(null), '');
+assert.equal(storageMod.normalizeFeedUrl('not a url'), 'not a url', 'unparseable input is passed through for validation');
+
+// 50. Untrusted documents: a literal `>` inside an attribute must not swallow the rest
 const gtOpml = `<opml version="2.0"><body>
   <outline type="rss" text="A > B" xmlUrl="https://a.example/rss"/>
   <outline type="rss" text="C" xmlUrl="https://c.example/rss"/>
@@ -1551,7 +1560,7 @@ assert.equal(gtDiscovered.length, 2, 'a > inside a <link> attribute must not hid
 assert.deepEqual(gtDiscovered.map((f) => f.url), ['https://site.test/feed.xml', 'https://site.test/atom.xml']);
 assert.equal(gtDiscovered[0].title, 'A > B');
 
-// 50. The sidebar tooltip paints the feed URL, so it has to take part in the repaint signature
+// 51. The sidebar tooltip paints the feed URL, so it has to take part in the repaint signature
 const urlFeed = { id: 'f1', title: 'T', folder: '', url: 'https://old.example/rss', icon: '', lastError: '' };
 assert.notEqual(
   buildFeedSignature([urlFeed], 'zh_CN'),
@@ -1559,7 +1568,7 @@ assert.notEqual(
   'adopting a redirect must repaint the row (its tooltip shows the URL)'
 );
 
-// 51. Transport failures from our own wrapper are localised instead of shown as English
+// 52. Transport failures from our own wrapper are localised instead of shown as English
 setLanguage('zh_CN');
 for (const raw of ['Connection failed', 'No response from background', 'Failed to fetch', 'Load failed']) {
   assert.equal(describeFeedError(raw), MESSAGES.zh_CN.errorNetwork, `${raw} must map to the network error`);
@@ -1569,7 +1578,7 @@ setLanguage('en');
 assert.equal(describeFeedError('No response from background'), MESSAGES.en.errorNetwork);
 setLanguage('zh_CN');
 
-// 52. The filter haystack is built on demand but must stay identical to the eager version
+// 53. The filter haystack is built on demand but must stay identical to the eager version
 const lazyArticle = {
   id: 'lz', feedId: 'f1', title: 'Alpha', excerpt: 'beta gamma', author: 'Delta', read: false, starred: false,
 };
@@ -1590,7 +1599,7 @@ assert.equal(
   'field "title" never matches an excerpt'
 );
 
-// 53. Every data-icon name resolves to real geometry (a typo would silently render nothing)
+// 54. Every data-icon name resolves to real geometry (a typo would silently render nothing)
 const { ICON_NAMES: iconNames } = await import('../src/lib/icons.js');
 for (const rel of ['src/reader.html', 'src/popup.html']) {
   const source = fs.readFileSync(path.join(ROOT, rel), 'utf8');
@@ -1605,7 +1614,7 @@ for (const rel of ['src/reader.js', 'src/popup.js']) {
   }
 }
 
-// 54. Every t() call passes exactly the placeholders its string declares
+// 55. Every t() call passes exactly the placeholders its string declares
 const i18nSources = ['src/reader.js', 'src/popup.js', 'src/background.js', 'src/lib/storage.js', 'src/lib/view.js', 'src/lib/i18n.js'];
 const templateProblems = [];
 for (const rel of i18nSources) {

@@ -61,7 +61,6 @@ export class Element {
     this.style = new Style();
     this.classList = new ClassList(this);
     this._text = '';
-    this.hidden = false;
     this.value = '';
     this.checked = false;
     this.disabled = false;
@@ -95,6 +94,21 @@ export class Element {
   get referrerPolicy() { return this.getAttribute('referrerpolicy') || ''; }
   set referrerPolicy(v) { this.setAttribute('referrerpolicy', v); }
   get ariaExpanded() { return this.getAttribute('aria-expanded'); }
+
+  // `hidden` reflects the attribute, exactly like the real DOM: a dialog declared as
+  // `<div hidden>` is closed at boot, and `el.hidden = false` is what opens it.
+  get hidden() { return this.hasAttribute('hidden'); }
+  set hidden(value) {
+    if (value) this.setAttribute('hidden', '');
+    else this.removeAttribute('hidden');
+  }
+
+  // Tab order is an attribute in the real DOM; rule rows and popup items set it as a property.
+  get tabIndex() {
+    const raw = this.getAttribute('tabindex');
+    return raw === null ? -1 : Number(raw);
+  }
+  set tabIndex(value) { this.setAttribute('tabindex', String(value)); }
 
   get firstChild() { return this.childNodes[0] || null; }
   get isContentEditable() { return false; }

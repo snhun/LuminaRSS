@@ -32,6 +32,7 @@ import {
   updateUnreadBadge,
   makeFeedId,
   getFaviconUrl,
+  normalizeFeedUrl,
 } from './lib/storage.js';
 
 const ALARM_NAME = 'lumina_rss_refresh';
@@ -156,10 +157,10 @@ async function fetchFeedRaw(url, { etag, lastModified } = {}) {
  * the same subscription instead of duplicating it.
  */
 function isSameFeedUrl(feed, url) {
-  const needle = String(url || '').toLowerCase();
+  const needle = normalizeFeedUrl(url).toLowerCase();
   if (!needle) return false;
-  return String(feed.url || '').toLowerCase() === needle
-    || String(feed.idBase || '').toLowerCase() === needle;
+  return normalizeFeedUrl(feed.url).toLowerCase() === needle
+    || normalizeFeedUrl(feed.idBase).toLowerCase() === needle;
 }
 
 /** Absolute http(s) URL of the response after redirects, or the requested URL. */
@@ -169,12 +170,39 @@ function canonicalUrlOf(res, fallback) {
 }
 
 /**
+ * Shrink a parsed feed to what the merge actually needs.
+ *
+ * Every parsed item is held in memory until the whole refresh is merged, so keeping the full
+ * HTML of every item (a 5 MB feed can carry hundreds of KB each) is what made a large sync
+ * expensive. The excerpt is computed now, and only the newest `bodyLimit` items keep their
+ * body — retention keeps at most that many articles per feed anyway.
+ */
+function compactParsedItems(parsed, bodyLimit) {
+  const limit = Number.isFinite(bodyLimit) && bodyLimit > 0 ? Math.floor(bodyLimit) : 80;
+  // Newest first, so the bodies that survive are the ones that will be retained.
+  const sorted = [...parsed.items].sort((a, b) => (b.publishedAt || 0) - (a.publishedAt || 0));
+  parsed.items = sorted.map((item, index) => ({
+    id: item.id,
+    title: item.title,
+    link: item.link,
+    author: item.author,
+    publishedAt: item.publishedAt,
+    summary: item.summary,
+    // Kept (it is a short string) so the compacted shape still matches the parser's output.
+    image: item.image,
+    excerpt: makeExcerpt(item.summary || item.content),
+    content: index < limit ? item.content : '',
+  }));
+  return parsed;
+}
+
+/**
  * Download and parse one feed.
  *
  * `feed.idBase` (falling back to the URL for records written by older versions) is the
  * stable salt for item ids, so a feed that starts redirecting keeps its article ids.
  */
-async function fetchAndParseFeed(feed, useConditionalHeaders = true) {
+async function fetchAndParseFeed(feed, useConditionalHeaders = true, bodyLimit = 80) {
   const res = await fetchFeedRaw(
     feed.url,
     useConditionalHeaders ? { etag: feed.etag, lastModified: feed.lastModified } : {}
@@ -188,7 +216,10 @@ async function fetchAndParseFeed(feed, useConditionalHeaders = true) {
       lastModified: res.lastModified,
     };
   }
-  const parsed = parseFeed(res.text, finalUrl, undefined, feed.idBase || feed.url);
+  const parsed = compactParsedItems(
+    parseFeed(res.text, finalUrl, undefined, feed.idBase || feed.url),
+    bodyLimit
+  );
   return {
     notModified: false,
     finalUrl,
@@ -199,7 +230,7 @@ async function fetchAndParseFeed(feed, useConditionalHeaders = true) {
 }
 
 async function addFeed({ url, title, folder }) {
-  let cleanUrl = (url || '').trim();
+  let cleanUrl = normalizeFeedUrl(url);
   if (!/^https?:\/\//i.test(cleanUrl)) {
     throw new Error('INVALID_URL');
   }
@@ -230,7 +261,7 @@ async function addFeed({ url, title, folder }) {
         const candRes = await fetchFeedRaw(candidate.url);
         const candUrl = canonicalUrlOf(candRes, candidate.url);
         parsed = parseFeed(candRes.text, candUrl, undefined, candUrl);
-        cleanUrl = candidate.url;
+        cleanUrl = normalizeFeedUrl(candidate.url);
         res = candRes;
         lastErr = null;
         break;
@@ -358,6 +389,7 @@ async function refreshFeedsJob(targetFeedId = null, isBackground = false) {
   const deadline = Date.now() + MAX_REFRESH_MS;
   let cursor = 0;
 
+  const bodyLimit = Number(initialState.settings.maxArticlesPerFeed) || 80;
   const workerCount = Math.min(MAX_CONCURRENCY, targetFeeds.length);
   const workers = Array.from({ length: workerCount }, async () => {
     while (cursor < targetFeeds.length) {
@@ -365,7 +397,7 @@ async function refreshFeedsJob(targetFeedId = null, isBackground = false) {
       const feed = targetFeeds[cursor++];
       const hasExisting = (articleCountByFeed.get(feed.id) || 0) > 0;
       try {
-        const result = await fetchAndParseFeed(feed, hasExisting);
+        const result = await fetchAndParseFeed(feed, hasExisting, bodyLimit);
         fetchResults.set(feed.id, { ok: true, ...result });
       } catch (err) {
         const msg = err?.name === 'AbortError' ? 'Timeout' : (err?.message || 'Network error');
@@ -487,7 +519,7 @@ async function refreshFeedsJob(targetFeedId = null, isBackground = false) {
         if (seenIds.has(item.id)) continue;
         seenIds.add(item.id);
 
-        const nextExcerpt = makeExcerpt(item.summary || item.content);
+        const nextExcerpt = item.excerpt || makeExcerpt(item.summary || item.content);
         const prev = existingById.get(item.id);
         if (prev) {
           const nextTitle = item.title || prev.title;
@@ -628,14 +660,16 @@ async function importFeedList(entries) {
     const state = await getStorageState();
     const existingUrls = new Set();
     for (const feed of state.feeds) {
-      if (feed.url) existingUrls.add(feed.url.toLowerCase());
-      if (feed.idBase) existingUrls.add(feed.idBase.toLowerCase());
+      const url = normalizeFeedUrl(feed.url);
+      if (url) existingUrls.add(url.toLowerCase());
+      const idBase = normalizeFeedUrl(feed.idBase);
+      if (idBase) existingUrls.add(idBase.toLowerCase());
     }
     let count = 0;
     let limitSkipped = 0;
 
     for (const entry of entries) {
-      const cleanUrl = (entry.url || '').trim();
+      const cleanUrl = normalizeFeedUrl(entry.url);
       if (!cleanUrl || !/^https?:\/\//i.test(cleanUrl)) continue;
       if (existingUrls.has(cleanUrl.toLowerCase())) continue;
       // A 5 MB OPML can hold tens of thousands of outlines; stop at the cap and report it.

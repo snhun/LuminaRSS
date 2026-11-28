@@ -8,7 +8,7 @@ import {
   openReaderPage,
   detectActiveTabFeeds,
 } from './lib/browser-api.js';
-import { getStorageState, MAX_FEEDS } from './lib/storage.js';
+import { getStorageState, normalizeFeedUrl, MAX_FEEDS } from './lib/storage.js';
 import { compileFilterRules } from './lib/filters.js';
 import { hydrateIcons, setIcon, themeIconName } from './lib/icons.js';
 import { collectUnread } from './lib/view.js';
@@ -86,7 +86,9 @@ function renderAllUnsafe() {
   }
 
   // Render detected feeds on current tab
-  const subscribedUrls = new Set(state.feeds.map((f) => f.url.toLowerCase()));
+  const subscribedUrls = new Set(
+    state.feeds.map((feed) => normalizeFeedUrl(feed.url).toLowerCase()).filter(Boolean)
+  );
   if (detectedFeeds.length > 0) {
     els.detectedSection.hidden = false;
     const frag = document.createDocumentFragment();
@@ -105,7 +107,7 @@ function renderAllUnsafe() {
       info.append(titleEl, urlEl);
 
       const btn = document.createElement('button');
-      const isSub = subscribedUrls.has(df.url.toLowerCase());
+      const isSub = subscribedUrls.has(normalizeFeedUrl(df.url).toLowerCase());
       btn.className = isSub ? 'btn btn-sm' : 'btn btn-primary btn-sm';
       btn.dataset.detectedIndex = String(idx);
       btn.textContent = isSub ? t('subscribed') : t('subscribe');
@@ -131,6 +133,10 @@ function renderAllUnsafe() {
       const item = document.createElement('div');
       item.className = 'article-item';
       item.dataset.articleId = art.id;
+      // The list is the popup's main action surface: make it reachable and operable
+      // without a mouse (the reader page has J/K, the popup had nothing).
+      item.tabIndex = 0;
+      item.setAttribute('role', 'button');
 
       const title = document.createElement('div');
       title.className = 'article-title';
@@ -216,6 +222,14 @@ els.articleList.addEventListener('click', async (e) => {
     return;
   }
   window.close();
+});
+
+els.articleList.addEventListener('keydown', (e) => {
+  if (e.key !== 'Enter' && e.key !== ' ') return;
+  const item = e.target && e.target.closest ? e.target.closest('.article-item[data-article-id]') : null;
+  if (!item) return;
+  e.preventDefault();
+  item.click();
 });
 
 els.openReaderBtn.addEventListener('click', async () => {

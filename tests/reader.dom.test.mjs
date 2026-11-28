@@ -146,6 +146,9 @@ assert.equal(byId('countAll').textContent, '2');
 assert.equal(byId('countUnread').textContent, '1');
 assert.equal(byId('articleList').querySelectorAll('.article-card[data-article-id]').length, 2, 'list should render both cards');
 assert.equal(byId('listCount').textContent, '2', 'the header shows how many articles match');
+for (const id of ['feedModal', 'filterModal', 'settingsModal']) {
+  assert.equal(byId(id).hidden, true, `${id} must start closed`);
+}
 assert.equal(byId('listControls').hidden, true, 'controls start collapsed');
 assert.equal(byId('controlsToggle').classList.contains('is-collapsed'), true);
 assert.equal(byId('controlsToggle').getAttribute('aria-expanded'), 'false');
@@ -248,6 +251,21 @@ await tick(10);
 assert.equal(byId('settingContentWidth').value, 'wide');
 assert.equal(byId('settingClickAction').value, 'reader');
 assertNoToast('settings round trip');
+
+// One Escape closes a dialog even from a field inside it, and focus lands in the dialog
+byId('settingsBtn').dispatchEvent({ type: 'click' });
+await tick(10);
+assert.equal(doc.activeElement, byId('settingLang'), 'opening settings moves focus into the dialog');
+doc.dispatchEvent({ type: 'keydown', key: 'Escape' });
+await tick(10);
+assert.equal(byId('settingsModal').hidden, true, 'Esc closes the dialog in one press');
+byId('filterRulesBtn').dispatchEvent({ type: 'click' });
+await tick(10);
+byId('filterPatternInput').focus();
+doc.dispatchEvent({ type: 'keydown', key: 'Escape' });
+await tick(10);
+assert.equal(byId('filterModal').hidden, true, 'Esc closes the rules dialog from its input');
+assertNoToast('escape closes dialogs');
 
 // Every icon is inline SVG (no text glyphs, no emoji) and every placeholder is hydrated
 const { ICON_NAMES, createIcon, themeIconName } = await import('../src/lib/icons.js');

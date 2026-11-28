@@ -500,6 +500,24 @@ export async function getStorageUsage() {
   }
 }
 
+/**
+ * Canonical form of a feed address: trimmed, fragment dropped, scheme/host normalised by the
+ * URL parser. `https://Example.com/rss` and `https://example.com/rss#top` are the same
+ * subscription as `https://example.com/rss`, and the store must not hold both.
+ */
+export function normalizeFeedUrl(raw) {
+  const trimmed = String(raw ?? '').trim();
+  if (!trimmed) return '';
+  try {
+    const url = new URL(trimmed);
+    // A fragment is never sent to the server, so it cannot select a different feed.
+    url.hash = '';
+    return url.href;
+  } catch (_) {
+    return trimmed;
+  }
+}
+
 export function makeFeedId(url) {
   let hash = 2166136261;
   for (let i = 0; i < url.length; i++) {
