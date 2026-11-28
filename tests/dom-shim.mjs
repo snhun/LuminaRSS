@@ -368,6 +368,9 @@ export function installGlobals({ html, url, windowExtras = {} }) {
 
   globalThis.window = win;
   globalThis.document = doc;
+  // Browsers expose these as globals, not just as window members.
+  globalThis.requestAnimationFrame = win.requestAnimationFrame;
+  globalThis.cancelAnimationFrame = win.cancelAnimationFrame;
   globalThis.location = win.location;
   globalThis.Node = NODE;
   globalThis.CSS = { escape: (s) => String(s).replace(/[^\w-]/g, (c) => `\\${c}`) };

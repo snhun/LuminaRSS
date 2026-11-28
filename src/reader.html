@@ -55,13 +55,16 @@
       <div id="feedTree" class="feed-tree"></div>
 
       <div class="sidebar-footer">
-        <button id="importOpmlBtn" class="btn btn-ghost btn-icon" data-i18n-title="importOpml" title="导入 OPML">↧</button>
-        <button id="exportOpmlBtn" class="btn btn-ghost btn-icon" data-i18n-title="exportOpml" title="导出 OPML">↥</button>
+        <div class="footer-group">
+          <button id="importOpmlBtn" class="btn btn-ghost btn-icon" data-i18n-title="importOpml" title="导入 OPML">↧</button>
+          <button id="exportOpmlBtn" class="btn btn-ghost btn-icon" data-i18n-title="exportOpml" title="导出 OPML">↥</button>
+        </div>
         <input id="opmlFileInput" type="file" accept=".opml,.xml" hidden />
-        <div class="footer-spacer"></div>
-        <button id="themeQuickBtn" class="btn btn-ghost btn-icon" title="外观模式">◐</button>
-        <button id="langQuickBtn" class="btn btn-ghost btn-xs" title="Switch Language">EN</button>
-        <button id="settingsBtn" class="btn btn-ghost btn-icon" data-i18n-title="settings" title="设置">⚙</button>
+        <div class="footer-group footer-group-end">
+          <button id="themeQuickBtn" class="btn btn-ghost btn-icon" title="外观模式">◐</button>
+          <button id="langQuickBtn" class="btn btn-ghost lang-quick-btn" title="Switch Language">EN</button>
+          <button id="settingsBtn" class="btn btn-ghost btn-icon" data-i18n-title="settings" title="设置">⚙</button>
+        </div>
       </div>
     </aside>
 

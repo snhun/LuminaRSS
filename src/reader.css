@@ -78,6 +78,11 @@ html, body {
   text-overflow: ellipsis;
 }
 
+/* Very narrow sidebar (dragged to its 200px floor): keep the icon, drop the wordmark. */
+.app-shell.narrow-sidebar .brand-title {
+  display: none;
+}
+
 .sidebar-header-actions {
   display: flex;
   align-items: center;
@@ -271,15 +276,34 @@ html, body {
 .sidebar-footer {
   display: flex;
   align-items: center;
+  justify-content: space-between;
   flex-wrap: wrap;
-  gap: 4px;
-  padding: 8px 10px;
+  gap: 3px;
+  /* Tight padding/gaps keep all five controls on one line at the minimum pane width
+     (200px) even with the wider "中文" label of the English UI. */
+  padding: 8px;
   border-top: 1px solid var(--border-color);
   background: var(--bg-surface);
 }
 
-.footer-spacer {
-  flex: 1;
+.footer-group {
+  display: flex;
+  align-items: center;
+  gap: 3px;
+  min-width: 0;
+}
+
+/* Pushes the right-hand group over without a spacer element (which used to leave a
+   blank gap whenever the row wrapped). */
+.footer-group-end {
+  margin-left: auto;
+}
+
+.lang-quick-btn {
+  min-width: 34px;
+  padding: 4px;
+  font-size: 11px;
+  line-height: 1.2;
 }
 
 /* Column 2: Article List */

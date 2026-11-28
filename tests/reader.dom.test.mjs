@@ -155,6 +155,11 @@ assert.ok(
   byId('articleReader').classList.contains('width-medium'),
   'saved article width must be applied on load'
 );
+assert.equal(
+  byId('appShell').classList.contains('narrow-sidebar'),
+  false,
+  'a 260px sidebar keeps the wordmark'
+);
 assertNoToast('initial render');
 
 // ---------------------------------------------------------------- interactions
@@ -244,6 +249,18 @@ byId('searchInput').value = '第一';
 byId('searchInput').dispatchEvent({ type: 'input' });
 await tick(200);
 assertNoToast('search input');
+
+// Dragging the sidebar to (or clamping it at) 200px drops the wordmark, so the header
+// actions keep their full width on one line in English.
+globalThis.window.innerWidth = 820;
+doc.dispatchEvent({ type: 'resize' });
+await tick(30);
+assert.equal(byId('appShell').style.getPropertyValue('--sidebar-w'), '200px', 'narrow viewport clamps the sidebar');
+assert.equal(byId('appShell').classList.contains('narrow-sidebar'), true, 'narrow sidebar hides the wordmark');
+globalThis.window.innerWidth = 1440;
+doc.dispatchEvent({ type: 'resize' });
+await tick(30);
+assert.equal(byId('appShell').classList.contains('narrow-sidebar'), false, 'widening restores the wordmark');
 
 // A malformed stored record must not blank the list or raise a toast
 store.set('articles', [

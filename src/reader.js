@@ -306,45 +306,60 @@ function clampNumber(value, min, max) {
   return Math.max(min, Math.min(max, value));
 }
 
-/**
- * Clamp a stored pane split to the drag limits *and* to the current viewport, so the
- * reading pane always keeps MIN_CONTENT_WIDTH even on a small window.
- */
-function effectiveColumnWidths(raw) {
+/** Clamp a stored pane split to its allowed range (the user's intent). */
+function clampToLimits(raw) {
   const source = raw && typeof raw === 'object' ? raw : DEFAULT_COLUMNS;
   const sidebarStored = Number(source.sidebar);
   const listStored = Number(source.list);
-  let sidebar = clampNumber(
-    Number.isFinite(sidebarStored) ? Math.round(sidebarStored) : DEFAULT_COLUMNS.sidebar,
-    COLUMN_LIMITS.sidebar.min,
-    COLUMN_LIMITS.sidebar.max
-  );
-  let list = clampNumber(
-    Number.isFinite(listStored) ? Math.round(listStored) : DEFAULT_COLUMNS.list,
-    COLUMN_LIMITS.list.min,
-    COLUMN_LIMITS.list.max
-  );
-  const viewport = window.innerWidth || 1280;
-  const overflow = sidebar + list + MIN_CONTENT_WIDTH + RESIZER_TOTAL - viewport;
-  if (overflow > 0) {
-    // Give up list width first (it is the most elastic), then sidebar width.
-    const listShrink = Math.min(overflow, list - COLUMN_LIMITS.list.min);
-    list -= listShrink;
-    const remaining = overflow - listShrink;
-    if (remaining > 0) sidebar -= Math.min(remaining, sidebar - COLUMN_LIMITS.sidebar.min);
-  }
-  return { sidebar, list };
+  return {
+    sidebar: clampNumber(
+      Number.isFinite(sidebarStored) ? Math.round(sidebarStored) : DEFAULT_COLUMNS.sidebar,
+      COLUMN_LIMITS.sidebar.min,
+      COLUMN_LIMITS.sidebar.max
+    ),
+    list: clampNumber(
+      Number.isFinite(listStored) ? Math.round(listStored) : DEFAULT_COLUMNS.list,
+      COLUMN_LIMITS.list.min,
+      COLUMN_LIMITS.list.max
+    ),
+  };
 }
 
-function applyColumnWidths(raw, persist = false) {
-  const widths = effectiveColumnWidths(raw);
+/**
+ * Shrink a split that does not fit the current window, so the reading pane always keeps
+ * MIN_CONTENT_WIDTH. This is a *display* adjustment only: the stored layout is never
+ * rewritten by it, otherwise a briefly narrow window would permanently squash the panes.
+ */
+function fitToViewport(widths) {
+  const fitted = { ...widths };
+  const viewport = window.innerWidth || 1280;
+  const overflow = fitted.sidebar + fitted.list + MIN_CONTENT_WIDTH + RESIZER_TOTAL - viewport;
+  if (overflow <= 0) return fitted;
+  // Give up list width first (it is the most elastic), then sidebar width.
+  const listShrink = Math.min(overflow, fitted.list - COLUMN_LIMITS.list.min);
+  fitted.list -= listShrink;
+  const remaining = overflow - listShrink;
+  if (remaining > 0) fitted.sidebar -= Math.min(remaining, fitted.sidebar - COLUMN_LIMITS.sidebar.min);
+  return fitted;
+}
+
+/** Paint the split (view only). */
+function applyColumnWidths(raw) {
+  const widths = fitToViewport(clampToLimits(raw));
   els.appShell.style.setProperty('--sidebar-w', `${widths.sidebar}px`);
   els.appShell.style.setProperty('--list-w', `${widths.list}px`);
-  state.settings.columnWidths = widths;
-  if (persist) {
-    sendMessage({ type: 'UPDATE_SETTINGS', settings: { columnWidths: widths } }).catch(() => {});
-  }
+  // Below this the wordmark would be a few pixels wide in English; drop it so the header
+  // actions keep their full width on one line.
+  els.appShell.classList.toggle('narrow-sidebar', widths.sidebar < 240);
   return widths;
+}
+
+/** Persist the split the user actually chose. */
+function persistColumnWidths(raw) {
+  const widths = clampToLimits(raw);
+  state.settings.columnWidths = widths;
+  applyColumnWidths(widths);
+  sendMessage({ type: 'UPDATE_SETTINGS', settings: { columnWidths: widths } }).catch(() => {});
 }
 
 /** Drag-to-resize for the two pane dividers (pointer + keyboard + double-click reset). */
@@ -355,13 +370,15 @@ function setupResizers() {
     let pointerId = null;
     let startX = 0;
     let startWidths = null;
+    let dragWidths = null;
 
     const stopDrag = () => {
       if (pointerId === null) return;
       pointerId = null;
       resizing = false;
       handle.classList.remove('is-active');
-      applyColumnWidths(state.settings.columnWidths, true);
+      if (dragWidths) persistColumnWidths(dragWidths);
+      dragWidths = null;
     };
 
     on(handle, 'pointerdown', (event) => {
@@ -369,7 +386,8 @@ function setupResizers() {
       event.preventDefault();
       pointerId = event.pointerId;
       startX = event.clientX;
-      startWidths = effectiveColumnWidths(state.settings.columnWidths);
+      startWidths = clampToLimits(state.settings.columnWidths);
+      dragWidths = null;
       resizing = true;
       handle.classList.add('is-active');
       try {
@@ -387,6 +405,7 @@ function setupResizers() {
         COLUMN_LIMITS[key].min,
         COLUMN_LIMITS[key].max
       );
+      dragWidths = next;
       applyColumnWidths(next);
     });
 
@@ -394,7 +413,7 @@ function setupResizers() {
     on(handle, 'pointercancel', stopDrag);
 
     on(handle, 'dblclick', () => {
-      applyColumnWidths({ ...DEFAULT_COLUMNS }, true);
+      persistColumnWidths({ ...DEFAULT_COLUMNS });
     });
 
     let keyTimer = null;
@@ -402,7 +421,7 @@ function setupResizers() {
       if (event.key !== 'ArrowLeft' && event.key !== 'ArrowRight') return;
       event.preventDefault();
       const step = event.shiftKey ? 40 : 16;
-      const next = effectiveColumnWidths(state.settings.columnWidths);
+      const next = clampToLimits(state.settings.columnWidths);
       next[key] = clampNumber(
         next[key] + (event.key === 'ArrowRight' ? step : -step),
         COLUMN_LIMITS[key].min,
@@ -411,7 +430,7 @@ function setupResizers() {
       // Apply instantly, persist once the key repeat settles.
       applyColumnWidths(next);
       clearTimeout(keyTimer);
-      keyTimer = setTimeout(() => applyColumnWidths(state.settings.columnWidths, true), 400);
+      keyTimer = setTimeout(() => persistColumnWidths(next), 400);
     });
   }
 }
