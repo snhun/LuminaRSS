@@ -396,12 +396,54 @@ for (const listener of storageListeners) listener({ articles: {} }, 'local');
 await tick(200);
 byId('filterRulesBtn').dispatchEvent({ type: 'click' });
 await tick(10);
+assert.equal(byId('filterBuiltinList').hidden, true, 'the built-in group starts collapsed');
+assert.equal(byId('filterBuiltinToggle').getAttribute('aria-expanded'), 'false');
+assert.equal(byId('filterBuiltinHint').textContent.includes('3/5'), true, 'the header summarises the pack');
+byId('filterBuiltinToggle').dispatchEvent({ type: 'click' });
+await tick(40);
+assert.equal(byId('filterBuiltinList').hidden, false, 'the header expands the group');
+assert.equal(byId('filterBuiltinToggle').getAttribute('aria-expanded'), 'true');
+assert.equal(store.get('settings').builtinRulesExpanded, true, 'expansion is remembered');
+
 const spamTagRow = byId('filterBuiltinList').querySelector('[data-rule-id="builtinSpamTag"]');
 const countTags = spamTagRow.querySelectorAll('.rule-tag-count');
 assert.equal(countTags.length, 1, 'the rule reports how many stored articles it hides');
 assert.match(countTags[0].textContent, /1/, 'the count is the real number of matches');
 assert.match(spamTagRow.title, /推广/, 'the tooltip names an example title');
 assertNoToast('built-in hit counts');
+
+// Clicking a row loads it into the form, and saving stores only what changed
+spamTagRow.dispatchEvent({ type: 'click' });
+await tick(10);
+assert.equal(byId('filterEditBanner').hidden, false, 'the form switches into edit mode');
+assert.equal(byId('filterSubmitBtn').textContent, '保存修改');
+assert.ok(byId('filterPatternInput').value.includes('推广'), 'the rule pattern is loaded');
+assert.equal(byId('filterResetBtn').hidden, true, 'nothing to reset on an unmodified rule');
+
+byId('filterScopeSelect').value = 'f1';
+byId('filterRuleForm').dispatchEvent({ type: 'submit' });
+await tick(40);
+const savedEdit = store.get('settings').builtinRuleEdits.builtinSpamTag;
+assert.deepEqual(savedEdit, { feedId: 'f1' }, 'only the changed field is stored');
+assert.equal(byId('filterEditBanner').hidden, true, 'the form returns to create mode');
+const editedRow = byId('filterBuiltinList').querySelector('[data-rule-id="builtinSpamTag"]');
+assert.equal(editedRow.querySelectorAll('.rule-tag-edited').length, 1, 'the row is marked as edited');
+assert.equal(toast.textContent, '已更新内置规则');
+
+// Restoring the default drops the override
+editedRow.dispatchEvent({ type: 'click' });
+await tick(10);
+assert.equal(byId('filterResetBtn').hidden, false, 'an edited rule offers "restore default"');
+byId('filterResetBtn').dispatchEvent({ type: 'click' });
+await tick(40);
+assert.deepEqual(store.get('settings').builtinRuleEdits, {}, 'the override is gone');
+assert.equal(
+  byId('filterBuiltinList').querySelector('[data-rule-id="builtinSpamTag"]').querySelectorAll('.rule-tag-edited').length,
+  0,
+  'the edited tag disappears'
+);
+assert.equal(toast.textContent, '已恢复默认规则');
+toast.textContent = '';
 byId('filterModal').querySelector('[data-close="filterModal"]').dispatchEvent({ type: 'click' });
 
 // Hidden view: the full loop — see what was filtered, keep one, undo the keep

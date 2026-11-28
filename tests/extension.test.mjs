@@ -31,6 +31,8 @@ import {
   BUILTIN_FILTER_RULES,
   sanitizeFilterRules,
   sanitizeBuiltinRuleState,
+  sanitizeBuiltinRuleEdits,
+  buildBuiltinRuleEdit,
   getBuiltinFilterRules,
   countBuiltinRuleMatches,
   resolveFilterRules,
@@ -951,6 +953,8 @@ assert.deepEqual(storageMod.sanitizeSettings({}), {
   showFavicons: true,
   builtinFilters: true,
   builtinRuleState: {},
+  builtinRuleEdits: {},
+  builtinRulesExpanded: false,
   columnWidths: { sidebar: 260, list: 340 },
   refreshInterval: 30,
   notifyNew: false,
@@ -1346,5 +1350,78 @@ setLanguage('en');
 assert.equal(t('hiddenArticles'), 'Filtered');
 assert.equal(t('cardKeep'), 'Keep');
 setLanguage('zh_CN');
+
+// 41. Built-in rules are editable through a minimal, reversible override layer
+assert.deepEqual(sanitizeBuiltinRuleEdits(null), {});
+assert.deepEqual(
+  sanitizeBuiltinRuleEdits({
+    builtinAd: { pattern: ' /广告/i ', field: 'title', action: 'hide', feedId: ' f1 ', junk: 1 },
+    nope: { pattern: '/x/' },
+  }),
+  { builtinAd: { pattern: '/广告/i', field: 'title', action: 'hide', feedId: 'f1' } },
+  'unknown ids and fields are dropped, strings trimmed'
+);
+assert.deepEqual(
+  sanitizeBuiltinRuleEdits({ builtinAd: { pattern: '   ', field: 'nope', action: 'nope' } }),
+  {},
+  'an edit that changes nothing valid is dropped'
+);
+
+const baseAdRule = BUILTIN_FILTER_RULES.find((r) => r.id === 'builtinAd');
+assert.equal(
+  buildBuiltinRuleEdit('builtinAd', {
+    pattern: baseAdRule.pattern, field: baseAdRule.field, action: baseAdRule.action, feedId: '',
+  }),
+  null,
+  'saving without changes stores nothing'
+);
+assert.deepEqual(
+  buildBuiltinRuleEdit('builtinAd', { pattern: '/抽奖/i', field: 'title', action: 'markRead', feedId: 'f2' }),
+  { pattern: '/抽奖/i', action: 'markRead', feedId: 'f2' },
+  'only the fields that differ from the shipped rule are stored'
+);
+assert.equal(buildBuiltinRuleEdit('nope', { pattern: '/x/' }), null);
+
+const mergedPack = getBuiltinFilterRules({ builtinRuleEdits: { builtinSpamTag: { pattern: '/抽奖/', action: 'markRead' } } });
+const mergedTag = mergedPack.find((r) => r.id === 'builtinSpamTag');
+assert.equal(mergedTag.pattern, '/抽奖/');
+assert.equal(mergedTag.action, 'markRead');
+assert.equal(mergedTag.edited, true);
+assert.equal(mergedTag.enabled, true, 'editing never touches the switch');
+assert.equal(getBuiltinFilterRules({}).find((r) => r.id === 'builtinSpamTag').edited, false);
+
+const replacedPack = compileFilterRules([], { builtinRuleEdits: { builtinAd: { pattern: '/抽奖/i' } } });
+assert.equal(
+  isArticleHidden({ id: 'q1', feedId: 'f1', title: '【广告】三招提效', excerpt: '', author: '' }, replacedPack),
+  false,
+  'an edit replaces the shipped pattern instead of adding to it'
+);
+assert.equal(
+  isArticleHidden({ id: 'q2', feedId: 'f1', title: '抽奖：机械键盘', excerpt: '', author: '' }, replacedPack),
+  true
+);
+
+const scopedPack = compileFilterRules([], { builtinRuleEdits: { builtinSpamTag: { feedId: 'f2' } } });
+assert.equal(
+  isArticleHidden({ id: 's1', feedId: 'f1', title: '[推广] 加群', excerpt: '', author: '' }, scopedPack),
+  false,
+  'a scoped built-in ignores other feeds'
+);
+assert.equal(
+  isArticleHidden({ id: 's2', feedId: 'f2', title: '[推广] 加群', excerpt: '', author: '' }, scopedPack),
+  true
+);
+
+const editedSettings = storageMod.sanitizeSettings({
+  builtinRuleEdits: { builtinAd: { pattern: '/x/' }, nope: { pattern: '/y/' } },
+  builtinRulesExpanded: true,
+});
+assert.deepEqual(editedSettings.builtinRuleEdits, { builtinAd: { pattern: '/x/' } });
+assert.equal(editedSettings.builtinRulesExpanded, true);
+assert.equal(storageMod.sanitizeSettings({ builtinRulesExpanded: 'yes' }).builtinRulesExpanded, false, 'only an explicit true expands');
+
+await storageMod.saveSettings({ builtinRuleEdits: { builtinAd: { pattern: '/kept/' } } });
+const replacedEdits = await storageMod.saveSettings({ builtinRuleEdits: {} });
+assert.deepEqual(replacedEdits.builtinRuleEdits, {}, 'the map is replaced wholesale so "restore default" can clear it');
 
 console.log('ALL TESTS PASSED: parser (item cap + type coercion), HTML discovery, strict XSS sanitizer (shared deny-lists), bounded excerpts, filter rules + ReDoS guard, reader view derivation (filter/count/change signatures), HTTP charset + byte-ceiling helpers, storage (quota recovery, articles-only writes, badge dedupe, row normalisation, tag-safe body cap, per-write body budget, global budget eviction), feed cap, refresh back-off, layout preferences, collapsed-header summary, OPML, i18n, CSS regression, localised errors, JS syntax, CSP/i18n/a11y wiring, bilingual README + Chinese release notes, settings wiring, article-width CSS, manifest contract, build validation, CI runtime, and build stamping verified.');

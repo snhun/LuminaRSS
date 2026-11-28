@@ -15,6 +15,7 @@ import {
   COLUMN_LIMITS,
 } from './lib/storage.js';
 import {
+  buildBuiltinRuleEdit,
   compileFilterRules,
   countBuiltinRuleMatches,
   getBuiltinFilterRules,
@@ -180,9 +181,15 @@ const els = {
   filterFieldSelect: document.getElementById('filterFieldSelect'),
   filterScopeSelect: document.getElementById('filterScopeSelect'),
   filterActionSelect: document.getElementById('filterActionSelect'),
+  filterBuiltinToggle: document.getElementById('filterBuiltinToggle'),
   filterBuiltinList: document.getElementById('filterBuiltinList'),
   filterBuiltinHint: document.getElementById('filterBuiltinHint'),
   filterRulesList: document.getElementById('filterRulesList'),
+  filterEditBanner: document.getElementById('filterEditBanner'),
+  filterEditLabel: document.getElementById('filterEditLabel'),
+  filterCancelEditBtn: document.getElementById('filterCancelEditBtn'),
+  filterSubmitBtn: document.getElementById('filterSubmitBtn'),
+  filterResetBtn: document.getElementById('filterResetBtn'),
 
   settingsModal: document.getElementById('settingsModal'),
   settingLang: document.getElementById('settingLang'),
@@ -218,6 +225,8 @@ let ui = {
   visibleLimit: PAGE_SIZE,
   selectedArticleId: null,
   renderedArticleId: null,
+  // `{ id, builtin }` while the rule form is editing an existing rule, null when creating.
+  editingRule: null,
 };
 
 const bodyCache = new Map();
@@ -478,6 +487,7 @@ function applyI18nIfNeeded() {
   if (lang === lastI18nLang) return;
   lastI18nLang = lang;
   applyI18nToDOM();
+  updateFilterFormMode();
 }
 
 function cacheBody(articleId, html) {
@@ -1214,25 +1224,54 @@ function filterActionLabel(action) {
   return t('filterActionHide');
 }
 
-/** Built-in pack: always listed, individually switchable, never deletable. */
+/** Show/hide the built-in group and keep its header in sync. */
+function applyBuiltinExpanded(expanded) {
+  const open = expanded === true;
+  els.filterBuiltinList.hidden = !open;
+  els.filterBuiltinToggle.setAttribute('aria-expanded', String(open));
+}
+
+async function setBuiltinExpanded(expanded) {
+  state.settings = { ...state.settings, builtinRulesExpanded: expanded };
+  applyBuiltinExpanded(expanded);
+  renderBuiltinRulesList();
+  const res = await sendMessage({ type: 'UPDATE_SETTINGS', settings: { builtinRulesExpanded: expanded } });
+  if (res?.ok) {
+    state.settings = res.settings;
+    return;
+  }
+  // Do not leave the panel in a state storage never accepted.
+  state.settings = { ...state.settings, builtinRulesExpanded: !expanded };
+  applyBuiltinExpanded(!expanded);
+  showToast(t('genericError'));
+}
+
+/** Built-in pack: collapsed by default, individually switchable, editable, never deletable. */
 function renderBuiltinRulesList() {
   const rules = getBuiltinFilterRules(state.settings);
   const masterOn = state.settings.builtinFilters !== false;
+  const expanded = state.settings.builtinRulesExpanded === true;
   // Measure the pack against the stored articles so a rule that misfires on these
   // feeds is visible (12 hits) instead of invisible until something disappears.
-  const hitsByRule = countBuiltinRuleMatches(state.articles, state.settings);
+  // Only worth paying for while the group is open.
+  const hitsByRule = expanded ? countBuiltinRuleMatches(state.articles, state.settings) : new Map();
   const frag = document.createDocumentFragment();
 
   for (const rule of rules) {
     const hits = hitsByRule.get(rule.id);
     const item = document.createElement('div');
-    item.className = `filter-rule-item is-builtin${rule.enabled ? '' : ' is-disabled'}`;
+    item.className = `filter-rule-item is-builtin is-editable${rule.enabled ? '' : ' is-disabled'}`;
     item.dataset.ruleId = rule.id;
+    // Rows are the edit affordance: the whole card is clickable and keyboard reachable.
+    item.tabIndex = 0;
+    item.setAttribute('role', 'button');
     // The pattern is the rule's real contract: show it on hover, with an example title
     // when there is one, so "why did this disappear" has an answer.
-    item.title = hits && hits.samples.length > 0
-      ? `${rule.pattern}\n${t('ruleSampleHint', { list: hits.samples.join(' / ') })}`
-      : rule.pattern;
+    item.title = [
+      rule.pattern,
+      hits && hits.samples.length > 0 ? t('ruleSampleHint', { list: hits.samples.join(' / ') }) : '',
+      t('ruleClickToEdit'),
+    ].filter(Boolean).join('\n');
 
     const toggle = document.createElement('input');
     toggle.type = 'checkbox';
@@ -1260,6 +1299,13 @@ function renderBuiltinRulesList() {
 
     tags.append(actionTag, builtinTag);
 
+    if (rule.edited) {
+      const editedTag = document.createElement('span');
+      editedTag.className = 'rule-tag rule-tag-edited';
+      editedTag.textContent = t('ruleEditedTag');
+      tags.append(editedTag);
+    }
+
     if (hits && hits.count > 0) {
       const countTag = document.createElement('span');
       countTag.className = `rule-tag rule-tag-count${rule.enabled ? '' : ' is-muted'}`;
@@ -1274,9 +1320,70 @@ function renderBuiltinRulesList() {
   }
 
   els.filterBuiltinList.replaceChildren(frag);
-  const masterHint = masterOn ? '' : t('builtinRulesDisabledHint');
-  els.filterBuiltinHint.textContent = masterHint;
-  els.filterBuiltinHint.hidden = masterOn;
+
+  const enabledCount = rules.filter((rule) => rule.enabled).length;
+  const summary = t('builtinRuleSummary', { on: enabledCount, total: rules.length });
+  els.filterBuiltinHint.textContent = masterOn ? summary : `${summary} · ${t('builtinRulesDisabledHint')}`;
+  els.filterBuiltinHint.hidden = false;
+  applyBuiltinExpanded(expanded);
+}
+
+/** Keep the form's submit label and banner consistent with "create" vs "edit". */
+function updateFilterFormMode() {
+  const editing = ui.editingRule;
+  els.filterSubmitBtn.textContent = editing ? t('filterSaveEdit') : t('filterAddBtn');
+  els.filterEditBanner.hidden = !editing;
+  els.filterResetBtn.hidden = !(editing && editing.builtin && editing.edited);
+  if (!editing) {
+    els.filterEditLabel.textContent = '';
+    return;
+  }
+  els.filterEditLabel.textContent = editing.builtin
+    ? t('filterEditingBuiltin', { name: t(editing.nameKey) })
+    : t('filterEditingRule', { pattern: editing.pattern });
+}
+
+/** The scope list is rebuilt on open; a rule pointing at a removed feed still needs an option. */
+function syncScopeOption(feedId) {
+  const value = typeof feedId === 'string' ? feedId : '';
+  if (!value) return;
+  const exists = Array.from(els.filterScopeSelect.options).some((opt) => opt.value === value);
+  if (exists) return;
+  const opt = document.createElement('option');
+  opt.value = value;
+  opt.textContent = t('unknownFeed');
+  opt.dataset.ephemeral = '1';
+  els.filterScopeSelect.appendChild(opt);
+}
+
+function startRuleEdit(rule, isBuiltin) {
+  ui.editingRule = {
+    id: rule.id,
+    builtin: isBuiltin,
+    edited: isBuiltin ? rule.edited === true : false,
+    nameKey: rule.nameKey || '',
+    pattern: (rule.pattern || '').slice(0, 40),
+  };
+  els.filterPatternInput.value = rule.pattern || '';
+  els.filterFieldSelect.value = rule.field || 'all';
+  els.filterActionSelect.value = rule.action || 'hide';
+  syncScopeOption(rule.feedId);
+  els.filterScopeSelect.value = rule.feedId || '';
+  updateFilterFormMode();
+  els.filterPatternInput.focus();
+}
+
+function cancelRuleEdit() {
+  const wasEditing = ui.editingRule !== null;
+  ui.editingRule = null;
+  if (!wasEditing) {
+    updateFilterFormMode();
+    return;
+  }
+  els.filterPatternInput.value = '';
+  els.filterFieldSelect.value = 'all';
+  els.filterActionSelect.value = 'hide';
+  updateFilterFormMode();
 }
 
 function renderFilterRulesList() {
@@ -1291,8 +1398,11 @@ function renderFilterRulesList() {
   const frag = document.createDocumentFragment();
   for (const rule of state.filterRules) {
     const item = document.createElement('div');
-    item.className = `filter-rule-item${rule.enabled === false ? ' is-disabled' : ''}`;
+    item.className = `filter-rule-item is-editable${rule.enabled === false ? ' is-disabled' : ''}`;
     item.dataset.ruleId = rule.id;
+    item.tabIndex = 0;
+    item.setAttribute('role', 'button');
+    item.title = `${rule.pattern}\n${t('ruleClickToEdit')}`;
 
     const toggle = document.createElement('input');
     toggle.type = 'checkbox';
@@ -1357,6 +1467,8 @@ function openFilterModal() {
   } else {
     els.filterScopeSelect.value = '';
   }
+  // Every open starts in "create" mode with the built-in group at its remembered state.
+  cancelRuleEdit();
   renderBuiltinRulesList();
   renderFilterRulesList();
   els.filterModal.hidden = false;
@@ -1393,6 +1505,7 @@ function closeModal(id) {
   if (!target) return;
   target.hidden = true;
   if (id === 'settingsModal') restoreSettingsPreview();
+  if (id === 'filterModal') cancelRuleEdit();
 }
 
 function openSettingsModal() {
@@ -1513,17 +1626,81 @@ on(els.sortOrderBtn, 'click', () => {
 
 on(els.filterRulesBtn, 'click', openFilterModal);
 
+/** Re-derive everything that depends on the rule set, after a rule was added/edited/removed. */
+async function afterRuleChange(articlesChanged) {
+  if (articlesChanged) {
+    await reloadState();
+    renderFilterRulesList();
+    renderBuiltinRulesList();
+    return;
+  }
+  rebuildIndexes();
+  updateFilterRuleBadge();
+  updateSidebarCounts();
+  renderArticleList();
+  renderReaderPane(false).catch(() => {});
+  renderFilterRulesList();
+  renderBuiltinRulesList();
+}
+
+/** Persist an edit: built-ins become an override, user rules are rewritten in place. */
+async function saveRuleEdit(values) {
+  const editing = ui.editingRule;
+  if (!editing) return;
+
+  if (editing.builtin) {
+    const edit = buildBuiltinRuleEdit(editing.id, values);
+    const nextEdits = { ...state.settings.builtinRuleEdits };
+    // Only the fields that actually differ are stored, so "click then save" is a no-op.
+    if (edit) nextEdits[editing.id] = edit;
+    else delete nextEdits[editing.id];
+    const res = await sendMessage({ type: 'UPDATE_SETTINGS', settings: { builtinRuleEdits: nextEdits } });
+    if (!res?.ok) {
+      showToast(t('genericError'));
+      return;
+    }
+    state.settings = res.settings;
+    cancelRuleEdit();
+    await afterRuleChange(res.articlesChanged);
+    showToast(t('builtinRuleSaved'));
+    return;
+  }
+
+  const nextRules = state.filterRules.map((rule) => (rule.id === editing.id ? { ...rule, ...values } : rule));
+  const res = await sendMessage({
+    type: 'SAVE_FILTER_RULES',
+    rules: nextRules,
+    applyToExisting: values.action === 'markRead' || values.action === 'star',
+  });
+  if (!res?.ok) {
+    showToast(t('genericError'));
+    return;
+  }
+  state.filterRules = res.filterRules;
+  cancelRuleEdit();
+  await afterRuleChange(res.articlesChanged);
+  showToast(t('ruleUpdated'));
+}
+
 on(els.filterRuleForm, 'submit', async (e) => {
   e.preventDefault();
   const pattern = els.filterPatternInput.value.trim();
   if (!pattern) return;
 
-  const newRule = {
-    id: `rule_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`,
+  const values = {
     pattern,
     field: els.filterFieldSelect.value || 'all',
     feedId: els.filterScopeSelect.value || '',
     action: els.filterActionSelect.value || 'hide',
+  };
+  if (ui.editingRule) {
+    await saveRuleEdit(values);
+    return;
+  }
+
+  const newRule = {
+    id: `rule_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`,
+    ...values,
     enabled: true,
   };
   const nextRules = [newRule, ...state.filterRules];
@@ -1536,18 +1713,11 @@ on(els.filterRuleForm, 'submit', async (e) => {
   });
   if (res?.ok) {
     els.filterPatternInput.value = '';
+    state.filterRules = res.filterRules;
+    await afterRuleChange(res.articlesChanged);
     showToast(t('filterRuleAdded'));
-    if (res.articlesChanged) {
-      await reloadState();
-    } else {
-      state.filterRules = res.filterRules;
-      rebuildIndexes();
-      updateFilterRuleBadge();
-      updateSidebarCounts();
-      renderArticleList();
-      renderReaderPane(false).catch(() => {});
-      renderFilterRulesList();
-    }
+  } else {
+    showToast(t('genericError'));
   }
 });
 
@@ -1561,12 +1731,10 @@ on(els.filterRulesList, 'click', async (e) => {
   const res = await sendMessage({ type: 'SAVE_FILTER_RULES', rules: nextRules });
   if (res?.ok) {
     state.filterRules = res.filterRules;
-    rebuildIndexes();
-    updateFilterRuleBadge();
-    updateSidebarCounts();
-    renderArticleList();
-    renderFilterRulesList();
+    await afterRuleChange(false);
     showToast(t('filterRuleDeleted'));
+  } else {
+    showToast(t('genericError'));
   }
 });
 
@@ -1585,18 +1753,60 @@ on(els.filterRulesList, 'change', async (e) => {
     applyToExisting: checkbox.checked,
   });
   if (res?.ok) {
-    if (res.articlesChanged) {
-      await reloadState();
-    } else {
-      state.filterRules = res.filterRules;
-      rebuildIndexes();
-      updateFilterRuleBadge();
-      updateSidebarCounts();
-      renderArticleList();
-      renderReaderPane(false).catch(() => {});
-      renderFilterRulesList();
-    }
+    state.filterRules = res.filterRules;
+    await afterRuleChange(res.articlesChanged);
+  } else {
+    showToast(t('genericError'));
   }
+});
+
+/** The row — not its checkbox or delete button — is the edit affordance. */
+function ruleRowFromEvent(e) {
+  if (e.target.closest('input') || e.target.closest('button')) return null;
+  return e.target.closest('.filter-rule-item[data-rule-id]');
+}
+
+function editRuleFromRow(row, builtin) {
+  if (!row) return;
+  const rule = builtin
+    ? getBuiltinFilterRules(state.settings).find((r) => r.id === row.dataset.ruleId)
+    : state.filterRules.find((r) => r.id === row.dataset.ruleId);
+  if (rule) startRuleEdit(rule, builtin);
+}
+
+on(els.filterBuiltinList, 'click', (e) => editRuleFromRow(ruleRowFromEvent(e), true));
+on(els.filterRulesList, 'click', (e) => editRuleFromRow(ruleRowFromEvent(e), false));
+
+for (const [list, builtin] of [[els.filterBuiltinList, true], [els.filterRulesList, false]]) {
+  on(list, 'keydown', (e) => {
+    if (e.key !== 'Enter' && e.key !== ' ') return;
+    const row = ruleRowFromEvent(e);
+    if (!row) return;
+    e.preventDefault();
+    editRuleFromRow(row, builtin);
+  });
+}
+
+on(els.filterBuiltinToggle, 'click', () => {
+  setBuiltinExpanded(state.settings.builtinRulesExpanded !== true).catch(() => {});
+});
+
+on(els.filterCancelEditBtn, 'click', () => cancelRuleEdit());
+
+on(els.filterResetBtn, 'click', async () => {
+  const editing = ui.editingRule;
+  if (!editing || !editing.builtin) return;
+  const nextEdits = { ...state.settings.builtinRuleEdits };
+  delete nextEdits[editing.id];
+  const res = await sendMessage({ type: 'UPDATE_SETTINGS', settings: { builtinRuleEdits: nextEdits } });
+  if (!res?.ok) {
+    showToast(t('genericError'));
+    return;
+  }
+  state.settings = res.settings;
+  cancelRuleEdit();
+  await afterRuleChange(res.articlesChanged);
+  showToast(t('builtinRuleReset'));
 });
 
 /**
@@ -1633,16 +1843,7 @@ on(els.filterBuiltinList, 'change', async (e) => {
     return;
   }
   state.settings = res.settings;
-  if (res.articlesChanged) {
-    await reloadState();
-  } else {
-    rebuildIndexes();
-    updateFilterRuleBadge();
-    updateSidebarCounts();
-    renderArticleList();
-    renderReaderPane(false).catch(() => {});
-    renderBuiltinRulesList();
-  }
+  await afterRuleChange(res.articlesChanged);
 });
 
 // Resolve close targets once: article content could otherwise inject an element with

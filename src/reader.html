@@ -227,6 +227,10 @@
         <button class="btn btn-ghost btn-icon modal-close" data-close="filterModal" data-i18n-title="close"><span data-icon="close"></span></button>
       </div>
       <div class="modal-body">
+        <div id="filterEditBanner" class="filter-edit-banner" hidden>
+          <span id="filterEditLabel"></span>
+          <button type="button" id="filterCancelEditBtn" class="btn btn-ghost btn-xs" data-i18n="filterCancelEdit">取消编辑</button>
+        </div>
         <form id="filterRuleForm" class="filter-form">
           <label class="field">
             <span data-i18n="filterPatternLabel">关键词或正则（如 广告 或 /促销|推广/i）</span>
@@ -258,15 +262,17 @@
             </label>
           </div>
           <div class="filter-form-actions">
-            <button type="submit" class="btn btn-primary btn-sm" data-i18n="filterAddBtn">添加规则</button>
+            <button type="submit" id="filterSubmitBtn" class="btn btn-primary btn-sm" data-i18n="filterAddBtn">添加规则</button>
+            <button type="button" id="filterResetBtn" class="btn btn-sm" data-i18n="filterResetDefault" hidden>恢复默认</button>
           </div>
         </form>
         <div class="filter-rules-group">
-          <div class="filter-group-head">
+          <button type="button" id="filterBuiltinToggle" class="filter-group-head" aria-expanded="false">
+            <span class="filter-group-caret" aria-hidden="true" data-icon="chevron"></span>
             <span data-i18n="builtinRulesTitle">内置规则</span>
-            <span id="filterBuiltinHint" class="filter-group-hint" hidden></span>
-          </div>
-          <div id="filterBuiltinList" class="filter-rules-list"></div>
+            <span id="filterBuiltinHint" class="filter-group-hint"></span>
+          </button>
+          <div id="filterBuiltinList" class="filter-rules-list" hidden></div>
         </div>
         <div class="filter-rules-group">
           <div class="filter-group-head">

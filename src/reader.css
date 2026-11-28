@@ -1106,20 +1106,80 @@ html, body {
   gap: 8px;
 }
 
+/* A real button now: it collapses the built-in group. */
 .filter-group-head {
   display: flex;
   align-items: center;
-  justify-content: space-between;
-  gap: 8px;
+  gap: 6px;
+  width: 100%;
+  padding: 0;
+  border: 0;
+  background: none;
+  font: inherit;
   font-size: 12px;
   font-weight: 600;
   color: var(--text-secondary);
+  text-align: left;
+  cursor: pointer;
+}
+
+.filter-group-head:hover {
+  color: var(--text-primary);
+}
+
+.filter-group-caret {
+  display: inline-flex;
+}
+
+.filter-group-caret .ui-icon {
+  width: 14px;
+  height: 14px;
+  transition: transform 0.15s ease;
+}
+
+.filter-group-head[aria-expanded='false'] .filter-group-caret .ui-icon {
+  transform: rotate(-90deg);
 }
 
 .filter-group-hint {
+  margin-left: auto;
   font-size: 11.5px;
   font-weight: 400;
   color: var(--text-muted);
+}
+
+/* Whole-row edit affordance: users click the rule, not a hidden pencil. */
+.filter-rule-item.is-editable {
+  cursor: pointer;
+  transition: border-color 0.12s ease, background 0.12s ease;
+}
+
+.filter-rule-item.is-editable:hover {
+  border-color: var(--accent);
+}
+
+.filter-rule-item.is-editable:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+
+.filter-edit-banner {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 10px;
+  border-radius: var(--radius-sm);
+  background: var(--accent-soft);
+  color: var(--accent-text);
+  font-size: 12.5px;
+}
+
+.filter-edit-banner > span {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 /* Built-in rows carry a name, not a regex, so they are not typeset as code. */
@@ -1131,6 +1191,12 @@ html, body {
 .rule-tag-builtin {
   border-style: dashed;
   color: var(--text-muted);
+}
+
+.rule-tag-edited {
+  color: var(--accent-text);
+  background: var(--accent-soft);
+  border-color: transparent;
 }
 
 /* How many stored articles a built-in rule touches: the evidence behind the toggle. */

@@ -9,6 +9,7 @@ import { DEFAULT_LANG } from './i18n.js';
 import {
   sanitizeFilterRules,
   sanitizeBuiltinRuleState,
+  sanitizeBuiltinRuleEdits,
   compileFilterRules,
   isArticleHidden,
 } from './filters.js';
@@ -61,7 +62,9 @@ export const DEFAULT_SETTINGS = {
   listCollapsed: true,    // second pane starts with its filter rows collapsed
   showFavicons: true,     // false = every feed uses the neutral RSS glyph
   builtinFilters: true,   // built-in ad/promo rule pack (see filters.js)
-  builtinRuleState: {},   // per-rule overrides: { builtinAd: false }
+  builtinRuleState: {},   // per-rule switches: { builtinAd: false }
+  builtinRuleEdits: {},   // per-rule edits: { builtinAd: { pattern, field, action, feedId } }
+  builtinRulesExpanded: false, // the built-in group starts collapsed in the rule panel
   columnWidths: { ...DEFAULT_COLUMNS },
   refreshInterval: 30, // minutes (0 = manual)
   notifyNew: false,
@@ -98,6 +101,8 @@ export function sanitizeSettings(raw) {
     showFavicons: merged.showFavicons !== false,
     builtinFilters: merged.builtinFilters !== false,
     builtinRuleState: sanitizeBuiltinRuleState(merged.builtinRuleState),
+    builtinRuleEdits: sanitizeBuiltinRuleEdits(merged.builtinRuleEdits),
+    builtinRulesExpanded: merged.builtinRulesExpanded === true,
     columnWidths: sanitizeColumnWidths(merged.columnWidths),
     refreshInterval: Number.isFinite(interval) && interval >= 5 ? Math.round(interval) : 0,
     notifyNew: Boolean(merged.notifyNew),

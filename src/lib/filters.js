@@ -182,24 +182,79 @@ export function sanitizeBuiltinRuleState(raw) {
 }
 
 /**
- * The built-in pack with its `enabled` flag resolved from settings.
+ * Edits applied on top of a shipped built-in rule: `{ builtinAd: { pattern, field, action, feedId } }`.
+ * Storing only the changed fields keeps "restore default" trivial and lets a pack
+ * update reach every rule the user has not touched.
+ */
+export function sanitizeBuiltinRuleEdits(raw) {
+  const out = {};
+  if (!raw || typeof raw !== 'object') return out;
+
+  for (const rule of BUILTIN_FILTER_RULES) {
+    const value = raw[rule.id];
+    if (!value || typeof value !== 'object') continue;
+    const edit = {};
+    if (typeof value.pattern === 'string') {
+      const pattern = value.pattern.trim().slice(0, MAX_PATTERN_LEN);
+      if (pattern) edit.pattern = pattern;
+    }
+    if (VALID_FILTER_FIELDS.has(value.field)) edit.field = value.field;
+    if (VALID_FILTER_ACTIONS.has(value.action)) edit.action = value.action;
+    if (typeof value.feedId === 'string' && value.feedId.trim()) edit.feedId = value.feedId.trim();
+    if (Object.keys(edit).length > 0) out[rule.id] = edit;
+  }
+  return out;
+}
+
+/**
+ * Turn the values of the edit form into the smallest possible override for a built-in
+ * rule, or `null` when nothing differs from the shipped rule (so "click, then save"
+ * does not brand the rule as modified).
+ */
+export function buildBuiltinRuleEdit(ruleId, values = {}) {
+  const base = BUILTIN_FILTER_RULES.find((rule) => rule.id === ruleId);
+  if (!base) return null;
+
+  const edit = {};
+  const pattern = String(values.pattern || '').trim().slice(0, MAX_PATTERN_LEN);
+  if (pattern && pattern !== base.pattern) edit.pattern = pattern;
+  if (values.field && values.field !== base.field && VALID_FILTER_FIELDS.has(values.field)) {
+    edit.field = values.field;
+  }
+  if (values.action && values.action !== base.action && VALID_FILTER_ACTIONS.has(values.action)) {
+    edit.action = values.action;
+  }
+  const feedId = typeof values.feedId === 'string' ? values.feedId.trim() : '';
+  if (feedId) edit.feedId = feedId;
+
+  return Object.keys(edit).length > 0 ? edit : null;
+}
+
+/**
+ * The built-in pack with its `enabled` flag and any saved edits applied.
  * The master switch wins over every per-rule override.
  */
 export function getBuiltinFilterRules(settings) {
   const masterOn = !settings || settings.builtinFilters !== false;
-  const overrides = settings && settings.builtinRuleState && typeof settings.builtinRuleState === 'object'
+  const switches = settings && settings.builtinRuleState && typeof settings.builtinRuleState === 'object'
     ? settings.builtinRuleState
     : {};
-  return BUILTIN_FILTER_RULES.map((rule) => ({
-    id: rule.id,
-    pattern: rule.pattern,
-    field: rule.field,
-    feedId: '',
-    action: rule.action,
-    nameKey: rule.nameKey,
-    builtin: true,
-    enabled: masterOn && (typeof overrides[rule.id] === 'boolean' ? overrides[rule.id] : rule.defaultEnabled),
-  }));
+  const edits = sanitizeBuiltinRuleEdits(settings && settings.builtinRuleEdits);
+
+  return BUILTIN_FILTER_RULES.map((rule) => {
+    const edit = edits[rule.id] || {};
+    return {
+      id: rule.id,
+      pattern: edit.pattern || rule.pattern,
+      field: edit.field || rule.field,
+      feedId: edit.feedId || '',
+      action: edit.action || rule.action,
+      nameKey: rule.nameKey,
+      builtin: true,
+      edited: Object.keys(edit).length > 0,
+      enabled: masterOn && (typeof switches[rule.id] === 'boolean' ? switches[rule.id] : rule.defaultEnabled),
+    };
+  });
 }
 
 /** Active built-in rules followed by the user's own rules. */
