@@ -38,6 +38,40 @@ const VALID_FONT_SIZES = new Set(['small', 'medium', 'large']);
 const VALID_CLICK_ACTIONS = new Set(['popup', 'reader']);
 const VALID_CONTENT_WIDTHS = new Set(['narrow', 'medium', 'wide']);
 
+/** Age windows offered for the automatic cleanup (0 = never). */
+export const AUTO_PRUNE_DAYS = Object.freeze([0, 7, 30, 90, 180, 365]);
+
+/**
+ * Articles eligible for the age-based cleanup.
+ *
+ * Starred and "kept" (filter-exempt) articles are never removed — both are an explicit
+ * "I want this one". An article with no usable timestamp (0) is also kept: there is no
+ * evidence that it is old, and deleting it would be irreversible.
+ *
+ * @param {Array<object>} articles
+ * @param {number} days 0 disables the cleanup
+ * @param {number} [now]
+ * @returns {{kept: Array<object>, removed: number}}
+ */
+export function pruneExpiredArticles(articles, days, now = Date.now()) {
+  if (!Array.isArray(articles)) return { kept: [], removed: 0 };
+  const windowDays = Number(days);
+  if (!Number.isFinite(windowDays) || windowDays <= 0) return { kept: articles, removed: 0 };
+  const cutoff = now - windowDays * 24 * 60 * 60 * 1000;
+  const kept = [];
+  let removed = 0;
+  for (const article of articles) {
+    const publishedAt = Number(article && article.publishedAt) || 0;
+    const keptByUser = Boolean(article && (article.starred || article.filterExempt));
+    if (!keptByUser && publishedAt > 0 && publishedAt < cutoff) {
+      removed += 1;
+      continue;
+    }
+    kept.push(article);
+  }
+  return removed > 0 ? { kept, removed } : { kept: articles, removed: 0 };
+}
+
 /** Default and allowed range for the per-feed article retention setting. */
 export const DEFAULT_MAX_ARTICLES_PER_FEED = 50;
 export const ARTICLE_RETENTION_LIMITS = Object.freeze({ min: 20, max: 200 });
@@ -82,6 +116,7 @@ export const DEFAULT_SETTINGS = {
   notifyNew: false,
   autoMarkRead: true,
   maxArticlesPerFeed: DEFAULT_MAX_ARTICLES_PER_FEED,
+  autoPruneDays: 0,       // 0 = never; otherwise drop articles older than N days
   defaultsVersion: SETTINGS_DEFAULTS_VERSION,
 };
 
@@ -104,6 +139,7 @@ export function sanitizeSettings(raw) {
   const merged = { ...DEFAULT_SETTINGS, ...(raw || {}) };
   const interval = Number(merged.refreshInterval);
   const maxArt = Number(merged.maxArticlesPerFeed);
+  const pruneDays = Number(merged.autoPruneDays);
   const defaultsVersion = Number((raw && raw.defaultsVersion) || 0);
   const next = {
     lang: merged.lang === 'en' ? 'en' : 'zh_CN',
@@ -128,6 +164,7 @@ export function sanitizeSettings(raw) {
         Math.min(ARTICLE_RETENTION_LIMITS.max, Math.round(maxArt))
       )
       : DEFAULT_SETTINGS.maxArticlesPerFeed,
+    autoPruneDays: AUTO_PRUNE_DAYS.includes(pruneDays) ? pruneDays : 0,
     defaultsVersion: SETTINGS_DEFAULTS_VERSION,
   };
 

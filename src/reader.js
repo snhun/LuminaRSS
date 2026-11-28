@@ -213,6 +213,7 @@ const els = {
   settingClickAction: document.getElementById('settingClickAction'),
   settingInterval: document.getElementById('settingInterval'),
   settingMaxArticles: document.getElementById('settingMaxArticles'),
+  settingAutoPrune: document.getElementById('settingAutoPrune'),
   settingAutoMarkRead: document.getElementById('settingAutoMarkRead'),
   settingNotifyNew: document.getElementById('settingNotifyNew'),
   clearReadBtn: document.getElementById('clearReadBtn'),
@@ -1635,6 +1636,7 @@ async function openSettingsModal() {
   els.settingMaxArticles.value = String(
     state.settings.maxArticlesPerFeed || DEFAULT_MAX_ARTICLES_PER_FEED
   );
+  els.settingAutoPrune.value = String(state.settings.autoPruneDays || 0);
   els.settingAutoMarkRead.checked = Boolean(state.settings.autoMarkRead);
   els.settingNotifyNew.checked = Boolean(state.settings.notifyNew);
   els.settingsModal.hidden = false;
@@ -2358,6 +2360,7 @@ on(els.saveSettingsBtn, 'click', async () => {
         Number(els.settingMaxArticles.value) || DEFAULT_MAX_ARTICLES_PER_FEED
       )
     ),
+    autoPruneDays: Number(els.settingAutoPrune.value) || 0,
     autoMarkRead: els.settingAutoMarkRead.checked,
     notifyNew: els.settingNotifyNew.checked,
   };
@@ -2366,7 +2369,14 @@ on(els.saveSettingsBtn, 'click', async () => {
     state.settings = res.settings;
     setLanguage(state.settings.lang);
     els.settingsModal.hidden = true;
-    renderAll(false);
+    // Turning the cleanup on can remove articles right away, so reload instead of
+    // repainting the stale list.
+    if (res.pruned > 0) {
+      await reloadState();
+      showToast(t('autoPruneDone', { count: res.pruned }));
+    } else {
+      renderAll(false);
+    }
   } else {
     // Previously silent: the modal closed on nothing and the setting looked unsaved.
     restoreSettingsPreview();

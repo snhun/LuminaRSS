@@ -351,6 +351,19 @@
           <input id="settingMaxArticles" type="number" min="20" max="200" step="10" value="50" />
         </label>
 
+        <label class="field">
+          <span data-i18n="autoPruneLabel">自动清理旧文章</span>
+          <select id="settingAutoPrune">
+            <option value="0" data-i18n="autoPruneNever">不清理</option>
+            <option value="7" data-i18n="autoPrune7d">7 天前的文章</option>
+            <option value="30" data-i18n="autoPrune30d">30 天前的文章</option>
+            <option value="90" data-i18n="autoPrune90d">90 天前的文章</option>
+            <option value="180" data-i18n="autoPrune180d">180 天前的文章</option>
+            <option value="365" data-i18n="autoPrune365d">1 年前的文章</option>
+          </select>
+          <small class="muted-hint" data-i18n="autoPruneDesc">删除早于所选时间的文章；收藏和标为「保留」的文章不会被删</small>
+        </label>
+
         <label class="checkbox-field">
           <input id="settingShowFavicons" type="checkbox" />
           <span data-i18n="showFaviconsLabel">显示订阅源图标</span>

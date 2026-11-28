@@ -25,6 +25,7 @@ import {
 import {
   MAX_FEEDS,
   DEFAULT_MAX_ARTICLES_PER_FEED,
+  pruneExpiredArticles,
   sanitizeSettings,
   getStorageState,
   getArticlesOnly,
@@ -627,6 +628,17 @@ function mergeFeedResults(fetchResults, { final = true } = {}) {
       }
     }
 
+    // Age-based cleanup rides along with the last write of the run instead of paying for a
+    // second full-array write of its own.
+    if (final && Number(freshState.settings.autoPruneDays) > 0) {
+      const pruned = pruneExpiredArticles(finalArticles, freshState.settings.autoPruneDays);
+      if (pruned.removed > 0) {
+        finalArticles.length = 0;
+        finalArticles.push(...pruned.kept);
+        articlesMutated = true;
+      }
+    }
+
     if (articlesMutated) {
       finalArticles.sort((a, b) => (b.publishedAt || 0) - (a.publishedAt || 0));
       await saveFeedsAndArticles(
@@ -786,6 +798,19 @@ async function importFeedList(entries) {
     refreshFeeds(null, false).catch(() => {});
   }
   return { ...result, max: MAX_FEEDS };
+}
+
+/** Drop articles older than `days`; shared by the settings switch and the boot sweep. */
+function pruneArticlesNow(days) {
+  const windowDays = Number(days) || 0;
+  if (windowDays <= 0) return Promise.resolve({ removed: 0 });
+  return enqueueStateMutation(async () => {
+    const state = await getStorageState();
+    const pruned = pruneExpiredArticles(state.articles, windowDays);
+    if (pruned.removed === 0) return { removed: 0 };
+    await saveFeedsAndArticles(state.feeds, pruned.kept, null, true, state.filterRules);
+    return { removed: pruned.removed };
+  });
 }
 
 function setArticleFlags({ articleId, read, starred, filterExempt }) {
@@ -954,6 +979,9 @@ async function initBackground() {
     // Sweep oversized body caches left behind by earlier versions or long-lived installs.
     await trimBodyStorage(articles);
     await updateUnreadBadge(articles, filterRules);
+    if (settings.autoPruneDays > 0) {
+      await pruneArticlesNow(settings.autoPruneDays).catch(() => {});
+    }
   } catch (_) {
     // Prevent unhandled rejection during worker bootstrap
   }
@@ -1039,7 +1067,12 @@ extApi.runtime.onMessage.addListener((message, sender, sendResponse) => {
           if ('builtinFilters' in patch || 'builtinRuleState' in patch || 'builtinRuleEdits' in patch) {
             articlesChanged = Boolean((await applyBuiltinRulesToExisting(next))?.articlesChanged);
           }
-          reply({ ok: true, settings: next, articlesChanged });
+          // Shortening (or first enabling) the window should take effect now, not on the next
+          // scheduled refresh — a manual-only setup would otherwise never clean anything.
+          const pruned = 'autoPruneDays' in patch
+            ? (await pruneArticlesNow(next.autoPruneDays))?.removed || 0
+            : 0;
+          reply({ ok: true, settings: next, articlesChanged, pruned });
           break;
         }
         case 'SAVE_FILTER_RULES': {

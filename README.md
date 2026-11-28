@@ -30,7 +30,8 @@
 - **顺手的手势**：订阅源图标点一下即刷新该源；右键订阅源行（或按 `Shift+F10`）弹出「刷新 / 编辑 / 删除」；
   右键文章标题直接开原文（设置里可关）。
 - **可控的本地占用**：最多 100 个订阅源、每个默认只保留 50 篇文章（设置里可调），
-  设置面板显示文章数、订阅数与本机占用，可一键清理已读旧文章；
+  可按 7 / 30 / 90 / 180 天或 1 年**自动清理**更早的文章（收藏与「保留」的不删，默认不清理），
+  设置面板显示文章数、订阅数与本机占用，也可随时手动清理已读旧文章；
   正文缓存按「最旧且已读未收藏」优先回收，长期使用也不会无限膨胀。
 - **可配置的点击行为**：工具栏图标既可打开弹窗（默认），也可直接进入完整阅读器。
 - **中英文双语**：界面默认简体中文，弹窗与阅读器内一键切换 `中文 / EN`。
@@ -89,9 +90,10 @@ It is built for subscribing: no account, no server, no recommendation feed — e
   `Shift+F10`) for refresh / edit / delete, and right-click an article title to open the original
   (switchable in settings).
 - **Storage you can see**: up to 100 subscriptions and 50 articles per feed by default (adjustable),
-  the settings panel reports article/feed counts and the bytes stored locally, with one-click cleanup
-  of read articles; cached bodies are evicted oldest-read-first, so a long-lived install cannot grow
-  without bound.
+  optional **auto-cleanup** of anything older than 7 / 30 / 90 / 180 days or a year (starred and kept
+  articles are never touched, and it is off by default), a settings panel that reports article/feed
+  counts and the bytes stored locally, one-click cleanup of read articles, and cached bodies evicted
+  oldest-read-first — a long-lived install cannot grow without bound.
 - **Configurable click action**: the toolbar icon opens the popup (default) or goes straight to the full reader.
 - **Bilingual UI**: Simplified Chinese by default, one-click switch to English.
 - **OPML import & export** for moving subscriptions in and out.

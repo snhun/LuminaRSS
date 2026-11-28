@@ -442,4 +442,50 @@ assert.equal(state.articles.filter((a) => bulkFeedIds.has(a.feedId)).length, 102
 const unreadTotal = state.articles.filter((a) => !a.read).length;
 assert.equal(badge.text, unreadTotal > 999 ? '999+' : String(unreadTotal), 'the badge is recomputed once at the end');
 
+// ---------------------------------------------------------------- 17. age-based cleanup
+state = snapshot();
+const anchorFeedId = state.feeds[0].id;
+const dayMs2 = 24 * 60 * 60 * 1000;
+const seedOld = (id, extra = {}) => ({
+  id,
+  feedId: anchorFeedId,
+  title: `Ancient ${id}`,
+  link: `https://old.example/${id}`,
+  excerpt: '',
+  author: '',
+  publishedAt: Date.now() - 30 * dayMs2,
+  ...extra,
+});
+const articleCountBefore = snapshot().articles.length;
+store.set('articles', [...store.get('articles'), seedOld('art_old_plain'), seedOld('art_old_starred')]);
+store.set('body:art_old_plain', '<p>ancient body</p>');
+store.set('articleFlags', { ...store.get('articleFlags'), art_old_starred: 2 });
+res = await send({ type: 'UPDATE_SETTINGS', settings: { autoPruneDays: 7 } });
+assert.equal(res.ok, true);
+// The fixture corpus is dated a few weeks back, so the 7-day window legitimately sweeps a
+// lot; what matters is that the rule ran now rather than at the next scheduled refresh.
+assert.ok(res.pruned > 0, `enabling the 7-day rule cleans up immediately (pruned ${res.pruned})`);
+state = snapshot();
+assert.equal(state.settings.autoPruneDays, 7);
+assert.equal(state.articles.some((a) => a.id === 'art_old_plain'), false, 'the plain 30-day-old article is gone');
+assert.equal(state.articles.some((a) => a.id === 'art_old_starred'), true, 'a starred article is never cleaned');
+assert.equal(store.has('body:art_old_plain'), false, 'its cached body went with it');
+assert.ok(state.articles.length < articleCountBefore, 'the store actually shrank');
+
+// A refresh enforces it too (the last batch prunes inside its own write).
+store.set('articles', [...store.get('articles'), seedOld('art_old_refresh', { publishedAt: Date.now() - 45 * dayMs2 })]);
+res = await send({ type: 'REFRESH_FEEDS', feedId: anchorFeedId });
+assert.equal(res.errors.length, 0);
+state = snapshot();
+assert.equal(state.articles.some((a) => a.id === 'art_old_refresh'), false, 'a refresh prunes expired articles');
+
+// Turning it off keeps everything, including the next old article that arrives
+res = await send({ type: 'UPDATE_SETTINGS', settings: { autoPruneDays: 0 } });
+assert.equal(res.ok, true);
+assert.equal(res.pruned, 0, 'nothing is removed while the rule is off');
+store.set('articles', [...store.get('articles'), seedOld('art_old_keep', { publishedAt: Date.now() - 60 * dayMs2 })]);
+res = await send({ type: 'REFRESH_FEEDS', feedId: anchorFeedId });
+state = snapshot();
+assert.equal(state.articles.some((a) => a.id === 'art_old_keep'), true, 'switching the rule off stops the cleanup');
+
 console.log(`BACKGROUND TEST PASSED: subscribe, dedupe, HTML discovery, incremental refresh, 304 fast path, redirect id stability, failure bookkeeping, import, read/delete semantics, alarm settings and background notification (${fetchCount} fetches).`);

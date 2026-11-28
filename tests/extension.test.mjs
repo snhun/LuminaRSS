@@ -839,6 +839,11 @@ for (const rel of pageFiles) {
   for (const key of keys) {
     assert.ok(MESSAGES.zh_CN[key], `${rel} references missing i18n key "${key}"`);
     assert.ok(MESSAGES.en[key], `${rel} references missing English i18n key "${key}"`);
+    // applyI18nToDOM assigns the raw string: a placeholder would render as literal "{n}".
+    assert.ok(
+      !/\{[a-zA-Z0-9_]+\}/.test(MESSAGES.zh_CN[key]) && !/\{[a-zA-Z0-9_]+\}/.test(MESSAGES.en[key]),
+      `${rel} renders "${key}" with data-i18n, so it must not contain placeholders`
+    );
   }
 }
 for (const rel of ['src/reader.js', 'src/popup.js', 'src/background.js']) {
@@ -1029,6 +1034,7 @@ assert.deepEqual(storageMod.sanitizeSettings({}), {
   notifyNew: false,
   autoMarkRead: true,
   maxArticlesPerFeed: 50,
+  autoPruneDays: 0,
   defaultsVersion: 2,
   rightClickOriginal: true,
 });
@@ -1058,6 +1064,35 @@ assert.equal(
   2,
   'the migration stamps the version so it cannot run twice'
 );
+
+// Age-based cleanup is opt-in and only accepts the windows the UI offers.
+assert.equal(storageMod.sanitizeSettings({}).autoPruneDays, 0);
+for (const days of [7, 30, 90, 180, 365]) {
+  assert.equal(storageMod.sanitizeSettings({ autoPruneDays: days }).autoPruneDays, days);
+}
+assert.equal(storageMod.sanitizeSettings({ autoPruneDays: 45 }).autoPruneDays, 0, 'unsupported windows fall back to never');
+assert.equal(storageMod.sanitizeSettings({ autoPruneDays: -7 }).autoPruneDays, 0);
+assert.deepEqual([...storageMod.AUTO_PRUNE_DAYS], [0, 7, 30, 90, 180, 365]);
+
+// pruneExpiredArticles keeps everything the user marked, and anything without a date
+const pruneNow = 1_700_000_000_000;
+const dayMs = 24 * 60 * 60 * 1000;
+const pruneCandidates = [
+  { id: 'old-read', publishedAt: pruneNow - 40 * dayMs },
+  { id: 'old-star', publishedAt: pruneNow - 40 * dayMs, starred: true },
+  { id: 'old-kept', publishedAt: pruneNow - 40 * dayMs, filterExempt: true },
+  { id: 'fresh', publishedAt: pruneNow - 2 * dayMs },
+  { id: 'undated', publishedAt: 0 },
+  { id: 'future', publishedAt: pruneNow + 5 * dayMs },
+];
+const pruneResult = storageMod.pruneExpiredArticles(pruneCandidates, 30, pruneNow);
+assert.equal(pruneResult.removed, 1, 'only the plain old article goes');
+assert.deepEqual(pruneResult.kept.map((a) => a.id), ['old-star', 'old-kept', 'fresh', 'undated', 'future']);
+assert.equal(storageMod.pruneExpiredArticles(pruneCandidates, 0, pruneNow).removed, 0, '0 disables the cleanup');
+assert.equal(storageMod.pruneExpiredArticles(pruneCandidates, 0, pruneNow).kept, pruneCandidates, 'and returns the array untouched');
+assert.equal(storageMod.pruneExpiredArticles(pruneCandidates, 7, pruneNow).removed, 1, 'a shorter window still drops it');
+assert.equal(storageMod.pruneExpiredArticles(pruneCandidates, 365, pruneNow).removed, 0, 'a year keeps a 40-day-old article');
+assert.equal(storageMod.pruneExpiredArticles([], 30, pruneNow).removed, 0);
 
 // Right-click-to-open-original is opt-out: only an explicit false turns it off.
 assert.equal(storageMod.sanitizeSettings({}).rightClickOriginal, true);
