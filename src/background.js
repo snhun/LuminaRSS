@@ -13,6 +13,7 @@
 import { extApi, openReaderPage } from './lib/browser-api.js';
 import { parseFeed, discoverFeedsFromHtml } from './lib/parser.js';
 import { decodeResponseBytes, readResponseWithLimit, MAX_FEED_BYTES } from './lib/http.js';
+import { cooldownMsFor, selectFeedsForRefresh } from './lib/schedule.js';
 import { makeExcerpt } from './lib/sanitizer.js';
 import { setLanguage, t } from './lib/i18n.js';
 import { compileFilterRules, applyIngestionRules, sanitizeFilterRules } from './lib/filters.js';
@@ -271,14 +272,14 @@ async function runRefreshFeeds(targetFeedId = null, isBackground = false) {
   const initialState = await getStorageState();
   setLanguage(initialState.settings.lang);
 
-  // Stalest first: when the time budget cuts a run short, the feeds that were missed
-  // this round are exactly the ones that come first next round.
-  const targetFeeds = targetFeedId
-    ? initialState.feeds.filter((f) => f.id === targetFeedId)
-    : [...initialState.feeds].sort((a, b) => (a.lastFetched || 0) - (b.lastFetched || 0));
+  // Stalest first, minus feeds that are backing off after repeated failures.
+  const { due: targetFeeds, cooling } = selectFeedsForRefresh(initialState.feeds, {
+    targetFeedId,
+    cooldownMs: cooldownMsFor(initialState.settings.refreshInterval),
+  });
 
   if (targetFeeds.length === 0) {
-    return { newCount: 0, errors: [], skipped: 0 };
+    return { newCount: 0, errors: [], skipped: 0, cooling };
   }
 
   const articleCountByFeed = new Map();
@@ -499,7 +500,12 @@ async function runRefreshFeeds(targetFeedId = null, isBackground = false) {
     }
   }
 
-  return { newCount: totalNew, errors, skipped: targetFeeds.length - fetchResults.size };
+  return {
+    newCount: totalNew,
+    errors,
+    skipped: targetFeeds.length - fetchResults.size,
+    cooling,
+  };
 }
 
 function refreshFeeds(targetFeedId = null, isBackground = false) {

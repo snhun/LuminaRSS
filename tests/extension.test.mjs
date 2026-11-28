@@ -337,6 +337,7 @@ const jsFiles = [
   'src/lib/opml.js',
   'src/lib/parser.js',
   'src/lib/sanitizer.js',
+  'src/lib/schedule.js',
   'src/lib/storage.js',
   'src/lib/view.js',
   'scripts/build.mjs',
@@ -1025,4 +1026,65 @@ for (const id of settingsControlIds) {
   );
 }
 
-console.log('ALL TESTS PASSED: parser (item cap + type coercion), HTML discovery, strict XSS sanitizer (shared deny-lists), bounded excerpts, filter rules + ReDoS guard, reader view derivation (filter/count/change signatures), HTTP charset + byte-ceiling helpers, storage (quota recovery, articles-only writes, badge dedupe, row normalisation, tag-safe body cap, per-write body budget, global budget eviction), feed cap, layout preferences, collapsed-header summary, OPML, i18n, CSS regression, localised errors, JS syntax, CSP/i18n/a11y wiring, bilingual README + Chinese release notes, settings wiring, manifest contract, build validation, CI runtime, and build stamping verified.');
+// 37. Refresh back-off: repeatedly failing feeds rest for a few cycles, then retry
+const {
+  FAIL_COOLDOWN_THRESHOLD,
+  cooldownMsFor,
+  stalestFirst,
+  selectFeedsForRefresh,
+} = await import('../src/lib/schedule.js');
+
+const schedNow = 1_700_000_000_000;
+assert.equal(FAIL_COOLDOWN_THRESHOLD, 5);
+assert.equal(cooldownMsFor(30), 90 * 60_000, 'three cycles of a 30 minute interval');
+assert.equal(cooldownMsFor(120), 360 * 60_000);
+assert.equal(cooldownMsFor(0), 90 * 60_000, 'manual mode falls back to a 30 minute base');
+assert.equal(cooldownMsFor(2), 90 * 60_000, 'sub-5-minute values are not trusted');
+
+const mkFeed = (id, failCount, ageMinutes) => ({
+  id,
+  url: `https://${id}.test/rss`,
+  failCount,
+  lastFetched: schedNow - ageMinutes * 60_000,
+});
+const schedFeeds = [
+  mkFeed('healthy', 0, 5),
+  mkFeed('recovering', 4, 5),
+  mkFeed('cooling', 5, 10),
+  mkFeed('retry-due', 7, 200),
+];
+const cooldown = cooldownMsFor(30);
+
+const selection = selectFeedsForRefresh(schedFeeds, { now: schedNow, cooldownMs: cooldown });
+assert.deepEqual(
+  new Set(selection.due.map((f) => f.id)),
+  new Set(['healthy', 'recovering', 'retry-due']),
+  'feeds below the threshold stay due, and a cooled-down feed is retried once enough time passed'
+);
+assert.equal(selection.cooling, 1);
+
+// An explicit refresh of one feed always runs, even while it is cooling down
+const single = selectFeedsForRefresh(schedFeeds, {
+  targetFeedId: 'cooling',
+  now: schedNow,
+  cooldownMs: cooldown,
+});
+assert.deepEqual(single.due.map((f) => f.id), ['cooling']);
+assert.equal(single.cooling, 0);
+
+// Everything cooling → nothing due, and the count is reported
+const allCooling = selectFeedsForRefresh(
+  [mkFeed('a', 6, 1), mkFeed('b', 9, 2)],
+  { now: schedNow, cooldownMs: cooldown }
+);
+assert.equal(allCooling.due.length, 0);
+assert.equal(allCooling.cooling, 2);
+
+// Stalest first, ties keep their input order
+assert.deepEqual(
+  stalestFirst(schedFeeds).map((f) => f.id),
+  ['retry-due', 'cooling', 'healthy', 'recovering']
+);
+assert.deepEqual(selectFeedsForRefresh(null, { cooldownMs: cooldown }), { due: [], cooling: 0 });
+
+console.log('ALL TESTS PASSED: parser (item cap + type coercion), HTML discovery, strict XSS sanitizer (shared deny-lists), bounded excerpts, filter rules + ReDoS guard, reader view derivation (filter/count/change signatures), HTTP charset + byte-ceiling helpers, storage (quota recovery, articles-only writes, badge dedupe, row normalisation, tag-safe body cap, per-write body budget, global budget eviction), feed cap, refresh back-off, layout preferences, collapsed-header summary, OPML, i18n, CSS regression, localised errors, JS syntax, CSP/i18n/a11y wiring, bilingual README + Chinese release notes, settings wiring, manifest contract, build validation, CI runtime, and build stamping verified.');

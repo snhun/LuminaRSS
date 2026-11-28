@@ -250,13 +250,16 @@ els.refreshBtn.addEventListener('click', async () => {
   els.refreshBtn.disabled = false;
   if (res?.ok) {
     const failed = res.errors?.length || 0;
+    let message;
     if (failed > 0 && res.newCount === 0 && failed === state.feeds.length) {
-      showToast(t('feedFetchFailed', { error: res.errors[0].error }));
+      message = t('feedFetchFailed', { error: describeFeedError(res.errors[0].error) });
     } else if (failed > 0) {
-      showToast(t('refreshPartialError', { count: res.newCount, failed }));
+      message = t('refreshPartialError', { count: res.newCount, failed });
     } else {
-      showToast(res.newCount > 0 ? t('refreshComplete', { count: res.newCount }) : t('refreshNoNew'));
+      message = res.newCount > 0 ? t('refreshComplete', { count: res.newCount }) : t('refreshNoNew');
     }
+    if (res.cooling > 0) message = `${message} · ${t('refreshCooling', { n: res.cooling })}`;
+    showToast(message);
     await reloadState();
   } else {
     showToast(t('feedFetchFailed', { error: describeFeedError(res?.error) }));
