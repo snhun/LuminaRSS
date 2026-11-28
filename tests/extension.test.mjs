@@ -946,10 +946,24 @@ assert.match(workflowYml, /RELEASE_NOTES\.md/, 'releases must read the bilingual
 assert.match(workflowYml, /--notes-file "\$NOTES"/, 'releases must publish the rendered notes file');
 assert.match(workflowYml, /s\/<版本>\/\$\{VER\}\/g/, 'release notes must have the version substituted');
 assert.ok(!workflowYml.includes('--generate-notes'), 'release body must not be auto-generated commit notes');
+// The version is never hand-typed: a stale literal in the form (the old "1.0.0") would
+// rebuild old-version artifacts from new code and clobber that release's assets.
+assert.ok(
+  !/^ {6}version:\s*$/m.test(workflowYml),
+  'the workflow must not offer a version input; package.json is the single source of truth'
+);
+assert.match(workflowYml, /sed[^\n]*package\.json/, 'the workflow reads the version from package.json');
 assert.match(
   workflowYml,
-  /version:[\s\S]{0,120}?default:\s*''/,
-  'the workflow version input must default to empty so package.json is the single source of truth'
+  /build\.mjs --version "\$\{\{ steps\.meta\.outputs\.version \}\}"/,
+  'the build is stamped with the resolved version'
+);
+assert.match(workflowYml, /GITHUB_STEP_SUMMARY/, 'a manual run should show the version it built');
+assert.match(workflowYml, /^ {6}publish_release:\s*$/m, 'publishing stays an explicit checkbox');
+assert.match(
+  workflowYml,
+  /^ {8}default: false$/m,
+  'and it defaults to off, so a build cannot publish by accident'
 );
 
 // 32. Global storage budget evicts only cached bodies of read, unstarred articles

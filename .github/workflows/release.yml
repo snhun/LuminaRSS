@@ -1,95 +1,69 @@
-name: Build & Release Extension
+name: Build & Release
 
-# 纯手动运行：只有点击 Run workflow 才会构建/发布，推送与 PR 都不再触发。
+# 纯手动：只有 Run workflow 会构建；勾选 publish_release 才发布到 Releases。
+# 版本号一律取自 package.json —— 发版前先改它，产物、tag 与发布说明才会一致。
 on:
   workflow_dispatch:
     inputs:
-      version:
-        description: '版本号；留空则使用 package.json 中的版本（推荐）'
-        required: false
-        default: ''
-        type: string
       publish_release:
         description: '发布到 GitHub Releases'
-        required: true
-        default: false
         type: boolean
+        default: false
 
 permissions:
   contents: write
 
-# Serialise manual runs so two release builds cannot race on the same tag.
+# 同一 ref 的构建串行，避免两次手动运行抢同一个 tag。
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: false
 
 jobs:
-  build-and-release:
+  build:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v7
+      - uses: actions/checkout@v7
 
-      - name: Setup Node.js
-        uses: actions/setup-node@v7
+      - uses: actions/setup-node@v7
         with:
           node-version: '24'
 
-      - name: Resolve and validate version
+      - name: Resolve version
         id: meta
-        shell: bash
         run: |
-          RAW_VER="${{ github.event.inputs.version || '' }}"
-          if [[ -z "$RAW_VER" ]]; then
-            RAW_VER="$(sed -n 's/.*"version": *"\([^"]*\)".*/\1/p' package.json | head -n 1)"
-            echo "No version input supplied, falling back to package.json: $RAW_VER"
+          VER="$(sed -n 's/.*"version": *"\([^"]*\)".*/\1/p' package.json | head -n 1)"
+          if [[ ! "$VER" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::package.json version '$VER' is not SemVer"; exit 1
           fi
-          CLEAN_VER="${RAW_VER#v}"
-          if [[ ! "$CLEAN_VER" =~ ^[0-9]+\.[0-9]+\.[0-9]+(\.[0-9]+)?$ ]]; then
-            echo "::error::Invalid version '$RAW_VER'. Expected format like 1.0.0"
-            exit 1
-          fi
-          echo "version=$CLEAN_VER" >> "$GITHUB_OUTPUT"
-          echo "tag=v$CLEAN_VER" >> "$GITHUB_OUTPUT"
+          echo "version=$VER" >> "$GITHUB_OUTPUT"
+          echo "### Lumina RSS v$VER" >> "$GITHUB_STEP_SUMMARY"
 
-      - name: Run unit tests & syntax checks
-        run: npm test
+      - run: npm test
 
-      - name: Build Chromium & Firefox packages
-        run: node scripts/build.mjs --version "${{ steps.meta.outputs.version }}"
+      - run: node scripts/build.mjs --version "${{ steps.meta.outputs.version }}"
 
-      - name: Upload build artifacts
-        uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@v7
         with:
           name: lumina-rss-reader-v${{ steps.meta.outputs.version }}
-          path: |
-            dist/lumina-rss-reader-chromium-v${{ steps.meta.outputs.version }}.zip
-            dist/lumina-rss-reader-firefox-v${{ steps.meta.outputs.version }}.zip
+          path: dist/lumina-rss-reader-*-v${{ steps.meta.outputs.version }}.zip
           if-no-files-found: error
           retention-days: 30
 
-      - name: Publish to GitHub Releases
-        if: ${{ github.event_name == 'workflow_dispatch' && inputs.publish_release == true }}
+      - name: Publish release
+        if: inputs.publish_release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: v${{ steps.meta.outputs.version }}
+          VER: ${{ steps.meta.outputs.version }}
         run: |
-          TAG="${{ steps.meta.outputs.tag }}"
-          VER="${{ steps.meta.outputs.version }}"
-          CHROME_ZIP="dist/lumina-rss-reader-chromium-v${VER}.zip"
-          FIREFOX_ZIP="dist/lumina-rss-reader-firefox-v${VER}.zip"
-
-          [ -f RELEASE_NOTES.md ] || { echo "::error::RELEASE_NOTES.md is missing"; exit 1; }
-
-          # 用实际版本号替换正文里的 <版本>/<version> 占位符
           NOTES="$(mktemp)"
           sed -e "s/<版本>/${VER}/g" -e "s/<version>/${VER}/g" RELEASE_NOTES.md > "$NOTES"
-
           if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" "$CHROME_ZIP" "$FIREFOX_ZIP" --clobber
+            gh release upload "$TAG" dist/lumina-rss-reader-*-v"${VER}".zip --clobber
             gh release edit "$TAG" --notes-file "$NOTES"
           else
-            gh release create "$TAG" "$CHROME_ZIP" "$FIREFOX_ZIP" \
+            gh release create "$TAG" dist/lumina-rss-reader-*-v"${VER}".zip \
               --title "流光 RSS 阅读器 $TAG · Lumina RSS Reader" \
               --notes-file "$NOTES"
           fi
