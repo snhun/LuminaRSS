@@ -211,30 +211,8 @@ html, body {
   flex: 1;
 }
 
-/* Shared inline-SVG icon geometry; colour comes from the surrounding text. */
-.ui-icon {
-  width: 16px;
-  height: 16px;
-  flex-shrink: 0;
-  display: block;
-  fill: none;
-  stroke: currentColor;
-  stroke-width: 1.9;
-  stroke-linecap: round;
-  stroke-linejoin: round;
-}
-
-.btn-icon .ui-icon {
-  width: 18px;
-  height: 18px;
-}
-
-.btn-sm .ui-icon,
-.btn-xs .ui-icon {
-  width: 15px;
-  height: 15px;
-}
-
+/* Base icon geometry lives in theme.css, which every page loads; the rules below only
+   specialise it for controls that exist on this page. */
 .mini-btn .ui-icon {
   width: 13px;
   height: 13px;
@@ -245,11 +223,6 @@ html, body {
   width: 15px;
   height: 15px;
   stroke-width: 2;
-}
-
-.nav-icon .ui-icon {
-  width: 16px;
-  height: 16px;
 }
 
 .feed-favicon-fallback {
@@ -839,11 +812,6 @@ html, body {
   gap: 8px;
   flex-wrap: wrap;
   min-width: 0;
-}
-
-.reader-toolbar .btn .ui-icon {
-  width: 15px;
-  height: 15px;
 }
 
 .reader-empty {

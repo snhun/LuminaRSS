@@ -226,6 +226,32 @@ a:hover {
   flex-shrink: 0;
 }
 
+/* Inline-SVG icon geometry. This has to live in the shared stylesheet: both pages render
+   the same icons (reader.js and popup.js both build them), and a rule that only exists in
+   reader.css leaves the popup with unstyled 300x150 SVGs inside 30px buttons. */
+.ui-icon {
+  width: 16px;
+  height: 16px;
+  flex-shrink: 0;
+  display: block;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.9;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
+.btn-icon .ui-icon {
+  width: 18px;
+  height: 18px;
+}
+
+.btn-sm .ui-icon,
+.btn-xs .ui-icon {
+  width: 15px;
+  height: 15px;
+}
+
 .badge {
   display: inline-flex;
   align-items: center;

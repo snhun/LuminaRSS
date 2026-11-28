@@ -1725,4 +1725,79 @@ for (const rel of i18nSources) {
 }
 assert.deepEqual(templateProblems, [], 'i18n placeholders must match their call sites');
 
+// 56. A page may only use classes its own stylesheets define. The icon primitive used to live
+// in reader.css alone, which left the popup drawing 300x150 unstyled SVGs inside 30px
+// buttons (the reported "broken theme icon / vanished refresh icon").
+const sharedCss = fs.readFileSync(path.join(ROOT, 'src/styles/theme.css'), 'utf8');
+const classesOf = (css) => new Set([...css.matchAll(/\.([a-zA-Z][\w-]*)/g)].map((m) => m[1]));
+
+/** Class literals in a source file: template placeholders are dropped, not guessed at. */
+function classLiterals(code) {
+  const found = [];
+  const push = (text) => {
+    for (const token of String(text).replace(/\$\{[^}]*\}/g, ' ').split(/[\s]+/)) {
+      if (/^[a-zA-Z][\w-]*$/.test(token) && !token.endsWith('-')) found.push(token);
+    }
+  };
+  for (const m of code.matchAll(/class="([^"]+)"/g)) push(m[1]);
+  // Template literals are matched up to their own closing backtick, so the quotes inside a
+  // `${cond ? ' is-read' : ''}` expression do not truncate the capture.
+  for (const m of code.matchAll(/className\s*=\s*`([^`]*)`/g)) push(m[1]);
+  for (const m of code.matchAll(/className\s*=\s*'([^']*)'/g)) push(m[1]);
+  for (const m of code.matchAll(/className\s*=\s*"([^"]*)"/g)) push(m[1]);
+  for (const m of code.matchAll(/setAttribute\(\s*'class',\s*'([^']+)'/g)) push(m[1]);
+  for (const m of code.matchAll(/classList\.(?:add|remove|toggle|contains)\(\s*'([^']+)'/g)) push(m[1]);
+  return found;
+}
+
+const pageCoverage = [
+  {
+    label: 'reader',
+    sources: ['src/reader.html', 'src/reader.js', 'src/lib/icons.js'],
+    sheets: ['src/styles/theme.css', 'src/reader.css'],
+  },
+  {
+    label: 'popup',
+    sources: ['src/popup.html', 'src/popup.js', 'src/lib/icons.js'],
+    sheets: ['src/styles/theme.css', 'src/popup.css'],
+  },
+];
+for (const page of pageCoverage) {
+  const styled = new Set(page.sheets.flatMap((rel) => [...classesOf(fs.readFileSync(path.join(ROOT, rel), 'utf8'))]));
+  const used = page.sources.flatMap((rel) => classLiterals(fs.readFileSync(path.join(ROOT, rel), 'utf8')));
+  const unstyled = [...new Set(used)].filter((name) => !styled.has(name)).sort();
+  assert.deepEqual(
+    unstyled,
+    [],
+    `${page.label} uses classes none of its stylesheets (${page.sheets.join(', ')}) define`
+  );
+}
+
+// The icon primitive is shared by both pages, so it belongs in the sheet both of them load.
+assert.match(sharedCss, /^\.ui-icon\s*\{[^}]*width:\s*\d+px/m, 'the icon primitive lives in the shared sheet');
+assert.match(sharedCss, /^\.btn-icon\s+\.ui-icon\s*\{[^}]*width:\s*\d+px/m, 'icon sizing inside buttons is shared');
+for (const pageSheet of ['src/reader.css', 'src/popup.css']) {
+  assert.ok(
+    !/^\.ui-icon\s*\{/m.test(fs.readFileSync(path.join(ROOT, pageSheet), 'utf8')),
+    `${pageSheet} must not redefine the shared icon primitive`
+  );
+}
+for (const page of ['src/reader.html', 'src/popup.html']) {
+  assert.match(
+    fs.readFileSync(path.join(ROOT, page), 'utf8'),
+    /styles\/theme\.css/,
+    `${page} must link the shared stylesheet`
+  );
+}
+
+// 57. The right-click toggle sits directly above "mark as read when opened"
+const toggleOrder = ['settingRightClickOriginal', 'settingAutoMarkRead', 'settingNotifyNew']
+  .map((id) => readerHtmlSource.indexOf(`id="${id}"`));
+assert.ok(toggleOrder.every((pos) => pos > 0), 'all three toggles exist');
+assert.deepEqual(
+  [...toggleOrder].sort((a, b) => a - b),
+  toggleOrder,
+  'the right-click toggle comes before auto-mark-read, which comes before notifications'
+);
+
 console.log('ALL TESTS PASSED: parser (item cap, type coercion, stable item ids, Unix epoch dates), HTML discovery, strict XSS sanitizer (quoted ">", slash-separated attributes, class-stripping), bounded excerpts, filter rules + ReDoS guard, reader view derivation (filter/count/change signatures), HTTP charset + byte-ceiling helpers, storage (quota recovery, flag-only writes + hydration, legacy stores, badge dedupe, row normalisation, tag-safe body cap, per-write body budget, global budget eviction, usage readout), feed cap, refresh back-off, layout preferences, collapsed-header summary, OPML, i18n, CSS regression (reading-pane containment), localised errors, JS syntax, CSP/i18n/a11y wiring, bilingual README + Chinese release notes, settings wiring, article-width CSS, manifest contract, single-sourced version, build validation, CI runtime, and build stamping verified.');

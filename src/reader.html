@@ -194,7 +194,7 @@
     <div class="modal-card" role="dialog" aria-modal="true" aria-labelledby="feedModalTitle">
       <div class="modal-header">
         <h3 id="feedModalTitle" data-i18n="addFeedTitle">添加 RSS / Atom 订阅源</h3>
-        <button class="btn btn-ghost btn-icon modal-close" data-close="feedModal" data-i18n-title="close"><span data-icon="close"></span></button>
+        <button class="btn btn-ghost btn-icon" data-close="feedModal" data-i18n-title="close"><span data-icon="close"></span></button>
       </div>
       <form id="feedForm" class="modal-body">
         <input type="hidden" id="editFeedId" />
@@ -224,7 +224,7 @@
     <div class="modal-card modal-card-wide" role="dialog" aria-modal="true" aria-labelledby="filterModalTitle">
       <div class="modal-header">
         <h3 id="filterModalTitle" data-i18n="filterRulesTitle">文章过滤规则</h3>
-        <button class="btn btn-ghost btn-icon modal-close" data-close="filterModal" data-i18n-title="close"><span data-icon="close"></span></button>
+        <button class="btn btn-ghost btn-icon" data-close="filterModal" data-i18n-title="close"><span data-icon="close"></span></button>
       </div>
       <div class="modal-body">
         <div id="filterEditBanner" class="filter-edit-banner" hidden>
@@ -289,7 +289,7 @@
     <div class="modal-card" role="dialog" aria-modal="true" aria-labelledby="settingsModalTitle">
       <div class="modal-header">
         <h3 id="settingsModalTitle" data-i18n="settingsTitle">阅读器设置</h3>
-        <button class="btn btn-ghost btn-icon modal-close" data-close="settingsModal" data-i18n-title="close"><span data-icon="close"></span></button>
+        <button class="btn btn-ghost btn-icon" data-close="settingsModal" data-i18n-title="close"><span data-icon="close"></span></button>
       </div>
       <div class="modal-body">
         <label class="field">
@@ -335,14 +335,6 @@
           </select>
         </label>
 
-        <label class="checkbox-field">
-          <input id="settingRightClickOriginal" type="checkbox" />
-          <div>
-            <div data-i18n="rightClickOriginalLabel">右键文章标题打开原文</div>
-            <small class="muted-hint" data-i18n="rightClickOriginalDesc">在左侧文章列表里右键点击标题，直接用浏览器打开原文链接</small>
-          </div>
-        </label>
-
         <label class="field">
           <span data-i18n="refreshIntervalLabel">自动刷新间隔</span>
           <select id="settingInterval">
@@ -369,6 +361,14 @@
           <div>
             <div data-i18n="builtinFiltersLabel">内置过滤规则</div>
             <small class="muted-hint" data-i18n="builtinFiltersDesc">自动隐藏广告、促销类标题，可在「过滤规则」中逐条调整</small>
+          </div>
+        </label>
+
+        <label class="checkbox-field">
+          <input id="settingRightClickOriginal" type="checkbox" />
+          <div>
+            <div data-i18n="rightClickOriginalLabel">右键文章标题打开原文</div>
+            <small class="muted-hint" data-i18n="rightClickOriginalDesc">在左侧文章列表里右键点击标题，直接用浏览器打开原文链接</small>
           </div>
         </label>
 

@@ -607,7 +607,7 @@ function applyFeedBadges(unreadByFeed) {
     if (fUnread > 0) {
       if (!badge) {
         badge = document.createElement('span');
-        badge.className = 'badge feed-badge';
+        badge.className = 'badge';
         entry.right.prepend(badge);
         entry.badge = badge;
       }
@@ -754,7 +754,7 @@ function buildFeedRow(feed, unreadCount) {
   let badgeEl = null;
   if (unreadCount > 0) {
     badgeEl = document.createElement('span');
-    badgeEl.className = 'badge feed-badge';
+    badgeEl.className = 'badge';
     badgeEl.textContent = String(unreadCount);
     right.appendChild(badgeEl);
   }
@@ -862,7 +862,9 @@ function buildArticleCard(art, highlighted) {
   const sep = document.createElement('span');
   sep.textContent = '·';
   const timeSpan = document.createElement('span');
-  timeSpan.className = 'card-time';
+  // A data attribute, not a class: it is a script hook with no styling, and keeping it out
+  // of the class list means every class the reader uses is styled by a sheet it loads.
+  timeSpan.dataset.cardTime = '1';
   timeSpan.textContent = formatRelativeTime(art.publishedAt);
   timeSpan.title = formatFullDateTime(art.publishedAt);
   meta.append(feedSpan, sep, timeSpan);
@@ -1083,7 +1085,7 @@ async function renderReaderPane(forceBodyRefresh = false) {
 function refreshRelativeTimes() {
   for (const card of els.articleList.querySelectorAll('.article-card[data-article-id]')) {
     const art = articleById.get(card.dataset.articleId);
-    const timeSpan = card.querySelector('.card-time');
+    const timeSpan = card.querySelector('[data-card-time]');
     if (!art || !timeSpan) continue;
     timeSpan.textContent = formatRelativeTime(art.publishedAt);
     timeSpan.title = formatFullDateTime(art.publishedAt);
