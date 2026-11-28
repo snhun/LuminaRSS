@@ -189,7 +189,7 @@ els.detectedList.addEventListener('click', async (e) => {
     payload: { url: df.url, title: df.title, folder: '' },
   });
   if (res?.ok) {
-    showToast(t('feedAddedSuccess', { title: res.feed.title }));
+    showToast(t('feedAddedSuccess', { title: res.feed?.title || df.url }));
     await reloadState();
   } else if (res?.error === 'ALREADY_EXISTS') {
     showToast(t('feedAlreadyExists'));
@@ -284,7 +284,7 @@ els.quickAddForm.addEventListener('submit', async (e) => {
   els.quickAddBtn.textContent = t('subscribe');
   if (res?.ok) {
     els.quickAddInput.value = '';
-    showToast(t('feedAddedSuccess', { title: res.feed.title }));
+    showToast(t('feedAddedSuccess', { title: res.feed?.title || url }));
     await reloadState();
   } else if (res?.error === 'ALREADY_EXISTS') {
     showToast(t('feedAlreadyExists'));

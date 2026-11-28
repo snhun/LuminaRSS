@@ -5,9 +5,9 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: '版本号，默认 1.0.0'
+        description: '版本号；留空则使用 package.json 中的版本（推荐）'
         required: false
-        default: '1.0.0'
+        default: ''
         type: string
       publish_release:
         description: '发布到 GitHub Releases'

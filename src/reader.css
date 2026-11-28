@@ -898,6 +898,11 @@ html, body {
   color: var(--text-primary);
   line-height: 1.8;
   word-break: break-word;
+  /* Article markup must never escape the reading column: `contain: paint` makes this
+     element a containing block for position:fixed descendants, so badly-behaved feed
+     HTML is clipped to the article instead of covering the sidebar and toolbar. It also
+     isolates repaint for long articles. */
+  contain: paint;
 }
 
 .article-reader.font-small .reader-body {
@@ -1069,7 +1074,12 @@ html, body {
 }
 
 .settings-maintenance {
-  padding-top: 6px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding-top: 8px;
   border-top: 1px solid var(--border-color);
 }
 

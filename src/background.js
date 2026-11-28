@@ -41,6 +41,13 @@ const MAX_DISCOVER_CANDIDATES = 3;
 // Stop starting new requests after this long so a huge subscription list can still
 // commit what it fetched instead of being killed mid-flight by the worker watchdog.
 const MAX_REFRESH_MS = 3 * 60 * 1000;
+// A `304 Not Modified` response is a zero-write fast path, but a never-refreshed
+// `lastFetched` would keep the same feeds at the head of the stalest-first queue.
+const STALE_STAMP_MS = 10 * 60 * 1000;
+// MV3 workers are stopped after ~30s without extension-API activity; a long refresh must
+// keep touching the runtime so a 300-feed run can finish instead of dying half-way.
+const KEEPALIVE_INTERVAL_MS = 20_000;
+const NOTIFICATION_ID = 'lumina_new_articles';
 
 let mutationQueue = Promise.resolve();
 let activeFullRefresh = null;
@@ -139,21 +146,48 @@ async function fetchFeedRaw(url, { etag, lastModified } = {}) {
   }
 }
 
+/**
+ * Does a stored feed answer to `url`? Both its current download URL and the identity it
+ * was subscribed with count, so re-adding an old URL that now redirects is recognised as
+ * the same subscription instead of duplicating it.
+ */
+function isSameFeedUrl(feed, url) {
+  const needle = String(url || '').toLowerCase();
+  if (!needle) return false;
+  return String(feed.url || '').toLowerCase() === needle
+    || String(feed.idBase || '').toLowerCase() === needle;
+}
+
+/** Absolute http(s) URL of the response after redirects, or the requested URL. */
+function canonicalUrlOf(res, fallback) {
+  const finalUrl = res && typeof res.finalUrl === 'string' ? res.finalUrl : '';
+  return /^https?:\/\//i.test(finalUrl) ? finalUrl : fallback;
+}
+
+/**
+ * Download and parse one feed.
+ *
+ * `feed.idBase` (falling back to the URL for records written by older versions) is the
+ * stable salt for item ids, so a feed that starts redirecting keeps its article ids.
+ */
 async function fetchAndParseFeed(feed, useConditionalHeaders = true) {
   const res = await fetchFeedRaw(
     feed.url,
     useConditionalHeaders ? { etag: feed.etag, lastModified: feed.lastModified } : {}
   );
+  const finalUrl = canonicalUrlOf(res, feed.url);
   if (res.notModified) {
     return {
       notModified: true,
+      finalUrl,
       etag: res.etag,
       lastModified: res.lastModified,
     };
   }
-  const parsed = parseFeed(res.text, res.finalUrl || feed.url);
+  const parsed = parseFeed(res.text, finalUrl, undefined, feed.idBase || feed.url);
   return {
     notModified: false,
+    finalUrl,
     parsed,
     etag: res.etag,
     lastModified: res.lastModified,
@@ -168,7 +202,7 @@ async function addFeed({ url, title, folder }) {
   const initialState = await getStorageState();
   // Report the more specific outcome first: re-adding an existing feed at the cap is
   // "already subscribed", not "limit reached".
-  if (initialState.feeds.some((f) => f.url.toLowerCase() === cleanUrl.toLowerCase())) {
+  if (initialState.feeds.some((f) => isSameFeedUrl(f, cleanUrl))) {
     throw new Error('ALREADY_EXISTS');
   }
   if (initialState.feeds.length >= MAX_FEEDS) {
@@ -178,7 +212,10 @@ async function addFeed({ url, title, folder }) {
   let res = await fetchFeedRaw(cleanUrl);
   let parsed;
   try {
-    parsed = parseFeed(res.text, res.finalUrl || cleanUrl);
+    // The response URL (after redirects) is both the base for relative item links and the
+    // salted identity for item ids.
+    const requestedUrl = canonicalUrlOf(res, cleanUrl);
+    parsed = parseFeed(res.text, requestedUrl, undefined, requestedUrl);
   } catch (parseErr) {
     const discovered = discoverFeedsFromHtml(res.text, res.finalUrl || cleanUrl);
     if (discovered.length === 0) throw parseErr;
@@ -187,7 +224,8 @@ async function addFeed({ url, title, folder }) {
     for (const candidate of discovered.slice(0, MAX_DISCOVER_CANDIDATES)) {
       try {
         const candRes = await fetchFeedRaw(candidate.url);
-        parsed = parseFeed(candRes.text, candRes.finalUrl || candidate.url);
+        const candUrl = canonicalUrlOf(candRes, candidate.url);
+        parsed = parseFeed(candRes.text, candUrl, undefined, candUrl);
         cleanUrl = candidate.url;
         res = candRes;
         lastErr = null;
@@ -201,23 +239,23 @@ async function addFeed({ url, title, folder }) {
 
   return await enqueueStateMutation(async () => {
     const freshState = await getStorageState();
+    const canonicalUrl = canonicalUrlOf(res, cleanUrl);
     const targetLower = cleanUrl.toLowerCase();
-    const finalLower = (res.finalUrl || cleanUrl).toLowerCase();
-    if (freshState.feeds.some((f) => {
-      const u = f.url.toLowerCase();
-      return u === targetLower || u === finalLower;
-    })) {
+    const finalLower = canonicalUrl.toLowerCase();
+    if (freshState.feeds.some((f) => isSameFeedUrl(f, targetLower) || isSameFeedUrl(f, finalLower))) {
       throw new Error('ALREADY_EXISTS');
     }
     if (freshState.feeds.length >= MAX_FEEDS) {
       throw new Error('FEED_LIMIT');
     }
 
-    const canonicalUrl = (res.finalUrl && /^https?:\/\//i.test(res.finalUrl)) ? res.finalUrl : cleanUrl;
     const feedId = makeFeedId(canonicalUrl);
     const feedObj = {
       id: feedId,
       url: canonicalUrl,
+      // Item ids are salted with this and never rewritten, so a later redirect cannot
+      // re-key (and duplicate) the whole back catalogue.
+      idBase: canonicalUrl,
       title: (title || '').trim() || parsed.title || cleanUrl,
       customTitle: Boolean((title || '').trim()),
       siteUrl: parsed.siteUrl || '',
@@ -269,7 +307,29 @@ async function addFeed({ url, title, folder }) {
   });
 }
 
-async function runRefreshFeeds(targetFeedId = null, isBackground = false) {
+/**
+ * Touch an extension API on a slow timer while a background refresh runs.
+ * Returns an idempotent stop function.
+ */
+function startWorkerKeepAlive() {
+  const runtime = extApi.runtime;
+  if (typeof runtime?.getPlatformInfo !== 'function') return () => {};
+  const timer = setInterval(() => {
+    try {
+      Promise.resolve(runtime.getPlatformInfo()).catch(() => {});
+    } catch (_) {
+      // Runtime went away with the worker; nothing to keep alive.
+    }
+  }, KEEPALIVE_INTERVAL_MS);
+  return () => clearInterval(timer);
+}
+
+function runRefreshFeeds(targetFeedId = null, isBackground = false) {
+  const stopKeepAlive = isBackground ? startWorkerKeepAlive() : () => {};
+  return refreshFeedsJob(targetFeedId, isBackground).finally(stopKeepAlive);
+}
+
+async function refreshFeedsJob(targetFeedId = null, isBackground = false) {
   const initialState = await getStorageState();
   setLanguage(initialState.settings.lang);
 
@@ -304,7 +364,7 @@ async function runRefreshFeeds(targetFeedId = null, isBackground = false) {
         const result = await fetchAndParseFeed(feed, hasExisting);
         fetchResults.set(feed.id, { ok: true, ...result });
       } catch (err) {
-        const msg = err?.name === 'AbortError' ? 'Timeout' : (err?.message || 'Fetch error');
+        const msg = err?.name === 'AbortError' ? 'Timeout' : (err?.message || 'Network error');
         fetchResults.set(feed.id, { ok: false, error: msg });
         errors.push({ feedId: feed.id, title: feed.title, error: msg });
       }
@@ -363,11 +423,25 @@ async function runRefreshFeeds(targetFeedId = null, isBackground = false) {
       if (res.notModified) {
         const nextEtag = res.etag || feed.etag || '';
         const nextLm = res.lastModified || feed.lastModified || '';
-        if (feed.lastError || feed.failCount || nextEtag !== (feed.etag || '') || nextLm !== (feed.lastModified || '')) {
+        // A 304 normally costs no write at all. The exception is a stale `lastFetched`:
+        // the queue is ordered stalest-first, so leaving it behind would keep the same
+        // feeds at the head of every run and starve the rest of the rotation.
+        const staleStamp = Date.now() - (Number(feed.lastFetched) || 0) > STALE_STAMP_MS;
+        const nextUrl = res.finalUrl && res.finalUrl !== feed.url ? res.finalUrl : feed.url;
+        if (
+          feed.lastError
+          || feed.failCount
+          || nextEtag !== (feed.etag || '')
+          || nextLm !== (feed.lastModified || '')
+          || nextUrl !== feed.url
+          || staleStamp
+        ) {
           feedsMutated = true;
         }
         finalFeeds.push({
           ...feed,
+          url: nextUrl,
+          idBase: feed.idBase || feed.url,
           etag: nextEtag,
           lastModified: nextLm,
           lastFetched: Date.now(),
@@ -380,12 +454,17 @@ async function runRefreshFeeds(targetFeedId = null, isBackground = false) {
 
       feedsMutated = true;
       const parsed = res.parsed;
+      // Adopt the post-redirect URL (http -> https, www moves) so the next fetch skips the
+      // hop. `idBase` and the feed id stay untouched, so no article is re-keyed.
+      const nextUrl = res.finalUrl || feed.url;
       finalFeeds.push({
         ...feed,
+        url: nextUrl,
+        idBase: feed.idBase || feed.url,
         failCount: 0,
         title: feed.customTitle ? feed.title : (parsed.title || feed.title || feed.url),
         siteUrl: parsed.siteUrl || feed.siteUrl || '',
-        icon: getFaviconUrl(parsed.siteUrl || feed.siteUrl, feed.url, parsed.icon || feed.icon),
+        icon: getFaviconUrl(parsed.siteUrl || feed.siteUrl, nextUrl, parsed.icon || feed.icon),
         etag: res.etag || '',
         lastModified: res.lastModified || '',
         lastFetched: Date.now(),
@@ -490,7 +569,8 @@ async function runRefreshFeeds(targetFeedId = null, isBackground = false) {
 
   if (shouldNotify) {
     try {
-      await extApi.notifications.create({
+      // A stable id replaces the previous banner instead of stacking one per refresh.
+      await extApi.notifications.create(NOTIFICATION_ID, {
         type: 'basic',
         iconUrl: extApi.runtime.getURL('icons/icon128.png'),
         title: t('newArticlesNotifTitle'),
@@ -526,7 +606,11 @@ function refreshFeeds(targetFeedId = null, isBackground = false) {
 async function importFeedList(entries) {
   const result = await enqueueStateMutation(async () => {
     const state = await getStorageState();
-    const existingUrls = new Set(state.feeds.map((f) => f.url.toLowerCase()));
+    const existingUrls = new Set();
+    for (const feed of state.feeds) {
+      if (feed.url) existingUrls.add(feed.url.toLowerCase());
+      if (feed.idBase) existingUrls.add(feed.idBase.toLowerCase());
+    }
     let count = 0;
     let limitSkipped = 0;
 
@@ -544,6 +628,8 @@ async function importFeedList(entries) {
       state.feeds.push({
         id: makeFeedId(cleanUrl),
         url: cleanUrl,
+        // Salt for item ids; pinned now so a later redirect cannot re-key the articles.
+        idBase: cleanUrl,
         title: (entry.title || cleanUrl).trim(),
         customTitle: Boolean(entry.title),
         siteUrl: entry.siteUrl || '',
@@ -621,13 +707,22 @@ function updateFeedMeta({ feedId, title, folder }) {
     const feed = state.feeds.find((f) => f.id === feedId);
     if (!feed) return { updated: false };
     const nextTitle = (title || '').trim();
+    // Clearing the custom title hands naming back to the feed itself.
+    const resetTitle = !nextTitle && Boolean(feed.customTitle);
     if (nextTitle) {
       feed.title = nextTitle;
       feed.customTitle = true;
+    } else if (resetTitle) {
+      feed.customTitle = false;
     }
     feed.folder = (folder || '').trim();
     await saveFeedsOnly(state.feeds);
-    return { updated: true };
+    return { updated: true, resetTitle };
+  }).then((result) => {
+    // The published title is not stored separately, so ask the feed for it instead of
+    // leaving the erased custom name on screen until the next scheduled refresh.
+    if (result?.resetTitle) refreshFeeds(feedId, false).catch(() => {});
+    return result;
   });
 }
 
@@ -732,11 +827,23 @@ async function initBackground() {
   }
 }
 
+// `onInstalled` and `onStartup` can both fire for the same wake-up; coalescing keeps the
+// bootstrap (settings repair, body sweep, badge) from running twice over the same store.
+let bootstrap = null;
+function ensureInitialised() {
+  if (!bootstrap) {
+    bootstrap = initBackground().finally(() => {
+      bootstrap = null;
+    });
+  }
+  return bootstrap;
+}
+
 extApi.runtime.onInstalled.addListener(() => {
-  initBackground();
+  ensureInitialised().catch(() => {});
 });
 extApi.runtime.onStartup?.addListener(() => {
-  initBackground();
+  ensureInitialised().catch(() => {});
 });
 
 extApi.alarms.onAlarm.addListener((alarm) => {

@@ -176,9 +176,22 @@ function resolveUrl(href, baseUrl) {
   }
 }
 
+/**
+ * Parse a feed date into epoch ms.
+ *
+ * Accepts RFC 822 / RFC 3339 / `YYYY-MM-DD HH:MM(:SS)` (space instead of `T`), and the
+ * bare Unix epochs JSON Feed producers emit instead of the RFC 3339 string the spec asks
+ * for (10 digits = seconds, 13 = milliseconds). Undated items get "now" so they still sort
+ * as new instead of vanishing at the bottom of the list.
+ */
 function parseDateMs(dateStr) {
-  if (!dateStr) return Date.now();
   const s = asText(dateStr).trim();
+  if (!s) return Date.now();
+  if (/^\d{9,14}$/.test(s)) {
+    const numeric = Number(s);
+    const asMs = s.length <= 10 ? numeric * 1000 : numeric;
+    if (Number.isFinite(asMs) && asMs > 0) return asMs;
+  }
   let parsed = Date.parse(s);
   if (!Number.isFinite(parsed) && /^\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}/.test(s)) {
     parsed = Date.parse(s.replace(/\s+/, 'T'));
@@ -186,10 +199,19 @@ function parseDateMs(dateStr) {
   return Number.isFinite(parsed) ? parsed : Date.now();
 }
 
-function buildItemId(feedUrl, guid, link, title, publishedAt, index) {
-  const key = asText(guid || link || title || `${publishedAt}:${index}`).trim();
+/**
+ * Stable per-item id.
+ *
+ * `idBase` is the feed's *identity* (stored on the feed record), not its current download
+ * URL: a feed that starts redirecting must not re-key every article and duplicate the
+ * whole list. Items that carry neither a guid nor a link (invalid, but real) fall back to
+ * their position so three linkless items do not collapse into one row.
+ */
+function buildItemId(idBase, guid, link, title, publishedAt, index) {
+  const stable = asText(guid || link).trim();
+  const key = stable || `${asText(title).trim()}#${publishedAt}:${index}`;
   let hash = 2166136261;
-  const full = `${feedUrl}::${key}`;
+  const full = `${idBase}::${key}`;
   for (let i = 0; i < full.length; i++) {
     hash ^= full.charCodeAt(i);
     hash = Math.imul(hash, 16777619);
@@ -229,7 +251,7 @@ export function discoverFeedsFromHtml(html, baseUrl) {
   return found;
 }
 
-function parseJsonFeed(text, feedUrl, maxItems) {
+function parseJsonFeed(text, feedUrl, maxItems, idBase) {
   const data = JSON.parse(text);
   if (
     !data
@@ -260,7 +282,7 @@ function parseJsonFeed(text, feedUrl, maxItems) {
           : '');
       const publishedAt = parseDateMs(item.date_published || item.date_modified);
       return {
-        id: buildItemId(feedUrl, item.id, link, item.title, publishedAt, idx),
+        id: buildItemId(idBase || feedUrl, item.id, link, item.title, publishedAt, idx),
         title: asText(item.title || link || 'Untitled').trim(),
         link,
         content,
@@ -285,7 +307,7 @@ function formatAtomContent(tag) {
   return tag.text.trim();
 }
 
-function parseAtom(xml, feedUrl, maxItems) {
+function parseAtom(xml, feedUrl, maxItems, idBase) {
   const cleaned = stripXmlComments(xml);
   const firstEntryIdx = cleaned.search(/<entry\b/i);
   const headerXml = firstEntryIdx >= 0 ? cleaned.slice(0, firstEntryIdx) : cleaned;
@@ -322,7 +344,7 @@ function parseAtom(xml, feedUrl, maxItems) {
       || '';
 
     items.push({
-      id: buildItemId(feedUrl, guid, link, title, publishedAt, idx++),
+      id: buildItemId(idBase || feedUrl, guid, link, title, publishedAt, idx++),
       title,
       link,
       content: content || summary,
@@ -336,7 +358,7 @@ function parseAtom(xml, feedUrl, maxItems) {
   return { title: feedTitle, siteUrl, description, icon, items };
 }
 
-function parseRss(xml, feedUrl, maxItems) {
+function parseRss(xml, feedUrl, maxItems, idBase) {
   const cleaned = stripXmlComments(xml);
   const firstItemIdx = cleaned.search(/<item\b/i);
   const headerXml = firstItemIdx >= 0 ? cleaned.slice(0, firstItemIdx) : cleaned;
@@ -370,7 +392,7 @@ function parseRss(xml, feedUrl, maxItems) {
       || '';
 
     items.push({
-      id: buildItemId(feedUrl, guid, link, title, publishedAt, idx++),
+      id: buildItemId(idBase || feedUrl, guid, link, title, publishedAt, idx++),
       title,
       link,
       content,
@@ -384,7 +406,17 @@ function parseRss(xml, feedUrl, maxItems) {
   return { title: feedTitle, siteUrl, description, icon, items };
 }
 
-export function parseFeed(rawText, feedUrl = '', maxItems = MAX_ITEMS_PER_FEED) {
+/**
+ * Parse any supported feed.
+ *
+ * @param {string} rawText response body
+ * @param {string} [feedUrl] base URL used to resolve relative item links
+ * @param {number} [maxItems] hard cap on materialised items
+ * @param {string} [idBase] stable identity used for item ids; defaults to `feedUrl`.
+ *   Pass the feed's stored id base here so a URL change (redirect, http -> https) does
+ *   not re-key every article and re-add the whole list as new.
+ */
+export function parseFeed(rawText, feedUrl = '', maxItems = MAX_ITEMS_PER_FEED, idBase = '') {
   if (!rawText || typeof rawText !== 'string') {
     throw new Error('Empty feed content');
   }
@@ -393,13 +425,13 @@ export function parseFeed(rawText, feedUrl = '', maxItems = MAX_ITEMS_PER_FEED) 
     : MAX_ITEMS_PER_FEED;
   const trimmed = rawText.replace(/^\uFEFF/, '').trim();
   if (trimmed.startsWith('{')) {
-    return parseJsonFeed(trimmed, feedUrl, limit);
+    return parseJsonFeed(trimmed, feedUrl, limit, idBase);
   }
   if (/<feed[\s>]/i.test(trimmed)) {
-    return parseAtom(trimmed, feedUrl, limit);
+    return parseAtom(trimmed, feedUrl, limit, idBase);
   }
   if (/<rss[\s>]|<rdf:RDF[\s>]|<channel[\s>]/i.test(trimmed)) {
-    return parseRss(trimmed, feedUrl, limit);
+    return parseRss(trimmed, feedUrl, limit, idBase);
   }
   throw new Error('Unsupported feed format (expected RSS, Atom, or JSON Feed)');
 }

@@ -10,6 +10,7 @@ import {
 import {
   getStorageState,
   getArticleBody,
+  getStorageUsage,
   MAX_FEEDS,
   DEFAULT_COLUMNS,
   COLUMN_LIMITS,
@@ -42,6 +43,7 @@ import {
   languageSwitchLabel,
   formatRelativeTime,
   formatFullDateTime,
+  formatFileSize,
 } from './lib/i18n.js';
 import {
   sanitizeHtml,
@@ -58,6 +60,8 @@ const BODY_CACHE_MAX_CHARS = 4_000_000;
 const MAX_OPML_BYTES = 5 * 1024 * 1024;
 const BODY_KEY_PREFIX = 'body:';
 const AUTO_READ_FLUSH_MS = 800;
+// Bounded retry for a read-flush that hit a restarting worker (never spins on a dead context).
+const READ_FLUSH_MAX_RETRIES = 2;
 const RELOAD_DEBOUNCE_MS = 100;
 // The reading pane never gets narrower than this, no matter what was stored/dragged.
 const MIN_CONTENT_WIDTH = 360;
@@ -77,8 +81,14 @@ function scrubDomSubtree(root) {
     }
     for (const attr of Array.from(node.attributes)) {
       const name = attr.name.toLowerCase();
-      // `data-i18n*` would let feed content rewrite itself (or our chrome) on a language switch.
-      if (name.startsWith('on') || name.startsWith('data-i18n') || UNSAFE_ATTRIBUTES.has(name)) {
+      // `data-i18n*` would let feed content rewrite itself (or our chrome) on a language
+      // switch; `class` would let it reuse the reader's own component styles.
+      if (
+        name.startsWith('on')
+        || name.startsWith('data-i18n')
+        || name === 'class'
+        || UNSAFE_ATTRIBUTES.has(name)
+      ) {
         node.removeAttribute(attr.name);
         continue;
       }
@@ -110,7 +120,6 @@ function mountSafeArticleHtml(container, safeHtml, fallbackExcerpt) {
   }
   container.replaceChildren(frag);
 }
-
 
 const els = {
   appShell: document.getElementById('appShell'),
@@ -204,6 +213,7 @@ const els = {
   settingAutoMarkRead: document.getElementById('settingAutoMarkRead'),
   settingNotifyNew: document.getElementById('settingNotifyNew'),
   clearReadBtn: document.getElementById('clearReadBtn'),
+  storageSummary: document.getElementById('storageSummary'),
   saveSettingsBtn: document.getElementById('saveSettingsBtn'),
 
   toast: document.getElementById('toast'),
@@ -211,6 +221,11 @@ const els = {
 
 const showToast = createToast(els.toast, 2600);
 hydrateIcons();
+
+// Static chrome collections are resolved once: a render pass runs on every storage change,
+// and re-scanning the document for four nav buttons and three pills is pure overhead.
+const navItems = Array.from(document.querySelectorAll('.nav-item[data-view]'));
+const filterPills = Array.from(document.querySelectorAll('.pill[data-filter]'));
 let state = { feeds: [], articles: [], settings: {}, filterRules: [] };
 let feedById = new Map();
 let articleById = new Map();
@@ -233,6 +248,7 @@ const bodyCache = new Map();
 let bodyCacheChars = 0;
 const pendingReadIds = new Set();
 let readFlushTimer = null;
+let readFlushRetries = 0;
 let searchDebounce = null;
 let reloadTimer = null;
 let reloadInFlight = null;
@@ -550,8 +566,18 @@ async function flushPendingReads() {
   const ids = [...pendingReadIds];
   pendingReadIds.clear();
   const res = await sendMessage({ type: 'MARK_ARTICLES_READ', articleIds: ids });
-  if (!res?.ok) {
-    for (const id of ids) pendingReadIds.add(id);
+  if (res?.ok) {
+    readFlushRetries = 0;
+    return;
+  }
+  // The worker may be restarting: keep the optimistic marks and retry on the flush timer
+  // instead of dropping them until the next article is opened. The retry count is bounded
+  // so a dead extension context does not spin forever.
+  for (const id of ids) pendingReadIds.add(id);
+  if (readFlushRetries >= READ_FLUSH_MAX_RETRIES) return;
+  readFlushRetries += 1;
+  if (!readFlushTimer) {
+    readFlushTimer = setTimeout(() => { flushPendingReads(); }, AUTO_READ_FLUSH_MS * 3);
   }
 }
 
@@ -603,10 +629,19 @@ function setView(view) {
   renderArticleList();
 }
 
+/**
+ * The tab title follows the open article. Rendering it synchronously (instead of waiting
+ * for the async reading-pane pass) is what keeps a re-render from flashing the app name.
+ */
+function syncDocumentTitle() {
+  const art = articleById.get(ui.selectedArticleId);
+  document.title = art && art.title ? `${art.title} · ${t('appName')}` : t('appFullName');
+}
+
 function updateActiveNavSelection() {
-  document.querySelectorAll('.nav-item[data-view]').forEach((btn) => {
+  for (const btn of navItems) {
     btn.classList.toggle('active', btn.dataset.view === ui.view);
-  });
+  }
   for (const [feedId, entry] of feedRowEls) {
     entry.row.classList.toggle('active', `feed:${feedId}` === ui.view);
   }
@@ -784,81 +819,81 @@ function renderSidebar() {
  */
 function buildArticleCard(art, highlighted) {
   const card = document.createElement('div');
-    card.className = `article-card${art.read ? ' is-read' : ''}${art.id === ui.selectedArticleId ? ' selected' : ''}${highlighted ? ' is-highlighted' : ''}`;
-    card.dataset.articleId = art.id;
+  card.className = `article-card${art.read ? ' is-read' : ''}${art.id === ui.selectedArticleId ? ' selected' : ''}${highlighted ? ' is-highlighted' : ''}`;
+  card.dataset.articleId = art.id;
 
-    const top = document.createElement('div');
-    top.className = 'card-top';
+  const top = document.createElement('div');
+  top.className = 'card-top';
 
-    const meta = document.createElement('div');
-    meta.className = 'card-meta';
-    if (!art.read) {
-      const dot = document.createElement('span');
-      dot.className = 'unread-dot';
-      meta.appendChild(dot);
+  const meta = document.createElement('div');
+  meta.className = 'card-meta';
+  if (!art.read) {
+    const dot = document.createElement('span');
+    dot.className = 'unread-dot';
+    meta.appendChild(dot);
+  }
+  const feedSpan = document.createElement('span');
+  feedSpan.className = 'card-feed-name';
+  // Starred articles survive their feed being removed; label those explicitly.
+  const sourceFeed = feedById.get(art.feedId);
+  feedSpan.textContent = sourceFeed ? sourceFeed.title : t('unknownFeed');
+  const sep = document.createElement('span');
+  sep.textContent = '·';
+  const timeSpan = document.createElement('span');
+  timeSpan.className = 'card-time';
+  timeSpan.textContent = formatRelativeTime(art.publishedAt);
+  timeSpan.title = formatFullDateTime(art.publishedAt);
+  meta.append(feedSpan, sep, timeSpan);
+
+  // An exempted article stays in the normal list; say so and make it undoable.
+  if (art.filterExempt) {
+    const exemptChip = document.createElement('button');
+    exemptChip.type = 'button';
+    exemptChip.className = 'card-exempt-chip';
+    exemptChip.dataset.cardAction = 'refilter';
+    exemptChip.textContent = t('cardExempt');
+    exemptChip.title = t('cardExemptHint');
+    meta.append(exemptChip);
+  }
+
+  const starBtn = document.createElement('button');
+  starBtn.className = `card-star-btn${art.starred ? ' starred' : ''}`;
+  starBtn.dataset.cardAction = 'star';
+  setIcon(starBtn, 'star');
+  setLabel(starBtn, art.starred ? t('unstar') : t('star'));
+
+  top.append(meta, starBtn);
+
+  const title = document.createElement('div');
+  title.className = 'card-title';
+  title.textContent = art.title;
+
+  const excerpt = document.createElement('div');
+  excerpt.className = 'card-excerpt';
+  excerpt.textContent = art.excerpt || '';
+
+  card.append(top, title, excerpt);
+
+  if (ui.view === 'hidden') {
+    const bar = document.createElement('div');
+    bar.className = 'card-hidden-bar';
+    for (const rule of matchingHideRules(art, compiledRules).slice(0, 2)) {
+      const chip = document.createElement('span');
+      chip.className = 'card-rule-chip';
+      chip.textContent = t('cardHiddenBy', { rule: filterRuleLabel(rule) });
+      bar.appendChild(chip);
     }
-    const feedSpan = document.createElement('span');
-    feedSpan.className = 'card-feed-name';
-    // Starred articles survive their feed being removed; label those explicitly.
-    const sourceFeed = feedById.get(art.feedId);
-    feedSpan.textContent = sourceFeed ? sourceFeed.title : t('unknownFeed');
-    const sep = document.createElement('span');
-    sep.textContent = '·';
-    const timeSpan = document.createElement('span');
-    timeSpan.className = 'card-time';
-    timeSpan.textContent = formatRelativeTime(art.publishedAt);
-    timeSpan.title = formatFullDateTime(art.publishedAt);
-    meta.append(feedSpan, sep, timeSpan);
-
-    // An exempted article stays in the normal list; say so and make it undoable.
-    if (art.filterExempt) {
-      const exemptChip = document.createElement('button');
-      exemptChip.type = 'button';
-      exemptChip.className = 'card-exempt-chip';
-      exemptChip.dataset.cardAction = 'refilter';
-      exemptChip.textContent = t('cardExempt');
-      exemptChip.title = t('cardExemptHint');
-      meta.append(exemptChip);
-    }
-
-    const starBtn = document.createElement('button');
-    starBtn.className = `card-star-btn${art.starred ? ' starred' : ''}`;
-    starBtn.dataset.cardAction = 'star';
-    setIcon(starBtn, 'star');
-    setLabel(starBtn, art.starred ? t('unstar') : t('star'));
-
-    top.append(meta, starBtn);
-
-    const title = document.createElement('div');
-    title.className = 'card-title';
-    title.textContent = art.title;
-
-    const excerpt = document.createElement('div');
-    excerpt.className = 'card-excerpt';
-    excerpt.textContent = art.excerpt || '';
-
-    card.append(top, title, excerpt);
-
-    if (ui.view === 'hidden') {
-      const bar = document.createElement('div');
-      bar.className = 'card-hidden-bar';
-      for (const rule of matchingHideRules(art, compiledRules).slice(0, 2)) {
-        const chip = document.createElement('span');
-        chip.className = 'card-rule-chip';
-        chip.textContent = t('cardHiddenBy', { rule: filterRuleLabel(rule) });
-        bar.appendChild(chip);
-      }
-      const keepBtn = document.createElement('button');
-      keepBtn.type = 'button';
-      keepBtn.className = 'card-keep-btn';
-      keepBtn.dataset.cardAction = 'keep';
-      setIcon(keepBtn, 'check');
-      const keepLabel = document.createElement('span');
-      keepLabel.textContent = t('cardKeep');
-      keepBtn.appendChild(keepLabel);
-      bar.appendChild(keepBtn);
-      card.append(bar);
-    }
+    const keepBtn = document.createElement('button');
+    keepBtn.type = 'button';
+    keepBtn.className = 'card-keep-btn';
+    keepBtn.dataset.cardAction = 'keep';
+    setIcon(keepBtn, 'check');
+    const keepLabel = document.createElement('span');
+    keepLabel.textContent = t('cardKeep');
+    keepBtn.appendChild(keepLabel);
+    bar.appendChild(keepBtn);
+    card.append(bar);
+  }
   return card;
 }
 
@@ -872,9 +907,9 @@ function renderArticleList() {
     els.currentViewTitle.textContent = f ? f.title : t('allArticles');
   }
 
-  document.querySelectorAll('.pill[data-filter]').forEach((p) => {
-    p.classList.toggle('active', p.dataset.filter === ui.filter);
-  });
+  for (const pill of filterPills) {
+    pill.classList.toggle('active', pill.dataset.filter === ui.filter);
+  }
   updateListSummary();
 
   const { items: filtered, hiddenCount } = getFilteredArticlesWithStats();
@@ -945,7 +980,7 @@ function renderArticleList() {
 async function renderReaderPane(forceBodyRefresh = false) {
   const art = articleById.get(ui.selectedArticleId);
   if (!art) {
-    document.title = t('appFullName');
+    syncDocumentTitle();
     ui.renderedArticleId = null;
     els.readerBody.replaceChildren();
     els.readerToolbar.hidden = true;
@@ -986,15 +1021,22 @@ async function renderReaderPane(forceBodyRefresh = false) {
     els.copyLinkBtn.hidden = true;
   }
 
-  els.readerFeedName.textContent = feed?.title || '';
-  els.readerFeedName.hidden = !feed?.title;
-  if (feed) setLabel(els.readerFeedName, `${t('filterByFeed')} · ${feed.title}`);
+  if (feed && feed.title) {
+    els.readerFeedName.textContent = feed.title;
+    els.readerFeedName.hidden = false;
+    setLabel(els.readerFeedName, `${t('filterByFeed')} · ${feed.title}`);
+  } else {
+    // A removed feed must not leave the previous name (or its accessible label) behind.
+    els.readerFeedName.textContent = '';
+    els.readerFeedName.hidden = true;
+    els.readerFeedName.removeAttribute('title');
+    els.readerFeedName.removeAttribute('aria-label');
+  }
   els.readerAuthor.textContent = art.author || '';
   els.readerAuthor.hidden = !art.author;
   els.readerDate.textContent = formatFullDateTime(art.publishedAt);
   els.readerTitle.textContent = art.title;
-  // Keep the tab title informative when several reader tabs are open.
-  document.title = art.title ? `${art.title} · ${t('appName')}` : t('appFullName');
+  syncDocumentTitle();
 
   if (forceBodyRefresh || ui.renderedArticleId !== art.id) {
     ui.renderedArticleId = art.id;
@@ -1039,8 +1081,8 @@ function renderAll(forceBodyRefresh = false) {
 }
 
 function renderAllUnsafe(forceBodyRefresh) {
-  document.title = t('appFullName');
   applyI18nIfNeeded();
+  syncDocumentTitle();
   els.langQuickBtn.textContent = languageSwitchLabel();
   applyTheme(state.settings.theme);
   updateThemeButton();
@@ -1053,9 +1095,7 @@ function renderAllUnsafe(forceBodyRefresh) {
   renderSidebar();
   renderArticleList();
   renderReaderPane(forceBodyRefresh).catch(() => {});
-  if (!els.filterModal.hidden) {
-    renderFilterRulesList();
-  }
+  refreshRulePanels();
 }
 
 async function selectArticle(articleId) {
@@ -1386,6 +1426,17 @@ function cancelRuleEdit() {
   updateFilterFormMode();
 }
 
+/**
+ * Both rule lists, rebuilt only while the rules modal is on screen. Rule saves arrive from
+ * the background in the background too, and `countBuiltinRuleMatches` walks every stored
+ * article per rule, so rendering a closed panel is pure waste.
+ */
+function refreshRulePanels() {
+  if (!els.filterModal || els.filterModal.hidden) return;
+  renderFilterRulesList();
+  renderBuiltinRulesList();
+}
+
 function renderFilterRulesList() {
   if (state.filterRules.length === 0) {
     const empty = document.createElement('div');
@@ -1508,7 +1559,26 @@ function closeModal(id) {
   if (id === 'filterModal') cancelRuleEdit();
 }
 
-function openSettingsModal() {
+/**
+ * Storage readout in the maintenance row: how much the store holds, so "clean up read
+ * articles" is a decision instead of a guess.
+ */
+async function updateStorageSummary() {
+  if (!els.storageSummary) return;
+  try {
+    const bytes = await getStorageUsage();
+    els.storageSummary.textContent = t('storageUsage', {
+      articles: state.articles.length,
+      feeds: state.feeds.length,
+      size: formatFileSize(bytes),
+    });
+  } catch (err) {
+    // A missing/broken storage API must not turn opening the settings into an error toast.
+    console.warn('[Lumina RSS] storage summary unavailable', err);
+  }
+}
+
+async function openSettingsModal() {
   els.settingLang.value = state.settings.lang;
   els.settingTheme.value = state.settings.theme;
   els.settingFontSize.value = state.settings.fontSize;
@@ -1521,6 +1591,7 @@ function openSettingsModal() {
   els.settingAutoMarkRead.checked = Boolean(state.settings.autoMarkRead);
   els.settingNotifyNew.checked = Boolean(state.settings.notifyNew);
   els.settingsModal.hidden = false;
+  updateStorageSummary();
 }
 
 // Event delegation for feed sidebar
@@ -1599,17 +1670,17 @@ on(els.articleList, 'click', async (e) => {
   await selectArticle(articleId);
 });
 
-document.querySelectorAll('.nav-item[data-view]').forEach((btn) => {
+for (const btn of navItems) {
   on(btn, 'click', () => setView(btn.dataset.view));
-});
+}
 
-document.querySelectorAll('.pill[data-filter]').forEach((pill) => {
+for (const pill of filterPills) {
   on(pill, 'click', () => {
     ui.filter = pill.dataset.filter;
     ui.visibleLimit = PAGE_SIZE;
     renderArticleList();
   });
-});
+}
 
 on(els.timeFilterSelect, 'change', () => {
   ui.timeRange = els.timeFilterSelect.value || 'all';
@@ -1629,9 +1700,7 @@ on(els.filterRulesBtn, 'click', openFilterModal);
 /** Re-derive everything that depends on the rule set, after a rule was added/edited/removed. */
 async function afterRuleChange(articlesChanged) {
   if (articlesChanged) {
-    await reloadState();
-    renderFilterRulesList();
-    renderBuiltinRulesList();
+    await reloadState(); // repaints the rule panels too, when the modal is open
     return;
   }
   rebuildIndexes();
@@ -1639,8 +1708,7 @@ async function afterRuleChange(articlesChanged) {
   updateSidebarCounts();
   renderArticleList();
   renderReaderPane(false).catch(() => {});
-  renderFilterRulesList();
-  renderBuiltinRulesList();
+  refreshRulePanels();
 }
 
 /** Persist an edit: built-ins become an override, user rules are rewritten in place. */
@@ -2006,6 +2074,14 @@ on(document, 'visibilitychange', () => {
   refreshRelativeTimes();
 });
 
+// A reader left open on screen ages too ("3 分钟前" after an hour). One text-only pass a
+// minute over the rendered cards is cheap; it is skipped entirely while the tab is hidden.
+// `unref` is a no-op in the browser and keeps a headless run of this page from hanging.
+const relativeTimeTimer = setInterval(() => {
+  if (document.visibilityState === 'visible') refreshRelativeTimes();
+}, 60_000);
+relativeTimeTimer.unref?.();
+
 // Re-clamp on window resize so the reading pane never collapses on a small window.
 let resizeFrame = null;
 window.addEventListener('resize', () => {
@@ -2125,6 +2201,7 @@ on(els.clearReadBtn, 'click', async () => {
       ui.renderedArticleId = null;
     }
     renderAll(false);
+    updateStorageSummary();
   }
   showToast(t('clearReadDone', { count: removed }));
 });
@@ -2231,6 +2308,33 @@ on(document, 'keydown', (e) => {
   }
 });
 
+/**
+ * Bring an article into view from outside the list (deep link `?article=…` or a popup
+ * click): reset the query state, make sure its card is actually rendered, then select it.
+ * Returns false when the article no longer exists.
+ */
+async function jumpToArticle(articleId) {
+  if (!articleId || !articleById.has(articleId)) return false;
+  ui.view = 'all';
+  ui.filter = 'all';
+  ui.timeRange = 'all';
+  ui.sortOrder = 'newest';
+  ui.search = '';
+  els.searchInput.value = '';
+  els.timeFilterSelect.value = 'all';
+  updateSortButton();
+  updateActiveNavSelection();
+  // The target may sit past the current page window (or behind the search we just cleared).
+  const { items } = getFilteredArticlesWithStats();
+  const index = items.findIndex((article) => article.id === articleId);
+  ui.visibleLimit = index >= 0
+    ? Math.max(PAGE_SIZE, Math.ceil((index + 1) / PAGE_SIZE) * PAGE_SIZE)
+    : PAGE_SIZE;
+  renderArticleList();
+  await selectArticle(articleId);
+  return true;
+}
+
 // Handle instant article switching from Popup without reloading reader.html
 extApi.runtime.onMessage.addListener((message, _sender, sendResponse) => {
   if (message?.type === 'SELECT_ARTICLE' && message.articleId) {
@@ -2243,20 +2347,8 @@ extApi.runtime.onMessage.addListener((message, _sender, sendResponse) => {
           sendResponse({ ok: false });
           return;
         }
-        // Jump back to the unfiltered newest view so the target card is guaranteed to be rendered.
-        ui.view = 'all';
-        ui.filter = 'all';
-        ui.timeRange = 'all';
-        ui.sortOrder = 'newest';
-        ui.search = '';
-        ui.visibleLimit = PAGE_SIZE;
-        els.searchInput.value = '';
-        els.timeFilterSelect.value = 'all';
-        updateSortButton();
-        updateActiveNavSelection();
-        renderArticleList();
-        await selectArticle(message.articleId);
-        sendResponse({ ok: true });
+        const opened = await jumpToArticle(message.articleId);
+        sendResponse({ ok: opened });
       } catch (err) {
         console.error('[Lumina RSS]', err);
         sendResponse({ ok: false });
@@ -2292,9 +2384,7 @@ window.addEventListener('pagehide', () => {
   try {
     await reloadState();
     const targetArt = new URLSearchParams(window.location.search).get('article');
-    if (targetArt && articleById.has(targetArt)) {
-      await selectArticle(targetArt);
-    }
+    if (targetArt) await jumpToArticle(targetArt);
   } catch (err) {
     console.error('[Lumina RSS]', err);
     showToast(t('genericError'));

@@ -27,6 +27,8 @@
 - **三栏阅读器**：订阅源分组、未读与收藏视图、实时搜索、时间范围筛选、正文分页。
   三栏宽度可**拖动分配**（双击分隔条恢复默认），第二栏的搜索与筛选默认折叠、点三角展开，
   正文宽度与字号均可调，订阅源图标可一键关闭改用统一灰色 RSS 图标，深浅色可跟随系统。
+- **可控的本地占用**：设置面板显示文章数、订阅数与本机占用，可一键清理已读旧文章；
+  正文缓存按「最旧且已读未收藏」优先回收，长期使用也不会无限膨胀。
 - **可配置的点击行为**：工具栏图标既可打开弹窗（默认），也可直接进入完整阅读器。
 - **中英文双语**：界面默认简体中文，弹窗与阅读器内一键切换 `中文 / EN`。
 - **OPML 导入导出**：与其它阅读器互通的迁移方式。
@@ -79,6 +81,9 @@ It is built for subscribing: no account, no server, no recommendation feed — e
   Drag the dividers to rebalance the panes (double-click to reset), collapse the second pane's filters,
   tune article width and font size, and optionally replace feed icons with a neutral RSS glyph.
   Light / dark / follow-system themes.
+- **Storage you can see**: the settings panel reports article/feed counts and the bytes stored locally,
+  with one-click cleanup of read articles; cached bodies are evicted oldest-read-first, so a long-lived
+  install cannot grow without bound.
 - **Configurable click action**: the toolbar icon opens the popup (default) or goes straight to the full reader.
 - **Bilingual UI**: Simplified Chinese by default, one-click switch to English.
 - **OPML import & export** for moving subscriptions in and out.
@@ -118,10 +123,12 @@ node scripts/build.mjs --version 1.2.0    # 产出 dist/ 下的 Chromium 与 Fir
 ```
 
 - 代码分层：`src/background.js`（抓取与状态）、`src/reader.js` + `src/popup.js`（界面）、
-  `src/lib/`（解析、清洗、存储、过滤、视图、HTTP、OPML、i18n、跨浏览器 API）。
-  其中 `view.js` 与 `http.js` 不依赖浏览器 API，由 `npm test` 直接覆盖。
+  `src/lib/`（解析、清洗、存储、过滤、视图、HTTP、调度、OPML、i18n、跨浏览器 API）。
+  其中 `parser.js`、`sanitizer.js`、`filters.js`、`view.js`、`http.js`、`schedule.js` 不依赖浏览器 API，
+  由 `npm test` 直接覆盖；`tests/background.test.mjs` 用模拟的 `chrome` API 与 `fetch` 跑通
+  订阅、去重、增量刷新、304 短路、重定向与删除的完整状态机。
 - CI（`.github/workflows/release.yml`）**纯手动运行**：只有点击 *Run workflow* 才会构建/发布，
-  推送与 PR 都不会触发。版本号默认 `1.0.0`，留空则回退 `package.json`。
+  推送与 PR 都不会触发。版本号留空即使用 `package.json` 中的版本（推荐），也可手动指定。
 - Release 正文取自 [`RELEASE_NOTES.md`](RELEASE_NOTES.md)（默认中文简介），可在发布前按需更新；正文中的 `<版本>` 会自动替换为本次版本号。
 
 ## 许可证 / License

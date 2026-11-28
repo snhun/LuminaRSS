@@ -183,6 +183,7 @@ const card = byId('articleList').querySelector('.article-card[data-article-id]')
 card.dispatchEvent({ type: 'click', target: card });
 await tick(20);
 assert.equal(byId('articleReader').hidden, false, 'selecting an article opens the reader pane');
+assert.equal(doc.title, '第一篇文章 · 流光 RSS', 'the tab title follows the open article');
 assertNoToast('article selection');
 
 byId('markAllReadBtn').dispatchEvent({ type: 'click' });
@@ -193,6 +194,11 @@ assertNoToast('mark all read');
 byId('settingsBtn').dispatchEvent({ type: 'click' });
 await tick(10);
 assert.equal(byId('settingsModal').hidden, false, 'settings modal opens');
+assert.match(
+  byId('storageSummary').textContent,
+  /2 篇文章 · 2 个订阅源 · 本地占用 1\.0 KB/,
+  'settings report the stored article/feed counts and the store size'
+);
 assertNoToast('open settings');
 
 byId('saveSettingsBtn').dispatchEvent({ type: 'click' });
@@ -487,7 +493,7 @@ assert.equal(handlerErrors.length, 0, `hidden view threw: ${handlerErrors.map(St
 // prove that unrelated actions surface nothing.
 toast.textContent = '';
 
-// A malformed stored record must not blank the list or raise a toast// A malformed stored record must not blank the list or raise a toast
+// A malformed stored record must not blank the list or raise a toast
 store.set('articles', [
   {
     id: 'bad1', feedId: 'f1', title: 123, excerpt: null, author: {},

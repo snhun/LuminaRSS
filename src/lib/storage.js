@@ -426,8 +426,10 @@ export async function updateUnreadBadge(articlesArg = null, filterRulesArg = nul
  * @returns {Promise<number>} number of body entries removed
  */
 export async function trimBodyStorage(articles) {
-  const getBytesInUse = extApi.storage.local.getBytesInUse;
-  if (typeof getBytesInUse !== 'function' || !Array.isArray(articles) || articles.length === 0) {
+  // Keep the method bound to its namespace: a detached `getBytesInUse` throws in Firefox
+  // and the budget sweep would then silently never run.
+  const area = extApi.storage ? extApi.storage.local : null;
+  if (!area || typeof area.getBytesInUse !== 'function' || !Array.isArray(articles) || articles.length === 0) {
     return 0;
   }
   const evictable = articles
@@ -443,7 +445,7 @@ export async function trimBodyStorage(articles) {
   for (let pass = 0; pass < TRIM_MAX_PASSES; pass += 1) {
     let used = 0;
     try {
-      used = await getBytesInUse(null);
+      used = await area.getBytesInUse(null);
     } catch (_) {
       return removed;
     }
@@ -479,6 +481,23 @@ export function saveArticlesOnly(articles, filterRules = null) {
     await updateUnreadBadge(saved, filterRules);
     return saved;
   });
+}
+
+/**
+ * Bytes used by the extension's local store, or 0 when the browser cannot report it.
+ * Used by the settings panel so the storage budget is visible before it becomes a problem.
+ */
+export async function getStorageUsage() {
+  // Bound call on purpose: the storage namespace must stay `this` (Firefox injects the
+  // API through a proxy that rejects detached calls).
+  const area = extApi.storage ? extApi.storage.local : null;
+  if (!area || typeof area.getBytesInUse !== 'function') return 0;
+  try {
+    const bytes = await area.getBytesInUse(null);
+    return Number.isFinite(bytes) && bytes > 0 ? bytes : 0;
+  } catch (_) {
+    return 0;
+  }
 }
 
 export function makeFeedId(url) {

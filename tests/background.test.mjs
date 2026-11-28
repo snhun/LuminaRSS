@@ -1,0 +1,329 @@
+/**
+ * Background service-worker integration test.
+ *
+ * The worker owns everything that can silently corrupt a subscription list (dedupe,
+ * conditional requests, redirect adoption, per-feed retention, deletion) and was
+ * previously only syntax-checked. This exercises it against a mocked `chrome` API and a
+ * mocked `fetch`, through the real message entry point the UI uses.
+ */
+import assert from 'node:assert/strict';
+
+// ---------------------------------------------------------------- chrome mock
+const store = new Map();
+let storageWrites = 0;
+const alarms = new Map();
+const notifications = [];
+const badge = { text: '' };
+const listeners = { message: [], installed: [], startup: [], alarm: [], clicked: [] };
+
+function emit(list, ...args) {
+  for (const fn of list) fn(...args);
+}
+
+globalThis.chrome = {
+  runtime: {
+    id: 'test-extension',
+    getURL: (p) => `chrome-extension://test/${p}`,
+    getPlatformInfo: async () => ({ os: 'linux' }),
+    sendMessage: async () => ({ ok: true }),
+    onMessage: { addListener: (fn) => listeners.message.push(fn) },
+    onInstalled: { addListener: (fn) => listeners.installed.push(fn) },
+    onStartup: { addListener: (fn) => listeners.startup.push(fn) },
+  },
+  storage: {
+    local: {
+      async get(keys) {
+        if (keys === null || keys === undefined) return Object.fromEntries(store);
+        const list = Array.isArray(keys) ? keys : [keys];
+        const out = {};
+        for (const key of list) if (store.has(key)) out[key] = store.get(key);
+        return out;
+      },
+      async set(obj) {
+        storageWrites += 1;
+        for (const [key, value] of Object.entries(obj)) store.set(key, value);
+      },
+      async remove(keys) {
+        for (const key of Array.isArray(keys) ? keys : [keys]) store.delete(key);
+      },
+      async getKeys() { return [...store.keys()]; },
+      async getBytesInUse() { return 0; },
+    },
+  },
+  action: {
+    async setPopup() {},
+    async setBadgeText({ text }) { badge.text = text; },
+    async setBadgeBackgroundColor() {},
+    async setBadgeTextColor() {},
+    onClicked: { addListener: (fn) => listeners.clicked.push(fn) },
+  },
+  alarms: {
+    async get(name) { return alarms.get(name); },
+    async create(name, info) { alarms.set(name, { name, ...info }); },
+    async clear(name) { return alarms.delete(name); },
+    onAlarm: { addListener: (fn) => listeners.alarm.push(fn) },
+  },
+  notifications: {
+    async create(id, options) { notifications.push({ id, options }); },
+    onClicked: { addListener: (fn) => listeners.clicked.push(fn) },
+  },
+  tabs: { async query() { return []; } },
+  windows: { async update() {} },
+};
+
+// ---------------------------------------------------------------- fetch mock
+/** url -> { status, body, headers, finalUrl } — a function may be used for dynamic cases. */
+const routes = new Map();
+let fetchCount = 0;
+
+function feedResponse(body, { status = 200, headers = {}, url = null } = {}) {
+  return { status, body, headers, finalUrl: url };
+}
+
+class MockHeaders {
+  constructor(map) { this.map = map; }
+  get(name) { return this.map[String(name).toLowerCase()] ?? null; }
+}
+
+globalThis.fetch = async (url) => {
+  fetchCount += 1;
+  const route = routes.get(String(url));
+  if (!route) return new Response('not found', { status: 404 });
+  const resolved = typeof route === 'function' ? route() : route;
+  const body = resolved.body ?? '';
+  const bytes = new TextEncoder().encode(body);
+  let sent = false;
+  return {
+    status: resolved.status,
+    ok: resolved.status >= 200 && resolved.status < 300,
+    url: resolved.finalUrl || String(url),
+    headers: new MockHeaders({ 'content-type': 'application/xml; charset=utf-8', ...(resolved.headers || {}) }),
+    body: {
+      getReader: () => ({
+        async read() {
+          if (sent) return { done: true, value: undefined };
+          sent = true;
+          return { done: false, value: bytes };
+        },
+        cancel: async () => {},
+        releaseLock() {},
+      }),
+    },
+  };
+};
+
+// ---------------------------------------------------------------- module under test
+await import('../src/background.js');
+await new Promise((r) => setTimeout(r, 10));
+
+function send(message) {
+  return new Promise((resolve) => {
+    let settled = false;
+    const done = (value) => { if (!settled) { settled = true; resolve(value); } };
+    const handled = listeners.message[0](message, { id: 'test-extension' }, done);
+    if (handled !== true) done(undefined);
+  });
+}
+
+/** Poll until `predicate()` holds (used for fire-and-forget work the worker starts itself). */
+async function waitFor(predicate, timeoutMs = 3000) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (predicate()) return true;
+    await new Promise((r) => setTimeout(r, 10));
+  }
+  return false;
+}
+
+const rss = (title, items) => `<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0"><channel>
+  <title>${title}</title>
+  <link>https://blog.example/</link>
+  ${items.map((item) => `<item>
+    <title>${item.title}</title>
+    <link>${item.link}</link>
+    <guid>${item.guid}</guid>
+    <pubDate>${item.date}</pubDate>
+    <description><![CDATA[<p>${item.title} body</p>]]></description>
+  </item>`).join('')}
+</channel></rss>`;
+
+const twoItems = [
+  { title: 'One', link: 'https://blog.example/1', guid: 'g1', date: 'Mon, 02 Nov 2026 10:00:00 GMT' },
+  { title: 'Two', link: 'https://blog.example/2', guid: 'g2', date: 'Sun, 01 Nov 2026 10:00:00 GMT' },
+];
+const threeItems = [
+  ...twoItems,
+  { title: 'Three', link: 'https://blog.example/3', guid: 'g3', date: 'Tue, 03 Nov 2026 10:00:00 GMT' },
+];
+
+routes.set('https://blog.example/rss', feedResponse(rss('Blog', twoItems)));
+
+// ---------------------------------------------------------------- 1. subscribe
+let res = await send({ type: 'ADD_FEED', payload: { url: 'https://blog.example/rss', folder: '科技' } });
+assert.equal(res.ok, true, 'ADD_FEED succeeds');
+assert.equal(res.feed.title, 'Blog');
+assert.equal(res.feed.idBase, 'https://blog.example/rss', 'the id salt is stored on the feed');
+assert.equal(res.feed.folder, '科技');
+assert.equal(res.newCount, 2);
+
+let state = Object.fromEntries(store);
+assert.equal(state.feeds.length, 1);
+assert.equal(state.articles.length, 2);
+assert.ok(store.has(`body:${state.articles[0].id}`), 'the article body is cached under its own key');
+assert.equal(badge.text, '2', 'the unread badge reflects the new articles');
+
+// ---------------------------------------------------------------- 2. duplicate + invalid
+assert.equal((await send({ type: 'ADD_FEED', payload: { url: 'https://blog.example/rss' } })).error, 'ALREADY_EXISTS');
+assert.equal((await send({ type: 'ADD_FEED', payload: { url: 'ftp://nope' } })).error, 'INVALID_URL');
+
+// ---------------------------------------------------------------- 3. HTML discovery
+routes.set('https://site.example/', feedResponse(
+  '<html><head><link rel="alternate" type="application/rss+xml" href="/feed.xml" title="Site"></head><body>hi</body></html>',
+  { headers: { 'content-type': 'text/html' } }
+));
+routes.set('https://site.example/feed.xml', feedResponse(rss('Discovered', [twoItems[0]])));
+res = await send({ type: 'ADD_FEED', payload: { url: 'https://site.example/' } });
+assert.equal(res.ok, true, 'an HTML page is resolved to its advertised feed');
+assert.equal(res.feed.url, 'https://site.example/feed.xml');
+state = Object.fromEntries(store);
+assert.equal(state.feeds.length, 2);
+
+// ---------------------------------------------------------------- 4. refresh adds only new items
+routes.set('https://blog.example/rss', feedResponse(rss('Blog', threeItems)));
+res = await send({ type: 'REFRESH_FEEDS' });
+assert.equal(res.ok, true);
+assert.equal(res.newCount, 1, 'only the new item is counted');
+state = Object.fromEntries(store);
+assert.equal(state.articles.length, 4, 'two for the blog feed, one discovered, one new');
+
+// Read/star flags survive the merge
+const blogFeed = state.feeds.find((f) => f.url === 'https://blog.example/rss');
+const one = state.articles.find((a) => a.title === 'One');
+await send({ type: 'SET_ARTICLE_FLAGS', articleId: one.id, read: true, starred: true });
+await send({ type: 'REFRESH_FEEDS', feedId: blogFeed.id });
+state = Object.fromEntries(store);
+const oneAfter = state.articles.find((a) => a.id === one.id);
+assert.equal(oneAfter.read, true, 'a refresh keeps the read flag');
+assert.equal(oneAfter.starred, true, 'a refresh keeps the star');
+
+// ---------------------------------------------------------------- 5. 304 fast path writes nothing
+// No new/changed headers, so the refresh has nothing to persist.
+routes.set('https://blog.example/rss', feedResponse('', { status: 304 }));
+const writesBefore = storageWrites;
+res = await send({ type: 'REFRESH_FEEDS', feedId: blogFeed.id });
+assert.equal(res.ok, true);
+assert.equal(res.newCount, 0);
+assert.equal(storageWrites, writesBefore, 'a not-modified response must not rewrite the store');
+
+// ---------------------------------------------------------------- 6. redirect adoption keeps ids
+const blogIdsBefore = Object.fromEntries(store).articles
+  .filter((a) => a.feedId === blogFeed.id)
+  .map((a) => a.id)
+  .sort();
+routes.set('https://blog.example/rss', feedResponse(rss('Blog', threeItems), { url: 'https://moved.example/rss' }));
+routes.set('https://moved.example/rss', feedResponse(rss('Blog', threeItems)));
+res = await send({ type: 'REFRESH_FEEDS', feedId: blogFeed.id });
+assert.equal(res.ok, true);
+assert.equal(res.newCount, 0, 'a redirect must not look like brand new articles');
+state = Object.fromEntries(store);
+const movedFeed = state.feeds.find((f) => f.id === blogFeed.id);
+assert.equal(movedFeed.url, 'https://moved.example/rss', 'the feed adopts the canonical URL');
+assert.equal(movedFeed.idBase, 'https://blog.example/rss', 'the id salt never moves');
+assert.deepEqual(
+  state.articles.filter((a) => a.feedId === blogFeed.id).map((a) => a.id).sort(),
+  blogIdsBefore,
+  'every article keeps its id across the redirect'
+);
+
+// ---------------------------------------------------------------- 7. failures are recorded, not lost
+// The feed now lives at its canonical (post-redirect) URL.
+routes.set('https://moved.example/rss', feedResponse('boom', { status: 500 }));
+res = await send({ type: 'REFRESH_FEEDS', feedId: blogFeed.id });
+assert.equal(res.ok, true, 'a failing feed does not fail the whole refresh');
+assert.equal(res.errors.length, 1);
+assert.match(res.errors[0].error, /HTTP 500/);
+state = Object.fromEntries(store);
+const failedFeed = state.feeds.find((f) => f.id === blogFeed.id);
+assert.equal(failedFeed.failCount, 1);
+assert.equal(failedFeed.lastError, 'HTTP 500');
+assert.ok(failedFeed.lastFetched > 0);
+
+// A later success clears the error state
+routes.set('https://moved.example/rss', feedResponse(rss('Blog', threeItems)));
+res = await send({ type: 'REFRESH_FEEDS', feedId: blogFeed.id });
+assert.equal(res.errors.length, 0);
+state = Object.fromEntries(store);
+assert.equal(state.feeds.find((f) => f.id === blogFeed.id).lastError, '');
+assert.equal(state.feeds.find((f) => f.id === blogFeed.id).failCount, 0);
+
+// ---------------------------------------------------------------- 8. import + cap reporting
+res = await send({ type: 'IMPORT_FEEDS', entries: [
+  { url: 'https://a.example/rss', title: 'A' },
+  { url: 'https://b.example/rss', title: 'B' },
+  { url: 'https://blog.example/rss', title: 'dup' },
+  { url: 'not-a-url', title: 'bad' },
+] });
+// The import kicks off a refresh on its own; wait for those feeds to be visited so the
+// assertions below cannot interleave with it.
+await waitFor(() => Object.fromEntries(store).feeds
+  .filter((f) => /^https:\/\/(a|b)\.example/.test(f.url))
+  .every((f) => f.lastFetched > 0));
+assert.equal(res.ok, true);
+assert.equal(res.added, 2, 'only new, valid URLs are imported');
+assert.equal(res.limitSkipped, 0);
+state = Object.fromEntries(store);
+assert.equal(state.feeds.length, 4);
+
+// ---------------------------------------------------------------- 9. read + delete semantics
+const blogArticles = state.articles.filter((a) => a.feedId === blogFeed.id);
+const starredId = blogArticles.find((a) => a.starred).id;
+const removableIds = blogArticles.filter((a) => !a.starred).map((a) => a.id);
+res = await send({ type: 'MARK_ARTICLES_READ', articleIds: removableIds.slice(0, 1) });
+assert.equal(res.changed, 1);
+state = Object.fromEntries(store);
+assert.equal(state.articles.find((a) => a.id === removableIds[0]).read, true);
+
+res = await send({ type: 'DELETE_FEED', feedId: blogFeed.id });
+assert.equal(res.deleted, true);
+state = Object.fromEntries(store);
+assert.equal(state.feeds.some((f) => f.id === blogFeed.id), false);
+assert.ok(state.articles.some((a) => a.id === starredId), 'starred articles survive unsubscribing');
+assert.equal(state.articles.some((a) => a.feedId === blogFeed.id && !a.starred), false,
+  'unstarred articles of the removed feed are gone');
+assert.equal([...store.keys()].some((k) => k.startsWith('body:') && removableIds.includes(k.slice(5))), false,
+  'orphaned bodies are pruned');
+
+// ---------------------------------------------------------------- 10. settings -> alarm
+res = await send({ type: 'UPDATE_SETTINGS', settings: { refreshInterval: 15, notifyNew: false } });
+assert.equal(res.ok, true);
+assert.equal(res.settings.refreshInterval, 15);
+assert.equal(alarms.get('lumina_rss_refresh')?.periodInMinutes, 15, 'the alarm follows the setting');
+
+res = await send({ type: 'UPDATE_SETTINGS', settings: { refreshInterval: 0 } });
+assert.equal(alarms.has('lumina_rss_refresh'), false, 'manual mode clears the alarm');
+
+// ---------------------------------------------------------------- 11. unknown message
+res = await send({ type: 'NOPE' });
+assert.equal(res.ok, false);
+assert.match(res.error, /Unknown message type/);
+
+// ---------------------------------------------------------------- 12. scheduled refresh notifies once
+await send({ type: 'UPDATE_SETTINGS', settings: { refreshInterval: 30, notifyNew: true } });
+routes.set('https://a.example/rss', feedResponse(rss('A feed', [twoItems[0], twoItems[1]])));
+routes.set('https://b.example/rss', feedResponse(rss('B feed', [{ ...twoItems[0], title: 'B item', guid: 'b1', link: 'https://b.example/1' }])));
+await new Promise((r) => setTimeout(r, 10));
+emit(listeners.alarm, { name: 'lumina_rss_refresh' });
+const notified = await waitFor(() => notifications.length > 0);
+assert.equal(notified, true, 'a background refresh with new articles raises one notification');
+assert.equal(notifications[0].id, 'lumina_new_articles', 'the notification reuses a stable id');
+assert.match(notifications[0].options.message, /\d+/);
+
+// ---------------------------------------------------------------- 13. bootstrap is idempotent
+emit(listeners.installed);
+emit(listeners.startup);
+await new Promise((r) => setTimeout(r, 20));
+state = Object.fromEntries(store);
+assert.equal(state.settings.refreshInterval, 30, 'bootstrap normalises settings without resetting them');
+
+console.log(`BACKGROUND TEST PASSED: subscribe, dedupe, HTML discovery, incremental refresh, 304 fast path, redirect id stability, failure bookkeeping, import, read/delete semantics, alarm settings and background notification (${fetchCount} fetches).`);

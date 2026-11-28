@@ -1,8 +1,9 @@
 /**
  * Strict HTML sanitizer and plain-text excerpt utility for RSS article content.
  * Defends against XSS (script/svg/iframe/event handlers, slash-separated attributes,
- * unquoted & entity-encoded javascript: URLs) and CSS UI-spoofing / dark-mode contrast breakage,
- * while operating strictly inside tag boundaries so code snippets in <pre>/<code> stay intact.
+ * unquoted & entity-encoded javascript: URLs) and CSS UI-spoofing (inline styles and
+ * `class`, which would otherwise let a feed paint the reader's own chrome), while
+ * operating strictly inside tag boundaries so code snippets in <pre>/<code> stay intact.
  */
 import { decodeXmlEntities } from './parser.js';
 
@@ -35,9 +36,16 @@ const UNSAFE_ATTR_RE = new RegExp(
   'gi'
 );
 const EVENT_ATTR_RE = /(?:^|[\s/]+)on[a-z0-9_-]+\s*=\s*(?:"[^"]*"|'[^']*'|[^\s/>]+)/gi;
+// `class` is dropped from feed markup: article HTML must not reach into the reader's own
+// class namespace (a feed could otherwise paint `.modal-backdrop` or `.toast` over the UI).
+const CLASS_ATTR_RE = /(?:^|[\s/]+)class\s*=\s*(?:"[^"]*"|'[^']*'|[^\s/>]+)/gi;
 const HTML_COMMENT_RE = /<!--[\s\S]*?-->/g;
 const STRIP_BLOCK_RE = /<(script|style|noscript|iframe|object|embed|svg|math)\b[^>]*>[\s\S]*?<\/\1>/gi;
-const START_TAG_RE = /<([a-zA-Z][a-zA-Z0-9:-]*)((?:\s|\/(?!>))[^>]*?)?(\/?)>/g;
+// Attribute values are matched with their quotes, so a legitimate `>` inside a title or a
+// URL (`<a href="…?a>b">`) no longer truncates the tag and spills the rest as text.
+// `/` is accepted as an attribute separator because browsers treat `<img/onerror=…>` as a
+// real attribute; leaving such a tag unmatched would ship the handler through untouched.
+const START_TAG_RE = /<([a-zA-Z][a-zA-Z0-9:-]*)((?:[\s/]+[^\s/>=]+(?:\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+))?)*)\s*(\/?)>/g;
 // Excerpts never need more than a few KB of markup; cap the scan on pathological bodies.
 const EXCERPT_SCAN_LIMIT = 20_000;
 
@@ -101,7 +109,10 @@ function isAllowedUrl(rawUrl, attrName) {
 function sanitizeTagAttributes(tagName, rawAttrs, baseUrl) {
   if (!rawAttrs) return '';
 
-  let attrs = rawAttrs.replace(EVENT_ATTR_RE, ' ').replace(UNSAFE_ATTR_RE, ' ');
+  let attrs = rawAttrs
+    .replace(EVENT_ATTR_RE, ' ')
+    .replace(CLASS_ATTR_RE, ' ')
+    .replace(UNSAFE_ATTR_RE, ' ');
 
   let isFragmentHref = false;
   attrs = attrs.replace(
@@ -137,17 +148,24 @@ function sanitizeTagAttributes(tagName, rawAttrs, baseUrl) {
   );
 
   const lowerTag = tagName.toLowerCase();
+  // `<img/onerror=…>` is parsed by browsers as a real attribute, so a `/` separator is
+  // accepted above; normalise it to a space so the rebuilt tag stays well-formed.
+  attrs = attrs.replace(/^[\s/]+/, ' ').replace(/\s+$/, '');
   if (lowerTag === 'a') {
     attrs = attrs
       .replace(/(?:^|[\s/]+)target\s*=\s*(?:"[^"]*"|'[^']*'|[^\s/>]+)/gi, ' ')
-      .replace(/(?:^|[\s/]+)rel\s*=\s*(?:"[^"]*"|'[^']*'|[^\s/>]+)/gi, ' ');
+      .replace(/(?:^|[\s/]+)rel\s*=\s*(?:"[^"]*"|'[^']*'|[^\s/>]+)/gi, ' ')
+      .replace(/^[\s/]+/, ' ')
+      .replace(/\s+$/, '');
     if (!isFragmentHref) {
-      attrs = `${attrs.trimEnd()} target="_blank" rel="noopener noreferrer"`;
+      attrs = `${attrs} target="_blank" rel="noopener noreferrer"`;
     }
   } else if (lowerTag === 'img') {
     attrs = attrs
       .replace(/(?:^|[\s/]+)referrerpolicy\s*=\s*(?:"[^"]*"|'[^']*'|[^\s/>]+)/gi, ' ')
-      .replace(/(?:^|[\s/]+)decoding\s*=\s*(?:"[^"]*"|'[^']*'|[^\s/>]+)/gi, ' ');
+      .replace(/(?:^|[\s/]+)decoding\s*=\s*(?:"[^"]*"|'[^']*'|[^\s/>]+)/gi, ' ')
+      .replace(/^[\s/]+/, ' ')
+      .replace(/\s+$/, '');
     const hasLoading = /(?:^|\s)loading\s*=/i.test(attrs);
     const extra = `${hasLoading ? '' : ' loading="lazy"'} decoding="async" referrerpolicy="no-referrer"`;
     attrs = `${extra}${attrs}`;

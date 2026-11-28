@@ -26,6 +26,7 @@ import {
   t,
   importResultMessage,
   describeFeedError,
+  formatFileSize,
 } from '../src/lib/i18n.js';
 import {
   BUILTIN_FILTER_RULES,
@@ -900,7 +901,11 @@ assert.match(workflowYml, /RELEASE_NOTES\.md/, 'releases must read the bilingual
 assert.match(workflowYml, /--notes-file "\$NOTES"/, 'releases must publish the rendered notes file');
 assert.match(workflowYml, /s\/<版本>\/\$\{VER\}\/g/, 'release notes must have the version substituted');
 assert.ok(!workflowYml.includes('--generate-notes'), 'release body must not be auto-generated commit notes');
-assert.match(workflowYml, /default:\s*'1\.0\.0'/, 'the workflow version input must default to 1.0.0');
+assert.match(
+  workflowYml,
+  /version:[\s\S]{0,120}?default:\s*''/,
+  'the workflow version input must default to empty so package.json is the single source of truth'
+);
 
 // 32. Global storage budget evicts only cached bodies of read, unstarred articles
 const trimArticles = [
@@ -1424,4 +1429,101 @@ await storageMod.saveSettings({ builtinRuleEdits: { builtinAd: { pattern: '/kept
 const replacedEdits = await storageMod.saveSettings({ builtinRuleEdits: {} });
 assert.deepEqual(replacedEdits.builtinRuleEdits, {}, 'the map is replaced wholesale so "restore default" can clear it');
 
-console.log('ALL TESTS PASSED: parser (item cap + type coercion), HTML discovery, strict XSS sanitizer (shared deny-lists), bounded excerpts, filter rules + ReDoS guard, reader view derivation (filter/count/change signatures), HTTP charset + byte-ceiling helpers, storage (quota recovery, articles-only writes, badge dedupe, row normalisation, tag-safe body cap, per-write body budget, global budget eviction), feed cap, refresh back-off, layout preferences, collapsed-header summary, OPML, i18n, CSS regression, localised errors, JS syntax, CSP/i18n/a11y wiring, bilingual README + Chinese release notes, settings wiring, article-width CSS, manifest contract, build validation, CI runtime, and build stamping verified.');
+// 42. Item identity: distinct for linkless items, and keyed by the feed's id salt so a
+// redirect (http -> https, www move) cannot re-key the whole back catalogue
+const linklessFeed = `<rss version="2.0"><channel><title>Linkless</title>
+<item><description>one</description></item>
+<item><description>two</description></item>
+<item><description>three</description></item>
+</channel></rss>`;
+const linkless = parseFeed(linklessFeed, 'https://linkless.example/rss');
+assert.equal(linkless.items.length, 3, 'every linkless item is kept');
+assert.equal(
+  new Set(linkless.items.map((item) => item.id)).size,
+  3,
+  'items without a guid or link must not all collapse into one article'
+);
+const tinyRss = '<rss version="2.0"><channel><title>T</title><item><guid>xyz</guid><title>X</title></item></channel></rss>';
+const saltedA = parseFeed(tinyRss, 'https://old.example/rss', 0, 'feed_identity');
+const saltedB = parseFeed(tinyRss, 'https://new.example/rss', 0, 'feed_identity');
+const unsaltedB = parseFeed(tinyRss, 'https://new.example/rss');
+assert.equal(saltedA.items[0].id, saltedB.items[0].id, 'the id salt, not the download URL, keys articles');
+assert.notEqual(unsaltedB.items[0].id, saltedA.items[0].id, 'without a salt the URL is still the fallback key');
+
+// 43. Dates: bare Unix epochs (seconds or milliseconds) are honoured instead of "now"
+const epochFeed = JSON.stringify({
+  version: 'https://jsonfeed.org/version/1.1',
+  title: 'Epoch',
+  items: [
+    { id: 's', title: 'Seconds', date_published: 1700000000 },
+    { id: 'm', title: 'Millis', date_published: 1700000000000 },
+    { id: 'garbage', title: 'Garbage', date_published: 'not a date' },
+  ],
+});
+const epochParsed = parseFeed(epochFeed, 'https://epoch.example/feed.json');
+assert.equal(epochParsed.items[0].publishedAt, 1_700_000_000_000);
+assert.equal(epochParsed.items[1].publishedAt, 1_700_000_000_000);
+assert.ok(epochParsed.items[2].publishedAt > 1_600_000_000_000, 'an unparseable date still sorts as recent');
+
+// 44. Sanitizer: quoted '>' stays inside the attribute, and slash-separated attributes are
+// still stripped (browsers parse `<img/onerror=…>` as a real handler)
+const quotedAngle = sanitizeHtml('<a href="https://shop.example/p?x=1>2">link</a>', 'https://shop.example/');
+assert.ok(quotedAngle.includes('href="https://shop.example/p?x=1&gt;2"'), 'a > inside a quoted value survives');
+assert.ok(quotedAngle.includes('>link</a>'), 'the tag is not truncated');
+assert.equal(
+  sanitizeHtml('<img/onerror="alert(1)"/src="javascript:alert(2)">', 'https://shop.example/')
+    .includes('onerror'),
+  false,
+  'slash-separated handlers are removed, not passed through'
+);
+assert.equal(
+  sanitizeHtml('<div/style="position:fixed" class="modal-backdrop">x</div>').includes('modal-backdrop'),
+  false,
+  'feed class names cannot reach the reader chrome'
+);
+assert.equal(
+  sanitizeHtml('<p>keep</p>').includes('keep'),
+  true,
+  'plain markup is untouched'
+);
+
+// 45. Display helpers: byte sizes and network-error localisation
+assert.equal(formatFileSize(0), '0 KB');
+assert.equal(formatFileSize(512), '512 B');
+assert.equal(formatFileSize(1024), '1.0 KB');
+assert.equal(formatFileSize(1536), '1.5 KB');
+assert.equal(formatFileSize(200 * 1024), '200 KB');
+assert.equal(formatFileSize(5 * 1024 * 1024), '5.0 MB');
+assert.equal(formatFileSize(3 * 1024 * 1024 * 1024), '3.0 GB');
+setLanguage('zh_CN');
+assert.equal(describeFeedError('NetworkError when attempting to fetch resource.'), MESSAGES.zh_CN.errorNetwork);
+assert.equal(describeFeedError('Network error'), MESSAGES.zh_CN.errorNetwork);
+assert.equal(describeFeedError('Load failed'), MESSAGES.zh_CN.errorNetwork);
+
+// 46. Storage readout reports what the browser says, and degrades to 0 when it cannot
+mockBytesInUse = 4096;
+assert.equal(await storageMod.getStorageUsage(), 4096);
+mockBytesInUse = 0;
+assert.equal(await storageMod.getStorageUsage(), 0);
+const savedGetBytes = globalThis.chrome.storage.local.getBytesInUse;
+delete globalThis.chrome.storage.local.getBytesInUse;
+assert.equal(await storageMod.getStorageUsage(), 0, 'a browser without getBytesInUse reports 0');
+globalThis.chrome.storage.local.getBytesInUse = savedGetBytes;
+
+// 47. Version is single-sourced: package.json drives the workflow default and the manifest
+const pkg = JSON.parse(fs.readFileSync(path.join(ROOT, 'package.json'), 'utf8'));
+assert.match(pkg.version, /^\d+\.\d+\.\d+$/, 'package.json must carry a numeric SemVer');
+for (const manifestFile of ['manifests/chromium.json', 'manifests/firefox.json']) {
+  const manifest = JSON.parse(fs.readFileSync(path.join(ROOT, manifestFile), 'utf8'));
+  assert.equal(manifest.version, pkg.version, `${manifestFile} must match package.json`);
+}
+assert.match(workflowYml, /sed[^\n]*package\.json/, 'the workflow read-falls-back to package.json');
+
+// 48. Article bodies cannot escape the reading column
+assert.match(
+  layoutCss,
+  /\.reader-body\s*\{[^}]*contain:\s*paint/,
+  'feed markup must be clipped to the reading pane'
+);
+
+console.log('ALL TESTS PASSED: parser (item cap, type coercion, stable item ids, Unix epoch dates), HTML discovery, strict XSS sanitizer (quoted ">", slash-separated attributes, class-stripping), bounded excerpts, filter rules + ReDoS guard, reader view derivation (filter/count/change signatures), HTTP charset + byte-ceiling helpers, storage (quota recovery, articles-only writes, badge dedupe, row normalisation, tag-safe body cap, per-write body budget, global budget eviction, usage readout), feed cap, refresh back-off, layout preferences, collapsed-header summary, OPML, i18n, CSS regression (reading-pane containment), localised errors, JS syntax, CSP/i18n/a11y wiring, bilingual README + Chinese release notes, settings wiring, article-width CSS, manifest contract, single-sourced version, build validation, CI runtime, and build stamping verified.');

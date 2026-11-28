@@ -70,11 +70,6 @@ export function createToast(el, durationMs = 2400) {
 }
 
 /**
- * Open (or focus) the full reader page, optionally jumping straight to one article.
- * Never throws: any tab/window API failure degrades to opening a fresh tab, because a
- * throw here would abort the popup's `window.close()` and leave the popup stuck open.
- */
-/**
  * Find an already-open reader tab.
  *
  * Listing every tab and matching `tab.url` ourselves is deliberately preferred over
@@ -92,6 +87,11 @@ async function findReaderTab(baseUrl) {
   }
 }
 
+/**
+ * Open (or focus) the full reader page, optionally jumping straight to one article.
+ * Never throws: any tab/window API failure degrades to opening a fresh tab, because a
+ * throw here would abort the popup's `window.close()` and leave the popup stuck open.
+ */
 export async function openReaderPage(articleId = '') {
   const baseUrl = extApi.runtime.getURL('reader.html');
   const url = articleId ? `${baseUrl}?article=${encodeURIComponent(articleId)}` : baseUrl;

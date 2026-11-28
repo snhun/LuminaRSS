@@ -188,6 +188,7 @@ export const MESSAGES = {
     contextInvalidated: '扩展已更新，请刷新此页面',
     clearReadOld: '清理已读旧文章',
     clearReadDone: '已清理 {count} 篇已读未收藏文章',
+    storageUsage: '{articles} 篇文章 · {feeds} 个订阅源 · 本地占用 {size}',
   },
   en: {
     appName: 'Lumina RSS',
@@ -371,6 +372,7 @@ export const MESSAGES = {
     contextInvalidated: 'The extension was updated — please refresh this page',
     clearReadOld: 'Clean up read articles',
     clearReadDone: 'Removed {count} read unstarred article(s)',
+    storageUsage: '{articles} articles · {feeds} feeds · {size} stored locally',
   },
 };
 
@@ -413,7 +415,9 @@ export function describeFeedError(error) {
   if (http) return t('errorHttp', { status: http[1] });
   if (/^timeout$/i.test(raw)) return t('errorTimeout');
   if (/^feed too large/i.test(raw)) return t('errorTooLarge');
-  if (/^failed to fetch|network ?error$/i.test(raw)) return t('errorNetwork');
+  // "Failed to fetch" (Chromium) and "NetworkError when attempting to fetch resource"
+  // (Firefox) are both network failures, not something to show verbatim.
+  if (/failed to fetch|network ?error|load failed|^fetch error$/i.test(raw)) return t('errorNetwork');
   if (/unsupported feed format|invalid json feed|empty feed content/i.test(raw)) {
     return t('errorUnsupported');
   }
@@ -488,6 +492,21 @@ export function formatRelativeTime(timestamp) {
   if (diffDay < 30) return t('daysAgo', { n: diffDay });
   const locale = currentLang === 'zh_CN' ? 'zh-CN' : 'en-US';
   return getDateFormatter(locale).format(ms);
+}
+
+/**
+ * Compact human-readable byte size for the storage readout (`812 KB`, `1.4 MB`).
+ * One decimal below 10 units keeps both "0.9 MB" and "128 MB" readable.
+ */
+export function formatFileSize(bytes) {
+  const num = Number(bytes);
+  if (!Number.isFinite(num) || num <= 0) return '0 KB';
+  if (num < 1024) return `${Math.round(num)} B`;
+  const kb = num / 1024;
+  if (kb < 1024) return `${kb < 10 ? kb.toFixed(1) : Math.round(kb)} KB`;
+  const mb = kb / 1024;
+  if (mb < 1024) return `${mb < 10 ? mb.toFixed(1) : Math.round(mb)} MB`;
+  return `${(mb / 1024).toFixed(1)} GB`;
 }
 
 export function formatFullDateTime(timestamp) {
