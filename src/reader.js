@@ -1187,6 +1187,20 @@ function syncIntervalOptions(minutes) {
   els.settingInterval.value = value;
 }
 
+/** Re-apply the persisted visual settings (used when the modal is dismissed). */
+function restoreSettingsPreview() {
+  applyContentWidth(state.settings.contentWidth);
+  applyFontSize(state.settings.fontSize);
+}
+
+/** Close a modal by id, undoing any live preview the settings modal applied. */
+function closeModal(id) {
+  const target = MODALS[id];
+  if (!target) return;
+  target.hidden = true;
+  if (id === 'settingsModal') restoreSettingsPreview();
+}
+
 function openSettingsModal() {
   els.settingLang.value = state.settings.lang;
   els.settingTheme.value = state.settings.theme;
@@ -1395,17 +1409,15 @@ const MODALS = {
 };
 
 document.querySelectorAll('[data-close]').forEach((btn) => {
-  on(btn, 'click', () => {
-    const target = MODALS[btn.dataset.close];
-    if (target) target.hidden = true;
-  });
+  on(btn, 'click', () => closeModal(btn.dataset.close));
 });
 
-[els.feedModal, els.filterModal, els.settingsModal].forEach((modal) => {
-  on(modal, 'click', (e) => {
-    if (e.target === modal) modal.hidden = true;
+[['feedModal', els.feedModal], ['filterModal', els.filterModal], ['settingsModal', els.settingsModal]]
+  .forEach(([id, modal]) => {
+    on(modal, 'click', (e) => {
+      if (e.target === modal) closeModal(id);
+    });
   });
-});
 
 on(els.searchInput, 'input', () => {
   clearTimeout(searchDebounce);
@@ -1619,6 +1631,15 @@ on(els.feedForm, 'submit', async (e) => {
   }
 });
 
+// Live preview: the reading pane updates while the user picks a value, and cancel
+// restores the saved one (closeModal → restoreSettingsPreview).
+on(els.settingContentWidth, 'change', () => {
+  applyContentWidth(els.settingContentWidth.value);
+});
+on(els.settingFontSize, 'change', () => {
+  applyFontSize(els.settingFontSize.value);
+});
+
 on(els.saveSettingsBtn, 'click', async () => {
   const nextSettings = {
     lang: els.settingLang.value,
@@ -1637,6 +1658,10 @@ on(els.saveSettingsBtn, 'click', async () => {
     setLanguage(state.settings.lang);
     els.settingsModal.hidden = true;
     renderAll(false);
+  } else {
+    // Previously silent: the modal closed on nothing and the setting looked unsaved.
+    restoreSettingsPreview();
+    showToast(t('genericError'));
   }
 });
 
@@ -1717,9 +1742,9 @@ on(document, 'keydown', (e) => {
   }
   if (!els.feedModal.hidden || !els.filterModal.hidden || !els.settingsModal.hidden) {
     if (e.key === 'Escape') {
-      els.feedModal.hidden = true;
-      els.filterModal.hidden = true;
-      els.settingsModal.hidden = true;
+      closeModal('feedModal');
+      closeModal('filterModal');
+      closeModal('settingsModal');
     }
     return;
   }

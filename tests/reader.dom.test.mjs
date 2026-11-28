@@ -215,6 +215,26 @@ assert.equal(byId('settingContentWidth').value, 'wide');
 assert.equal(byId('settingClickAction').value, 'reader');
 assertNoToast('settings round trip');
 
+// Live preview, cancel revert, and survival across a storage-driven reload
+byId('settingContentWidth').value = 'narrow';
+byId('settingContentWidth').dispatchEvent({ type: 'change' });
+await tick(5);
+assert.ok(byId('articleReader').classList.contains('width-narrow'), 'width previews immediately');
+doc.querySelector('[data-close="settingsModal"]').dispatchEvent({ type: 'click' });
+await tick(5);
+assert.ok(byId('articleReader').classList.contains('width-wide'), 'cancel restores the saved width');
+
+byId('settingsBtn').dispatchEvent({ type: 'click' });
+await tick(10);
+byId('settingContentWidth').value = 'narrow';
+byId('saveSettingsBtn').dispatchEvent({ type: 'click' });
+await tick(30);
+assert.equal(store.get('settings').contentWidth, 'narrow', 'saved width is stored');
+for (const listener of storageListeners) listener({ settings: {} }, 'local');
+await tick(200);
+assert.ok(byId('articleReader').classList.contains('width-narrow'), 'saved width survives a reload');
+assertNoToast('content width round trip');
+
 byId('filterRulesBtn').dispatchEvent({ type: 'click' });
 await tick(10);
 assert.equal(byId('filterModal').hidden, false, 'filter modal opens');

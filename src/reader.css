@@ -683,7 +683,10 @@ html, body {
 }
 
 .article-reader > * {
-  max-width: min(var(--content-max), 980px);
+  /* `width` + `max-width` is equivalent to min(percentage, cap) but relies on nothing
+     fancier than a percentage against the pane's content box. */
+  width: var(--content-max);
+  max-width: 980px;
   margin-left: auto;
   margin-right: auto;
 }
