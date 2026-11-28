@@ -28,8 +28,7 @@
   三栏宽度可**拖动分配**（双击分隔条恢复默认），第二栏的搜索与筛选默认折叠、点三角展开，
   正文宽度与字号均可调，订阅源图标可一键关闭改用统一灰色 RSS 图标，深浅色可跟随系统。
 - **顺手的手势**：订阅源图标点一下即刷新该源；右键订阅源行（或按 `Shift+F10`）弹出「刷新 / 编辑 / 删除」；
-  进入某个订阅源后，第二栏标题栏本身就是它的刷新按钮，卡片上的订阅源名字（真正的按钮，可键盘触发）
-  也能刷新那个源；右键文章标题直接开原文（设置里可关）。
+  右键文章标题直接开原文（设置里可关）。
 - **可控的本地占用**：最多 100 个订阅源、每个默认只保留 50 篇文章（设置里可调），
   设置面板显示文章数、订阅数与本机占用，可一键清理已读旧文章；
   正文缓存按「最旧且已读未收藏」优先回收，长期使用也不会无限膨胀。
@@ -87,9 +86,8 @@ It is built for subscribing: no account, no server, no recommendation feed — e
   tune article width and font size, and optionally replace feed icons with a neutral RSS glyph.
   Light / dark / follow-system themes.
 - **Quick gestures**: click a feed's icon to refresh it, right-click a subscription row (or press
-  `Shift+F10`) for refresh / edit / delete; while a feed is open, its name in the list header is
-  itself a refresh button, as is the feed label on each card (a real button, keyboard-friendly).
-  Right-click an article title to open the original (switchable in settings).
+  `Shift+F10`) for refresh / edit / delete, and right-click an article title to open the original
+  (switchable in settings).
 - **Storage you can see**: up to 100 subscriptions and 50 articles per feed by default (adjustable),
   the settings panel reports article/feed counts and the bytes stored locally, with one-click cleanup
   of read articles; cached bodies are evicted oldest-read-first, so a long-lived install cannot grow

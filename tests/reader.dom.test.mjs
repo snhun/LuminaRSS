@@ -593,35 +593,11 @@ byId('feedModal').querySelector('[data-close="feedModal"]').dispatchEvent({ type
 await tick(10);
 assert.equal(feedMenu.hidden, true, 'choosing an action closes the menu');
 
-// Clicking the feed title printed on a card refreshes that feed
-const cardFeedName = byId('articleList').querySelector('.card-feed-name[data-card-refresh]');
-assert.ok(cardFeedName, 'cards expose their feed title as a refresh control');
-assert.equal(cardFeedName.tagName, 'BUTTON', 'the feed label is a real button, not a decorated span');
-before = refreshCalls();
-cardFeedName.dispatchEvent({ type: 'click', target: cardFeedName });
-await tick(40);
-assert.ok(refreshCalls() > before, 'the card feed title refreshes its feed');
-assert.equal(byId('currentViewTitle').textContent, '全部文章', 'and does not switch the list view');
-
-// The list header names the open feed and refreshes it when clicked
-const viewRow = byId('feedTree').querySelector('[data-feed-id="f1"]');
-viewRow.dispatchEvent({ type: 'click', target: viewRow });
-await tick(30);
-assert.equal(byId('currentViewTitle').textContent, 'A 订阅源', 'the header names the open feed');
-assert.equal(byId('currentViewTitle').getAttribute('data-refresh-feed'), 'f1');
-const titleRefreshBefore = refreshCalls();
-byId('currentViewTitle').dispatchEvent({ type: 'click' });
-await tick(40);
-assert.ok(refreshCalls() > titleRefreshBefore, 'clicking the header refreshes that feed');
-
-// …and is inert in the aggregate views
-doc.querySelector('.nav-item[data-view="all"]').dispatchEvent({ type: 'click' });
-await tick(20);
-assert.equal(byId('currentViewTitle').getAttribute('data-refresh-feed'), null, 'the heading is not a control here');
-const inertBefore = refreshCalls();
-byId('currentViewTitle').dispatchEvent({ type: 'click' });
-await tick(20);
-assert.equal(refreshCalls(), inertBefore, 'clicking it in an aggregate view does nothing');
+// The card still selects on click; the feed label is plain text again (no refresh control).
+const cardFeedName = byId('articleList').querySelector('.card-feed-name');
+assert.ok(cardFeedName, 'cards show the feed name');
+assert.equal(cardFeedName.tagName, 'SPAN', 'the feed label is not an action any more');
+assert.equal(cardFeedName.getAttribute('data-card-refresh'), null);
 
 // Keyboard focus survives a sidebar rebuild (a feed title arriving from the server, say)
 const focusedRow = byId('feedTree').querySelector('[data-feed-id="f2"]');
