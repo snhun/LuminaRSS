@@ -54,6 +54,7 @@ export const DEFAULT_SETTINGS = {
   contentWidth: 'medium', // 'narrow' | 'medium' | 'wide' — article column width
   clickAction: 'popup',   // 'popup' | 'reader' — what the toolbar icon opens
   listCollapsed: true,    // second pane starts with its filter rows collapsed
+  showFavicons: true,     // false = every feed uses the neutral RSS glyph
   columnWidths: { ...DEFAULT_COLUMNS },
   refreshInterval: 30, // minutes (0 = manual)
   notifyNew: false,
@@ -87,6 +88,7 @@ export function sanitizeSettings(raw) {
     contentWidth: VALID_CONTENT_WIDTHS.has(merged.contentWidth) ? merged.contentWidth : 'medium',
     clickAction: VALID_CLICK_ACTIONS.has(merged.clickAction) ? merged.clickAction : 'popup',
     listCollapsed: merged.listCollapsed !== false,
+    showFavicons: merged.showFavicons !== false,
     columnWidths: sanitizeColumnWidths(merged.columnWidths),
     refreshInterval: Number.isFinite(interval) && interval >= 5 ? Math.round(interval) : 0,
     notifyNew: Boolean(merged.notifyNew),

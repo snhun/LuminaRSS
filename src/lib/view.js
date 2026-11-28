@@ -131,8 +131,8 @@ export function listContextKey(ui) {
 }
 
 /** Everything a feed row paints; an unchanged key means the DOM can be kept as-is. */
-export function buildFeedSignature(feeds, lang) {
-  const parts = [lang];
+export function buildFeedSignature(feeds, lang, showFavicons = true) {
+  const parts = [lang, showFavicons ? 'icons' : 'no-icons'];
   for (const feed of feeds) {
     parts.push(
       feed.id,

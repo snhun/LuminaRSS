@@ -179,6 +179,7 @@ const els = {
   settingLang: document.getElementById('settingLang'),
   settingTheme: document.getElementById('settingTheme'),
   settingFontSize: document.getElementById('settingFontSize'),
+  settingShowFavicons: document.getElementById('settingShowFavicons'),
   settingContentWidth: document.getElementById('settingContentWidth'),
   settingClickAction: document.getElementById('settingClickAction'),
   settingInterval: document.getElementById('settingInterval'),
@@ -581,6 +582,41 @@ function updateActiveNavSelection() {
   }
 }
 
+const SVG_NS = 'http://www.w3.org/2000/svg';
+
+/** Neutral grey RSS glyph, used when the user turns feed icons off. */
+function createFeedFallbackIcon() {
+  const svg = document.createElementNS(SVG_NS, 'svg');
+  svg.setAttribute('class', 'feed-favicon-fallback');
+  svg.setAttribute('viewBox', '0 0 24 24');
+  svg.setAttribute('aria-hidden', 'true');
+  svg.setAttribute('focusable', 'false');
+  const dot = document.createElementNS(SVG_NS, 'circle');
+  dot.setAttribute('cx', '6.5');
+  dot.setAttribute('cy', '17.5');
+  dot.setAttribute('r', '2.4');
+  const inner = document.createElementNS(SVG_NS, 'path');
+  inner.setAttribute('d', 'M4 10a10 10 0 0 1 10 10');
+  const outer = document.createElementNS(SVG_NS, 'path');
+  outer.setAttribute('d', 'M4.5 4a15.5 15.5 0 0 1 15.5 15.5');
+  svg.append(dot, inner, outer);
+  return svg;
+}
+
+function createFeedFavicon(feed) {
+  const img = document.createElement('img');
+  img.className = 'feed-favicon';
+  img.src = feed.icon || 'icons/icon16.png';
+  img.alt = '';
+  img.loading = 'lazy';
+  img.decoding = 'async';
+  img.referrerPolicy = 'no-referrer';
+  img.addEventListener('error', () => {
+    if (!img.src.endsWith('icons/icon16.png')) img.src = 'icons/icon16.png';
+  }, { once: true });
+  return img;
+}
+
 /**
  * One sidebar row. Kept separate so a single malformed feed cannot abort the whole
  * sidebar (which would leave the article list empty and every click erroring).
@@ -594,23 +630,15 @@ function buildFeedRow(feed, unreadCount) {
   const main = document.createElement('div');
   main.className = 'feed-main';
 
-  const img = document.createElement('img');
-  img.className = 'feed-favicon';
-  img.src = feed.icon || 'icons/icon16.png';
-  img.alt = '';
-  img.loading = 'lazy';
-  img.decoding = 'async';
-  img.referrerPolicy = 'no-referrer';
-  img.addEventListener('error', () => {
-    if (!img.src.endsWith('icons/icon16.png')) img.src = 'icons/icon16.png';
-  }, { once: true });
-
   const name = document.createElement('span');
   name.className = 'feed-name';
   name.textContent = feed.title;
   name.title = feed.url;
 
-  main.append(img, name);
+  main.append(
+    state.settings.showFavicons === false ? createFeedFallbackIcon() : createFeedFavicon(feed),
+    name
+  );
   if (feed.lastError) {
     // Consecutive failures turn the marker into a counter; three or more also escalate
     // the colour so a permanently broken feed is obvious in the sidebar.
@@ -670,7 +698,11 @@ function renderSidebar() {
   updateSidebarCounts(counts);
   updateActiveNavSelection();
 
-  const signature = buildFeedSignature(state.feeds, getLanguage());
+  const signature = buildFeedSignature(
+    state.feeds,
+    getLanguage(),
+    state.settings.showFavicons !== false
+  );
   if (signature === feedSignature) return;
   feedSignature = signature;
 
@@ -1026,6 +1058,18 @@ async function toggleArticleStar(articleId) {
   await sendMessage({ type: 'SET_ARTICLE_FLAGS', articleId, starred: art.starred });
 }
 
+// Right-clicking an article title opens the original page (the card still selects on
+// left click, and the browser menu stays available everywhere else).
+on(els.articleList, 'contextmenu', (event) => {
+  const titleEl = event.target && event.target.closest('.card-title');
+  if (!titleEl) return;
+  const card = titleEl.closest('.article-card[data-article-id]');
+  const art = card ? articleById.get(card.dataset.articleId) : null;
+  if (!art || !isSafeHttpUrl(art.link)) return;
+  event.preventDefault();
+  window.open(art.link, '_blank', 'noopener,noreferrer');
+});
+
 function reloadState() {
   if (reloadInFlight) {
     // A storage change landed mid-read: guarantee one more pass so it is not lost.
@@ -1224,6 +1268,7 @@ function openSettingsModal() {
   els.settingLang.value = state.settings.lang;
   els.settingTheme.value = state.settings.theme;
   els.settingFontSize.value = state.settings.fontSize;
+  els.settingShowFavicons.checked = state.settings.showFavicons !== false;
   els.settingContentWidth.value = state.settings.contentWidth || 'medium';
   els.settingClickAction.value = state.settings.clickAction || 'popup';
   syncIntervalOptions(state.settings.refreshInterval);
@@ -1665,6 +1710,7 @@ on(els.saveSettingsBtn, 'click', async () => {
     theme: els.settingTheme.value,
     fontSize: els.settingFontSize.value,
     contentWidth: els.settingContentWidth.value,
+    showFavicons: els.settingShowFavicons.checked,
     clickAction: els.settingClickAction.value,
     refreshInterval: Number(els.settingInterval.value) || 0,
     maxArticlesPerFeed: Math.max(20, Math.min(500, Number(els.settingMaxArticles.value) || 80)),

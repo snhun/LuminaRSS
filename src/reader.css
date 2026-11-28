@@ -90,9 +90,14 @@ html, body {
 }
 
 .app-shell.narrow-sidebar .add-feed-btn::after {
-  content: '+';
-  font-size: 18px;
-  line-height: 1;
+  /* Drawn as two bars instead of the "+" glyph, whose optical centre sits above the
+     baseline and never looks centred inside a square button. */
+  content: '';
+  width: 14px;
+  height: 14px;
+  background:
+    linear-gradient(currentColor, currentColor) center / 14px 2px no-repeat,
+    linear-gradient(currentColor, currentColor) center / 2px 14px no-repeat;
 }
 
 .sidebar-header-actions {
@@ -149,8 +154,12 @@ html, body {
 
 .nav-icon {
   width: 18px;
+  flex-shrink: 0;
   text-align: center;
   font-size: 14px;
+  line-height: 1;
+  /* Keep the glyphs monochrome like the rest of the icon set. */
+  font-variant-emoji: text;
 }
 
 .feeds-header {
@@ -210,6 +219,21 @@ html, body {
   gap: 8px;
   min-width: 0;
   flex: 1;
+}
+
+.feed-favicon-fallback {
+  width: 16px;
+  height: 16px;
+  flex-shrink: 0;
+  color: var(--text-muted);
+  fill: currentColor;
+  stroke: currentColor;
+  stroke-width: 2.2;
+  stroke-linecap: round;
+}
+
+.feed-favicon-fallback path {
+  fill: none;
 }
 
 .feed-favicon {

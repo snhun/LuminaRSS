@@ -927,6 +927,7 @@ assert.deepEqual(storageMod.sanitizeSettings({}), {
   contentWidth: 'medium',
   clickAction: 'popup',
   listCollapsed: true,
+  showFavicons: true,
   columnWidths: { sidebar: 260, list: 340 },
   refreshInterval: 30,
   notifyNew: false,

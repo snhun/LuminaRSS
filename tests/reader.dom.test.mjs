@@ -250,8 +250,41 @@ byId('searchInput').dispatchEvent({ type: 'input' });
 await tick(200);
 assertNoToast('search input');
 
-// Dragging the sidebar to (or clamping it at) 200px drops the wordmark, so the header
-// actions keep their full width on one line in English.
+// Feed icons can be turned off: every row then uses the neutral RSS glyph
+byId('settingsBtn').dispatchEvent({ type: 'click' });
+await tick(10);
+byId('settingShowFavicons').checked = false;
+byId('saveSettingsBtn').dispatchEvent({ type: 'click' });
+await tick(40);
+assert.equal(store.get('settings').showFavicons, false, 'the favicon toggle is persisted');
+assert.ok(
+  byId('feedTree').querySelectorAll('.feed-favicon-fallback').length >= 1,
+  'rows fall back to the neutral RSS glyph'
+);
+assert.equal(
+  byId('feedTree').querySelectorAll('img.feed-favicon').length,
+  0,
+  'no remote favicons are requested while the toggle is off'
+);
+assertNoToast('favicon toggle');
+byId('settingsBtn').dispatchEvent({ type: 'click' });
+await tick(10);
+byId('settingShowFavicons').checked = true;
+byId('saveSettingsBtn').dispatchEvent({ type: 'click' });
+await tick(40);
+assert.ok(byId('feedTree').querySelectorAll('img.feed-favicon').length >= 1, 'icons come back');
+
+// Right-clicking a card title opens the original link
+const opened = [];
+globalThis.window.open = (url) => { opened.push(url); return null; };
+const titleEl = byId('articleList').querySelector('.card-title');
+titleEl.dispatchEvent({ type: 'contextmenu', target: titleEl });
+assert.equal(opened.length, 1, 'context menu on a title opens the original');
+assert.match(opened[0], /^https:\/\//);
+assertNoToast('right-click original');
+
+// A narrow window clamps the sidebar to its 200px floor; the layout must keep the
+// user's stored widths untouched and switch the header into compact mode.
 globalThis.window.innerWidth = 820;
 doc.dispatchEvent({ type: 'resize' });
 await tick(30);

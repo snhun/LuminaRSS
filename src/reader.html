@@ -27,21 +27,21 @@
       <nav class="nav-section">
         <button class="nav-item active" data-view="all">
           <span class="nav-label">
-            <span class="nav-icon">📰</span>
+            <span class="nav-icon" aria-hidden="true">☰</span>
             <span data-i18n="allArticles">全部文章</span>
           </span>
           <span id="countAll" class="badge">0</span>
         </button>
         <button class="nav-item" data-view="unread">
           <span class="nav-label">
-            <span class="nav-icon">●</span>
+            <span class="nav-icon" aria-hidden="true">●</span>
             <span data-i18n="unreadArticles">未读文章</span>
           </span>
           <span id="countUnread" class="badge badge-accent">0</span>
         </button>
         <button class="nav-item" data-view="starred">
           <span class="nav-label">
-            <span class="nav-icon">★</span>
+            <span class="nav-icon" aria-hidden="true">★</span>
             <span data-i18n="starredArticles">我的收藏</span>
           </span>
           <span id="countStarred" class="badge">0</span>
@@ -324,6 +324,11 @@
         <label class="field">
           <span data-i18n="maxArticlesLabel">单个订阅源最多保留文章数</span>
           <input id="settingMaxArticles" type="number" min="20" max="500" step="10" value="80" />
+        </label>
+
+        <label class="checkbox-field">
+          <input id="settingShowFavicons" type="checkbox" />
+          <span data-i18n="showFaviconsLabel">显示订阅源图标</span>
         </label>
 
         <label class="checkbox-field">
