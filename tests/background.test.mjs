@@ -671,4 +671,43 @@ routes.set(resurrectUrl, feedResponse(rss('Resurrect', resurrectItems)));
 res = await send({ type: 'ADD_FEED', payload: { url: resurrectUrl } });
 assert.equal(res.newCount, 2, 're-subscribing starts from a clean slate');
 
-console.log(`BACKGROUND TEST PASSED: subscribe, dedupe, HTML discovery, incremental refresh, 304 fast path, redirect id stability, failure bookkeeping, import, read/delete semantics, batched read/unread, immediate retention, pinned-article survival, cleanups that stay done, hardened messages, single-fetch de-duplication, cold-start hydration, alarm settings and background notification (${fetchCount} fetches).`);
+// ---------------------------------------------------------------- 25. "new" means "stored"
+// A feed that lists items older than the age-cleanup window was counted as new and then
+// deleted before the write: the toast announced "2 new articles" while the list stayed empty
+// — exactly what a cleanup followed by a refresh looked like.
+const staleUrl = 'https://stale.example/rss';
+const staleItems = [
+  { title: 'Stale one', link: 'https://stale.example/1', guid: 'stale-1', date: daysAgo(40) },
+  { title: 'Stale two', link: 'https://stale.example/2', guid: 'stale-2', date: daysAgo(41) },
+];
+routes.set(staleUrl, feedResponse(rss('Stale', staleItems)));
+res = await send({ type: 'ADD_FEED', payload: { url: staleUrl } });
+const staleFeed = snapshot().feeds.find((f) => f.url === staleUrl);
+assert.deepEqual(titlesOf(staleFeed.id).sort(), ['Stale one', 'Stale two']);
+res = await send({ type: 'UPDATE_SETTINGS', settings: { autoPruneDays: 7 } });
+assert.deepEqual(titlesOf(staleFeed.id), [], 'the 40-day-old items are cleaned up');
+// Simulate the cleanup having left no tombstone (an older build, or a sweep that could not
+// write one): the refresh still must not announce articles it is about to delete.
+store.set('articleGraves', {});
+res = await send({ type: 'REFRESH_FEEDS', feedId: staleFeed.id });
+assert.equal(res.newCount, 0, 'items the age cleanup would delete are not "new"');
+assert.deepEqual(titlesOf(staleFeed.id), [], 'and they are not stored either');
+
+// Subscribing to a feed whose whole catalogue is older than the window reports nothing new.
+const staleOnlyUrl = 'https://stale-only.example/rss';
+routes.set(staleOnlyUrl, feedResponse(rss('Stale only', staleItems)));
+res = await send({ type: 'ADD_FEED', payload: { url: staleOnlyUrl } });
+assert.equal(res.newCount, 0, 'a catalogue older than the window is not announced as new');
+assert.deepEqual(titlesOf(snapshot().feeds.find((f) => f.url === staleOnlyUrl).id), []);
+
+// A fresh item in the same feed is still counted and stored.
+routes.set(staleUrl, feedResponse(rss('Stale', [
+  ...staleItems,
+  { title: 'Fresh one', link: 'https://stale.example/new', guid: 'stale-new', date: daysAgo(0) },
+])));
+res = await send({ type: 'REFRESH_FEEDS', feedId: staleFeed.id });
+assert.equal(res.newCount, 1, 'a genuinely new item still counts');
+assert.deepEqual(titlesOf(staleFeed.id), ['Fresh one']);
+await send({ type: 'UPDATE_SETTINGS', settings: { autoPruneDays: 0 } });
+
+console.log(`BACKGROUND TEST PASSED: subscribe, dedupe, HTML discovery, incremental refresh, 304 fast path, redirect id stability, failure bookkeeping, import, read/delete semantics, batched read/unread, immediate retention, pinned-article survival, cleanups that stay done, honest new-article counts, hardened messages, single-fetch de-duplication, cold-start hydration, alarm settings and background notification (${fetchCount} fetches).`);

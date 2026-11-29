@@ -1770,6 +1770,17 @@ assert.equal(
   refreshSummary({ ok: true, newCount: 4, errors: [], skipped: 2 }, 6),
   `${MESSAGES.zh_CN.refreshComplete.replace('{count}', '4')} · ${MESSAGES.zh_CN.refreshSkipped.replace('{n}', '2')}`
 );
+// "2 new articles" on an unchanged list has to explain itself.
+assert.equal(
+  refreshSummary({ ok: true, newCount: 2, visibleNewCount: 0, errors: [], skipped: 0 }, 1),
+  `${MESSAGES.zh_CN.refreshComplete.replace('{count}', '2')} · ${MESSAGES.zh_CN.refreshHiddenNew.replace('{n}', '2')}`,
+  'new articles that never reached the list are called out'
+);
+assert.equal(
+  refreshSummary({ ok: true, newCount: 2, visibleNewCount: 2, errors: [], skipped: 0 }, 1),
+  MESSAGES.zh_CN.refreshComplete.replace('{count}', '2'),
+  'a plain refresh adds no hint'
+);
 assert.equal(
   refreshSummary({ ok: true, newCount: 0, errors: [{ error: 'HTTP 500' }], skipped: 0 }, 1),
   MESSAGES.zh_CN.feedFetchFailed.replace('{error}', MESSAGES.zh_CN.errorHttp.replace('{status}', '500'))

@@ -329,6 +329,12 @@ async function addFeed({ url, title, folder }) {
 
     const maxPerFeed = freshState.settings.maxArticlesPerFeed || DEFAULT_MAX_ARTICLES_PER_FEED;
     const compiledRules = compileFilterRules(freshState.filterRules, freshState.settings);
+    // A subscription whose whole catalogue is older than the cleanup window would otherwise
+    // report every item as new and then lose all of them at the next cleanup.
+    const addPruneDays = Number(freshState.settings.autoPruneDays) || 0;
+    const addPruneCutoff = addPruneDays > 0
+      ? Date.now() - addPruneDays * 24 * 60 * 60 * 1000
+      : 0;
     const seenIds = new Set();
     const dedupedItems = [];
     for (const item of parsed.items) {
@@ -337,6 +343,11 @@ async function addFeed({ url, title, folder }) {
       // A tombstone means this article was deleted on purpose earlier; the feed still lists
       // it, so adding it back would silently undo that.
       if (isGraveArticle(item.id, freshState.articleGraves)) continue;
+      if (addPruneCutoff > 0
+        && Number(item.publishedAt) > 0
+        && Number(item.publishedAt) < addPruneCutoff) {
+        continue;
+      }
       dedupedItems.push(item);
     }
     dedupedItems.sort((a, b) => (b.publishedAt || 0) - (a.publishedAt || 0));
@@ -447,6 +458,11 @@ function mergeFeedResults(fetchResults, { final = true } = {}) {
     const freshArticlesByFeed = new Map();
 
     const graves = freshState.articleGraves;
+    // Same cutoff the final cleanup below uses: an item older than it can never survive this
+    // run, so it must not be stored, counted as new, or announced.
+    const pruneDays = Number(freshState.settings.autoPruneDays) || 0;
+    const pruneNow = Date.now();
+    const pruneCutoff = pruneDays > 0 ? pruneNow - pruneDays * 24 * 60 * 60 * 1000 : 0;
     for (const art of freshState.articles) {
       let list = freshArticlesByFeed.get(art.feedId);
       if (!list) {
@@ -581,8 +597,19 @@ function mergeFeedResults(fetchResults, { final = true } = {}) {
         // the cleanup and report it as a brand-new unread article.
         if (isGraveArticle(item.id, graves)) continue;
 
-        const nextExcerpt = item.excerpt || makeExcerpt(item.summary || item.content);
         const prev = existingById.get(item.id);
+        // Would the age cleanup delete this in the same run? Then it is not new, not stored,
+        // and not worth a body: counting it made the reader toast "2 new articles" while the
+        // list stayed empty (the article was re-fetched, counted, then pruned before the
+        // write). A pinned copy that is already stored is kept, exactly like the cleanup does.
+        if (pruneCutoff > 0
+          && !(prev && isPinnedArticle(prev))
+          && Number(item.publishedAt) > 0
+          && Number(item.publishedAt) < pruneCutoff) {
+          continue;
+        }
+
+        const nextExcerpt = item.excerpt || makeExcerpt(item.summary || item.content);
         if (prev) {
           const nextTitle = item.title || prev.title;
           const nextLink = item.link || prev.link;
@@ -678,11 +705,8 @@ function mergeFeedResults(fetchResults, { final = true } = {}) {
     // Age-based cleanup rides along with the last write of the run instead of paying for a
     // second full-array write of its own.
     let expiredArticles = null;
-    if (final && Number(freshState.settings.autoPruneDays) > 0) {
-      const { kept, expired } = partitionExpiredArticles(
-        finalArticles,
-        freshState.settings.autoPruneDays
-      );
+    if (final && pruneDays > 0) {
+      const { kept, expired } = partitionExpiredArticles(finalArticles, pruneDays, pruneNow);
       if (expired.length > 0) {
         expiredArticles = expired;
         finalArticles.length = 0;
@@ -775,10 +799,12 @@ async function refreshFeedsJob(targetFeedId = null, isBackground = false, option
 
   return {
     newCount: totalNew,
+    // New articles the user can actually see (not hidden, not auto-marked read): the toast
+    // uses the difference to explain "2 new" on an unchanged list.
+    visibleNewCount: notifyCount,
     errors,
     skipped: targetFeeds.length - processed,
     cooling,
-    notifyCount,
     notifyEnabled: Boolean(initialState.settings.notifyNew),
   };
 }
@@ -815,7 +841,7 @@ function refreshFeeds(targetFeedId = null, isBackground = false, options = {}) {
     // A scheduled run that lands on an in-flight manual run still owes its notification;
     // without this it silently inherited `isBackground: false` and never announced anything.
     return activeFullRefresh.then((result) => {
-      const pending = notifyNewArticles(result?.notifyCount, result?.notifyEnabled);
+      const pending = notifyNewArticles(result?.visibleNewCount, result?.notifyEnabled);
       return pending.then(() => result);
     });
   }

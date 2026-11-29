@@ -200,6 +200,7 @@ export const MESSAGES = {
     refreshPartialError: '刷新完成，新增 {count} 篇（{failed} 个源失败）',
     refreshNoNew: '已是最新，暂无新文章',
     refreshSkipped: '{n} 个订阅源本次未刷新（用时超限），下一轮会继续',
+    refreshHiddenNew: '{n} 篇被过滤规则隐藏或自动已读',
     refreshCooling: '{n} 个订阅源连续失败，已暂停自动重试（点该源右侧 ↻ 可强制刷新）',
     newArticlesNotifTitle: '流光 RSS 有新内容',
     newArticlesNotifBody: '本次刷新共获取到 {count} 篇新文章',
@@ -408,6 +409,7 @@ export const MESSAGES = {
     refreshPartialError: 'Refreshed: {count} new ({failed} feed(s) failed)',
     refreshNoNew: 'Up to date — no new articles',
     refreshSkipped: '{n} feed(s) not reached in time — they continue next round',
+    refreshHiddenNew: '{n} hidden or auto-marked read by filter rules',
     refreshCooling: '{n} feed(s) paused after repeated failures (press ↻ on the feed to retry now)',
     newArticlesNotifTitle: 'New articles in Lumina RSS',
     newArticlesNotifBody: '{count} new article(s) fetched',
@@ -499,6 +501,11 @@ export function refreshSummary(result, feedCount = 0) {
   } else {
     message = created > 0 ? t('refreshComplete', { count: created }) : t('refreshNoNew');
   }
+  // "2 new articles" on an unchanged list is confusing: say how many never reached the list.
+  const hidden = Math.max(0, created - (Number.isFinite(result.visibleNewCount)
+    ? Number(result.visibleNewCount)
+    : created));
+  if (hidden > 0) message += ` · ${t('refreshHiddenNew', { n: hidden })}`;
   if (skipped > 0) message += ` · ${t('refreshSkipped', { n: skipped })}`;
   if (Number(result.cooling) > 0) message += ` · ${t('refreshCooling', { n: result.cooling })}`;
   return message;
