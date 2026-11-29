@@ -23,6 +23,10 @@ export const FORBIDDEN_TAGS = new Set([
  */
 export const UNSAFE_ATTRIBUTES = new Set([
   'style', 'srcdoc', 'srcset', 'formaction', 'background', 'dynsrc', 'lowsrc', 'autoplay',
+  // `ping` fires an extra beacon when a link is clicked and `attributionsrc` triggers an
+  // attribution request: both leak that the reader opened the article, and neither has any
+  // business in article markup.
+  'ping', 'attributionsrc',
 ]);
 
 const TAG_ALT = [...FORBIDDEN_TAGS].join('|');
@@ -108,6 +112,67 @@ function isAllowedUrl(rawUrl, attrName) {
   return false;
 }
 
+/**
+ * Resolve one URL attribute value against the article's base URL.
+ * Shared by the attribute rewrite below and the lazy-image promotion, so both apply exactly
+ * the same rules (protocol-relative, relative, fragment).
+ */
+function resolveUrlValue(rawValue, baseUrl) {
+  const decoded = decodeXmlEntities(rawValue).trim();
+  if (decoded.startsWith('//')) return `https:${decoded}`;
+  if (baseUrl && decoded && !/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(decoded) && !decoded.startsWith('#')) {
+    try {
+      return new URL(decoded, baseUrl).href;
+    } catch (_) {
+      return decoded;
+    }
+  }
+  return decoded;
+}
+
+/** Read one attribute value out of the raw attribute string (quoted or bare). */
+function readAttribute(attrs, name) {
+  const re = new RegExp(`(?:^|[\\s/])${name}\\s*=\\s*(?:"([^"]*)"|'([^']*)'|([^\\s>]+))`, 'i');
+  const match = attrs.match(re);
+  return match ? (match[1] ?? match[2] ?? match[3] ?? '') : '';
+}
+
+// Lazy-loading themes park the real address in one of these and leave `src` empty or as a
+// 1x1 spacer, so the image never loads in a reader that drops the theme's JavaScript.
+const LAZY_SOURCE_ATTRIBUTES = ['data-src', 'data-original', 'data-lazy-src', 'data-actualsrc'];
+// A spacer/tracking pixel is tiny; a real inline image is much larger.
+const PLACEHOLDER_SRC_MAX = 200;
+
+/**
+ * Promote a lazy-loading attribute to `src` when the current source is missing or is a
+ * placeholder. Without this, every `data-src` image in an article body rendered as a broken
+ * box (the address was kept, but nothing ever copied it to `src`).
+ */
+function promoteLazyImageSource(attrs, baseUrl) {
+  const current = readAttribute(attrs, 'src');
+  const isPlaceholder = !current
+    || current === '#'
+    || (current.startsWith('data:') && current.length < PLACEHOLDER_SRC_MAX);
+  if (!isPlaceholder) return attrs;
+
+  for (const name of LAZY_SOURCE_ATTRIBUTES) {
+    const raw = readAttribute(attrs, name).trim();
+    if (!raw) continue;
+    const resolved = resolveUrlValue(raw, baseUrl);
+    // Only an absolute http(s) or data:image source is worth promoting; a bare relative path
+    // would resolve against the extension page and 404 there.
+    if (!/^https?:\/\//i.test(resolved) && !/^data:image\//i.test(resolved)) continue;
+    if (!isAllowedUrl(resolved, 'src')) continue;
+    const replacement = `src="${escapeHtml(resolved)}"`;
+    if (!current) return `${attrs} ${replacement}`;
+    return attrs.replace(
+      /(?:^|[\s/])src\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)/i,
+      ` ${replacement}`
+    );
+  }
+  return attrs;
+}
+
 function sanitizeTagAttributes(tagName, rawAttrs, baseUrl) {
   if (!rawAttrs) return '';
 
@@ -127,17 +192,7 @@ function sanitizeTagAttributes(tagName, rawAttrs, baseUrl) {
         if (attrLower === 'href') isFragmentHref = true;
         return `${prefix}${attrLower}="#"`;
       }
-      const decoded = decodeXmlEntities(rawVal).trim();
-      let resolved = decoded;
-      if (decoded.startsWith('//')) {
-        resolved = `https:${decoded}`;
-      } else if (baseUrl && decoded && !/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(decoded) && !decoded.startsWith('#')) {
-        try {
-          resolved = new URL(decoded, baseUrl).href;
-        } catch (_) {
-          resolved = decoded;
-        }
-      }
+      const resolved = resolveUrlValue(rawVal, baseUrl);
       if (!isAllowedUrl(resolved, attrLower)) {
         if (attrLower === 'href') isFragmentHref = true;
         return `${prefix}${attrLower}="#"`;
@@ -163,6 +218,7 @@ function sanitizeTagAttributes(tagName, rawAttrs, baseUrl) {
       attrs = `${attrs} target="_blank" rel="noopener noreferrer"`;
     }
   } else if (lowerTag === 'img') {
+    attrs = promoteLazyImageSource(attrs, baseUrl);
     attrs = attrs
       .replace(/(?:^|[\s/]+)referrerpolicy\s*=\s*(?:"[^"]*"|'[^']*'|[^\s/>]+)/gi, ' ')
       .replace(/(?:^|[\s/]+)decoding\s*=\s*(?:"[^"]*"|'[^']*'|[^\s/>]+)/gi, ' ')

@@ -384,7 +384,10 @@ function compilePattern(pattern) {
       // `/r/programming` used to be read as "pattern r, flags rogramming" — the unknown
       // flags were dropped and the rule became `/r/i`, hiding every title with an "r" in it.
       if (body && VALID_REGEX_FLAGS.test(rawFlags) && !hasUnsafeQuantifiers(body)) {
-        const safeFlags = rawFlags.replace(/[^iu]/g, '') || 'i';
+        // Keep the flags that change matching for a single test (`i` case, `m`/`s` line and
+        // dot handling, `u` unicode); drop the stateful ones (`g`, `y`, `d`, `v`), whose
+        // `lastIndex` would leak between articles.
+        const safeFlags = rawFlags.replace(/[^imsu]/g, '') || 'i';
         try {
           const re = new RegExp(body, safeFlags);
           return { type: 'regex', re };

@@ -165,6 +165,43 @@ export function highlightIdsFor(visible, compiledRules) {
 }
 
 /**
+ * Which card `j` / `k` should move to.
+ *
+ * The selection is not always one of the rendered cards: in the unread view the article you
+ * are reading leaves the list as soon as its read flag lands, and switching views keeps the
+ * selection. Treating that as "no selection" made `k` jump to the very last card (the oldest
+ * article, possibly pages away). Instead the neighbour is chosen by date.
+ *
+ * @param {string[]} renderedIds ids of the cards currently on screen, newest first
+ * @param {string|null} currentId
+ * @param {boolean} forward true for `j` / ArrowDown (down the list = older)
+ * @param {(id: string) => number} publishedAtOf
+ * @returns {string|null}
+ */
+export function nextArticleId(renderedIds, currentId, forward, publishedAtOf = () => 0) {
+  if (!Array.isArray(renderedIds) || renderedIds.length === 0) return null;
+  const last = renderedIds.length - 1;
+  const index = currentId ? renderedIds.indexOf(currentId) : -1;
+  if (index >= 0) return renderedIds[forward ? Math.min(last, index + 1) : Math.max(0, index - 1)];
+
+  const currentAt = Number(publishedAtOf(currentId)) || 0;
+  if (!currentId) return forward ? renderedIds[0] : renderedIds[last];
+
+  let best = null;
+  let bestAt = forward ? -Infinity : Infinity;
+  for (const id of renderedIds) {
+    const at = Number(publishedAtOf(id)) || 0;
+    const better = forward ? at < currentAt && at > bestAt : at > currentAt && at < bestAt;
+    if (better) {
+      best = id;
+      bestAt = at;
+    }
+  }
+  // Nothing older/newer on screen: stay at the edge instead of jumping across the list.
+  return best ?? renderedIds[forward ? last : 0];
+}
+
+/**
  * Everything the rendered cards paint. Any change forces a re-render; an unchanged
  * signature lets the caller skip DOM work entirely (keeping scroll and focus).
  *
@@ -177,6 +214,8 @@ export function highlightIdsFor(visible, compiledRules) {
  * @param {number} input.hiddenCount rows suppressed by filter rules
  * @param {string|null} input.selectedId currently selected article
  * @param {(feedId: string) => string} input.feedTitleOf feed title lookup
+ * @param {string} [input.rulesKey] fingerprint of the active rule set: the hidden view paints
+ *   which rule hid each card, so an edited rule has to repaint even when the counts match
  */
 export function buildListSignature({
   lang,
@@ -187,9 +226,11 @@ export function buildListSignature({
   hiddenCount,
   selectedId,
   feedTitleOf,
+  rulesKey = '',
 }) {
   const parts = [
     lang,
+    rulesKey,
     listContextKey(ui),
     String(ui.visibleLimit),
     String(total),
@@ -199,6 +240,7 @@ export function buildListSignature({
   for (const article of visible) {
     parts.push(
       article.id,
+      String(article.publishedAt || 0),
       article.read ? '1' : '0',
       article.starred ? '1' : '0',
       article.filterExempt ? '1' : '0',

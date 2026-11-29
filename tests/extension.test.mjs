@@ -90,6 +90,29 @@ assert.equal(rss.items[1].image, 'https://example.com/img/only-lazy.png');
 // Entity decoder safety (reject NUL and UTF-16 surrogates)
 assert.equal(decodeXmlEntities('&#0;&#xD800;&amp;'), '&#0;&#xD800;&');
 
+// 1b. The root element decides the format. An RSS item that merely mentions `<feed>` in its
+// body used to make the whole document parse as Atom — zero articles, empty subscription.
+const rssMentioningFeed = `<rss version="2.0"><channel><title>XML blog</title>
+  <item><title>A post about Atom</title><guid>g1</guid>
+  <description><![CDATA[<p>An Atom document starts with <feed xmlns="http://www.w3.org/2005/Atom">.</p>]]></description></item>
+</channel></rss>`;
+const mentionParsed = parseFeed(rssMentioningFeed, 'https://xml.example/rss');
+assert.equal(mentionParsed.items.length, 1, 'an RSS document stays RSS when its body mentions <feed>');
+assert.equal(mentionParsed.items[0].title, 'A post about Atom');
+assert.ok(mentionParsed.items[0].content.includes('<feed xmlns='), 'and the body is kept verbatim');
+
+// RSS 1.0 (RDF) keeps working: the root is `rdf:RDF`, the channel/item elements are plain.
+const rdfFeed = parseFeed(
+  `<?xml version="1.0"?><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
+  <channel><title>RDF feed</title><link>https://rdf.example/</link>
+  <item><title>Only item</title><link>https://rdf.example/1</link></item></channel></rdf:RDF>`,
+  'https://rdf.example/rss'
+);
+assert.equal(rdfFeed.items.length, 1);
+
+// A document that is not a feed is rejected, which is what lets the caller try feed discovery.
+assert.throws(() => parseFeed('<html><body>not a feed</body></html>', 'https://x.example/'), /Unsupported feed format/);
+
 // 2. Atom 1.0 parsing (including type="text" escaping and type="xhtml" preservation)
 const atomXml = `<?xml version="1.0" encoding="utf-8"?>
 <feed xmlns="http://www.w3.org/2005/Atom">
@@ -251,6 +274,8 @@ const memStore = new Map();
 let badgeText = '';
 let failFirstQuota = false;
 let mockBytesInUse = 0;
+// Bytes the browser would stop counting when a cached body is removed (0 = no change).
+let mockBytesPerBody = 0;
 globalThis.chrome = {
   storage: {
     local: {
@@ -275,7 +300,10 @@ globalThis.chrome = {
       },
       async remove(keys) {
         const list = Array.isArray(keys) ? keys : [keys];
-        for (const k of list) memStore.delete(k);
+        for (const k of list) {
+          if (mockBytesPerBody && k.startsWith('body:')) mockBytesInUse -= mockBytesPerBody;
+          memStore.delete(k);
+        }
       },
       async getBytesInUse() {
         return mockBytesInUse;
@@ -313,6 +341,11 @@ const savedArts = await storageMod.saveFeedsAndArticles(
   savedRules
 );
 assert.equal(savedArts.length, 2); // Old read dropped during quota recovery
+assert.equal(
+  (memStore.get('articleGraves') || {}).a3,
+  'f1',
+  'a read article dropped by quota recovery is tombstoned, so the next refresh cannot re-add it'
+);
 assert.equal(badgeText, '1'); // Only 'Normal Unread' counted; 'Sponsored Post' hidden by rule
 assert.equal(await storageMod.getArticleBody('a1'), '<p>Body 1</p>');
 assert.equal(await storageMod.getArticleBody('a3'), '');
@@ -545,6 +578,7 @@ const {
   buildListSignature,
   highlightIdsFor,
   viewFeedId,
+  nextArticleId,
   PAGE_SIZE,
 } = await import('../src/lib/view.js');
 
@@ -656,10 +690,34 @@ const sigChanges = [
   ['title', sigVariant({}, { title: 'Changed' })],
   ['excerpt', sigVariant({}, { excerpt: 'changed' })],
   ['feed title', sigVariant({}, { feedId: 'fB' })],
+  ['published date', sigVariant({}, { publishedAt: 1 })],
+  ['rule set', sigVariant({ rulesKey: '2' })],
 ];
 for (const [label, variant] of sigChanges) {
   assert.notEqual(buildListSignature(variant), baseSig, `signature must change when ${label} changes`);
 }
+
+// 19b. J/K navigation: the selection can leave the list (unread view) or another view is shown.
+const navIds = ['n1', 'n2', 'n3'];
+const navDates = { n1: 300, n2: 200, n3: 100 };
+const navAt = (id) => navDates[id] || 0;
+assert.equal(nextArticleId(navIds, 'n1', true, navAt), 'n2', 'j moves down the list');
+assert.equal(nextArticleId(navIds, 'n3', false, navAt), 'n2', 'k moves up the list');
+assert.equal(nextArticleId(navIds, null, true, navAt), 'n1', 'no selection starts at the top');
+assert.equal(nextArticleId(navIds, null, false, navAt), 'n3', 'and from the bottom backwards');
+const goneAt = (at) => (id) => (id === 'gone' ? at : navDates[id] || 0);
+assert.equal(
+  nextArticleId(navIds, 'gone', true, goneAt(250)),
+  'n2',
+  'a selection that left the list continues from its date, not the end of the list'
+);
+assert.equal(nextArticleId(navIds, 'gone', false, goneAt(250)), 'n1');
+assert.equal(
+  nextArticleId(navIds, 'gone', false, goneAt(50)),
+  'n3',
+  'nothing newer on screen: stay at the edge'
+);
+assert.equal(nextArticleId([], 'n1', true, navAt), null);
 
 const sampleFeed = { id: 'fA', title: 'Feed A', folder: 'Group', icon: 'https://a.example.com/f.ico', lastError: '' };
 assert.equal(buildFeedSignature([sampleFeed], 'zh_CN'), buildFeedSignature([{ ...sampleFeed }], 'zh_CN'));
@@ -988,26 +1046,51 @@ assert.match(
   'and it defaults to off, so a build cannot publish by accident'
 );
 
-// 32. Global storage budget evicts only cached bodies of read, unstarred articles
+// 32. Global storage budget: read bodies go first, then the oldest unread ones; pinned never.
 const trimArticles = [
   { id: 't-old', feedId: 'f9', title: 'Old read', read: true, starred: false, publishedAt: 1 },
   { id: 't-old2', feedId: 'f9', title: 'Older read', read: true, starred: false, publishedAt: 2 },
   { id: 't-star', feedId: 'f9', title: 'Starred read', read: true, starred: true, publishedAt: 3 },
+  { id: 't-kept', feedId: 'f9', title: 'Kept read', read: true, filterExempt: true, publishedAt: 3 },
   { id: 't-unread', feedId: 'f9', title: 'Unread', read: false, starred: false, publishedAt: 4 },
 ];
 for (const article of trimArticles) memStore.set(`body:${article.id}`, '<p>cached</p>');
 
+const reseedBodies = () => {
+  for (const article of trimArticles) memStore.set(`body:${article.id}`, '<p>cached</p>');
+};
 mockBytesInUse = 0;
+mockBytesPerBody = 0;
 assert.equal(await storageMod.trimBodyStorage(trimArticles), 0, 'nothing is evicted below the budget');
 
-mockBytesInUse = 300 * 1024 * 1024;
-const evicted = await storageMod.trimBodyStorage(trimArticles);
-assert.ok(evicted > 0, 'the over-budget store must shed cached bodies');
+// Just over the budget, by exactly what the read tier frees: unread and pinned bodies stay.
+mockBytesPerBody = 1000;
+mockBytesInUse = Math.floor(200 * 1024 * 1024 * 0.8) + 1000;
+const evictedReadTier = await storageMod.trimBodyStorage(trimArticles);
+assert.equal(evictedReadTier, 2, 'only the two read bodies are evicted');
 assert.equal(memStore.has('body:t-old'), false, 'oldest read body is evicted');
 assert.equal(memStore.has('body:t-old2'), false);
-assert.equal(memStore.has('body:t-star'), true, 'starred bodies are never evicted');
-assert.equal(memStore.has('body:t-unread'), true, 'unread bodies are never evicted');
+assert.equal(memStore.has('body:t-star'), true, 'starred (pinned) bodies are never evicted');
+assert.equal(memStore.has('body:t-kept'), true, 'a kept article keeps its full text too');
+assert.equal(memStore.has('body:t-unread'), true, 'the unread body survives while the read tier suffices');
+
+// Far over the budget: the unread tier follows, so a library nobody reads cannot fill the disk.
+reseedBodies();
+mockBytesPerBody = 0;
+mockBytesInUse = 300 * 1024 * 1024;
+const evictedAll = await storageMod.trimBodyStorage(trimArticles);
+assert.ok(evictedAll >= 3, 'the oldest unread bodies are evicted too');
+assert.equal(memStore.has('body:t-unread'), false);
+assert.equal(memStore.has('body:t-star'), true);
 mockBytesInUse = 0;
+
+// 32b. Housekeeping a refresh can ask for explicitly: orphan bodies go, live ones stay.
+memStore.set('body:orphan', '<p>orphan</p>');
+memStore.set('body:kept-article', '<p>keep</p>');
+const maintained = await storageMod.maintainStorage([{ id: 'kept-article', feedId: 'f9' }]);
+assert.ok(maintained.orphans >= 1, 'orphan bodies are swept');
+assert.equal(memStore.has('body:orphan'), false, 'the orphan is gone');
+assert.equal(memStore.has('body:kept-article'), true, 'a live article keeps its body');
 
 // 33. Fetch errors are localised instead of leaking English internals into the zh UI
 setLanguage('zh_CN');
@@ -1086,7 +1169,7 @@ assert.equal(storageMod.sanitizeSettings({ autoPruneDays: 45 }).autoPruneDays, 0
 assert.equal(storageMod.sanitizeSettings({ autoPruneDays: -7 }).autoPruneDays, 0);
 assert.deepEqual([...storageMod.AUTO_PRUNE_DAYS], [0, 7, 30, 90, 180, 365]);
 
-// pruneExpiredArticles keeps everything the user marked, and anything without a date
+// The age cleanup keeps everything the user marked, and anything without a date.
 const pruneNow = 1_700_000_000_000;
 const dayMs = 24 * 60 * 60 * 1000;
 const pruneCandidates = [
@@ -1097,14 +1180,14 @@ const pruneCandidates = [
   { id: 'undated', publishedAt: 0 },
   { id: 'future', publishedAt: pruneNow + 5 * dayMs },
 ];
-const pruneResult = storageMod.pruneExpiredArticles(pruneCandidates, 30, pruneNow);
-assert.equal(pruneResult.removed, 1, 'only the plain old article goes');
-assert.deepEqual(pruneResult.kept.map((a) => a.id), ['old-star', 'old-kept', 'fresh', 'undated', 'future']);
-assert.equal(storageMod.pruneExpiredArticles(pruneCandidates, 0, pruneNow).removed, 0, '0 disables the cleanup');
-assert.equal(storageMod.pruneExpiredArticles(pruneCandidates, 0, pruneNow).kept, pruneCandidates, 'and returns the array untouched');
-assert.equal(storageMod.pruneExpiredArticles(pruneCandidates, 7, pruneNow).removed, 1, 'a shorter window still drops it');
-assert.equal(storageMod.pruneExpiredArticles(pruneCandidates, 365, pruneNow).removed, 0, 'a year keeps a 40-day-old article');
-assert.equal(storageMod.pruneExpiredArticles([], 30, pruneNow).removed, 0);
+const pruneSplit = storageMod.partitionExpiredArticles(pruneCandidates, 30, pruneNow);
+assert.deepEqual(pruneSplit.expired.map((a) => a.id), ['old-read'], 'only the plain old article goes');
+assert.deepEqual(pruneSplit.kept.map((a) => a.id), ['old-star', 'old-kept', 'fresh', 'undated', 'future']);
+assert.deepEqual(storageMod.partitionExpiredArticles(pruneCandidates, 0, pruneNow).expired, [], '0 disables the cleanup');
+assert.equal(storageMod.partitionExpiredArticles(pruneCandidates, 0, pruneNow).kept, pruneCandidates, 'and leaves the array untouched');
+assert.equal(storageMod.partitionExpiredArticles(pruneCandidates, 7, pruneNow).expired.length, 1, 'a shorter window still drops it');
+assert.equal(storageMod.partitionExpiredArticles(pruneCandidates, 365, pruneNow).expired.length, 0, 'a year keeps a 40-day-old article');
+assert.equal(storageMod.partitionExpiredArticles([], 30, pruneNow).expired.length, 0);
 
 // Right-click-to-open-original is opt-out: only an explicit false turns it off.
 assert.equal(storageMod.sanitizeSettings({}).rightClickOriginal, true);
@@ -1745,6 +1828,21 @@ for (const rule of getBuiltinFilterRules({})) {
   assert.equal(compiledPack.all[0].matcher.type, 'regex', `built-in rule ${rule.id} must stay a regex`);
 }
 
+// Written flags are honoured; stateful ones are dropped so `test()` cannot leak lastIndex
+// from one article to the next.
+const multilineRule = compileFilterRules([{ id: 'ml', pattern: '/^second$/m', action: 'hide', enabled: true }]);
+assert.equal(
+  isArticleHidden({ id: 'a', feedId: 'f', title: 'first\nsecond', excerpt: '', author: '' }, multilineRule),
+  true,
+  'the m flag is honoured'
+);
+const globalRule = compileFilterRules([{ id: 'gg', pattern: '/spam/g', action: 'hide', enabled: true }]);
+const spamA = { id: 'a', feedId: 'f', title: 'spam', excerpt: '', author: '' };
+const spamB = { id: 'b', feedId: 'f', title: 'spam', excerpt: '', author: '' };
+assert.equal(isArticleHidden(spamA, globalRule), true);
+assert.equal(isArticleHidden(spamB, globalRule), true, 'a g flag cannot make the matcher stateful');
+assert.equal(isArticleHidden(spamA, globalRule), true, 'and results stay repeatable');
+
 // 46e. Retention: pinned articles (starred or "kept") never count against the per-feed limit
 // and are never dropped by it.
 const retentionArticles = [
@@ -1841,11 +1939,69 @@ const graveTable = await storageMod.addArticleGraves([
   { id: 'g2', feedId: 'f2' },
   { id: '' },
 ]);
-assert.deepEqual(graveTable, { g1: 'f1', g2: 'f2' });
-assert.deepEqual(await storageMod.getStorageState().then((st) => st.articleGraves), { g1: 'f1', g2: 'f2' }, 'tombstones are part of the state read');
+assert.equal(graveTable.g1, 'f1');
+assert.equal(graveTable.g2, 'f2');
+assert.equal(graveTable.a3, 'f1', 'the tombstone written by quota recovery is still there');
+assert.deepEqual(
+  await storageMod.getStorageState().then((st) => st.articleGraves),
+  graveTable,
+  'tombstones are part of the state read'
+);
 const afterForget = await storageMod.forgetFeedGraves('f1');
-assert.deepEqual(afterForget, { g2: 'f2' }, 'unsubscribing forgets only that feed\'s tombstones');
+assert.equal(afterForget.g2, 'f2', 'unsubscribing forgets only that feed\'s tombstones');
+assert.equal(afterForget.g1, undefined);
+assert.equal(afterForget.a3, undefined);
 assert.equal(storageMod.isGraveArticle('g2', afterForget), true);
+
+// The cap must keep the *newest* deletions: they are the ones still inside a feed's window.
+const manyRows = Array.from({ length: storageMod.MAX_ARTICLE_GRAVES + 5 }, (_v, i) => ({
+  id: `bulk-grave-${i}`,
+  feedId: 'f3',
+}));
+const cappedTable = await storageMod.addArticleGraves(manyRows);
+const cappedIds = Object.keys(cappedTable);
+assert.equal(cappedIds.length, storageMod.MAX_ARTICLE_GRAVES, 'the table stays within its cap');
+assert.equal(
+  cappedTable['bulk-grave-0'],
+  'f3',
+  'the first (newest) deletion of the batch is the one that survives'
+);
+assert.equal(cappedTable[`bulk-grave-${storageMod.MAX_ARTICLE_GRAVES + 4}`], undefined, 'the oldest is forgotten');
+
+// 46i. Article images: a lazy-loaded source is promoted to `src`, and click beacons are gone.
+const lazyBase = 'https://site.test/post/1';
+assert.ok(
+  sanitizeHtml('<img data-src="https://cdn.example/a.jpg">', lazyBase).includes('src="https://cdn.example/a.jpg"'),
+  'data-src becomes the real source'
+);
+assert.ok(
+  sanitizeHtml('<img data-original="/img/b.jpg">', lazyBase).includes('src="https://site.test/img/b.jpg"'),
+  'a relative lazy source is resolved against the article'
+);
+const placeholderImg = sanitizeHtml(
+  '<img src="data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP" data-src="https://cdn.example/c.jpg">',
+  lazyBase
+);
+assert.ok(placeholderImg.includes('src="https://cdn.example/c.jpg"'), 'a spacer is replaced by the real image');
+assert.equal(placeholderImg.includes('base64,R0lGOD'), false, 'the spacer itself is gone');
+assert.ok(
+  sanitizeHtml('<img src="https://cdn.example/real.jpg" data-src="https://cdn.example/other.jpg">', lazyBase)
+    .includes('src="https://cdn.example/real.jpg"'),
+  'a working src is never overridden'
+);
+assert.equal(
+  /(?:^|\s)src\s*=/i.test(sanitizeHtml('<img data-src="javascript:alert(1)">', lazyBase)),
+  false,
+  'a script URL is never promoted'
+);
+assert.equal(
+  /(?:^|\s)src\s*=/i.test(sanitizeHtml('<img data-src="/rel.jpg">', '')),
+  false,
+  'without a base URL a relative lazy source is left alone'
+);
+const beacon = sanitizeHtml('<a href="https://x.test/p" ping="https://t.test/p">go</a>', 'https://site.test/');
+assert.equal(beacon.includes('ping='), false, 'click beacons are stripped');
+assert.ok(beacon.includes('rel="noopener noreferrer"'), 'and the link is still safe');
 
 // 47. Version metadata: the source manifests and package.json must not drift apart. The
 // version that actually ships is the one entered when the workflow runs (default 1.0.0).
@@ -2109,4 +2265,4 @@ try {
   else delete globalThis.chrome.scripting;
 }
 
-console.log('ALL TESTS PASSED: parser (item cap, type coercion, position- and clock-independent item ids, CDATA boundaries, Unix epoch window), HTML discovery, strict XSS sanitizer (comment-split tags, glued attributes, quoted ">", slash-separated attributes, class-stripping), bounded excerpts, filter rules (ReDoS and quantified-alternation guard, /path/ fallback, deterministic ids), reader view derivation (filter/count/change signatures), HTTP charset + byte-ceiling helpers, storage (cleanup tombstones, pinned-article retention, quota recovery, flag-only writes + hydration, legacy stores, badge dedupe, row normalisation, tag-safe body cap, per-write body budget, global budget eviction, usage readout), feed cap, refresh back-off, shared refresh summary, layout preferences, collapsed-header summary, OPML (feed:// schemes, duplicate collapsing, flat round trip), i18n, CSS regression (reading-pane containment), localised errors, JS syntax, CSP/i18n/a11y wiring, bilingual README + Chinese release notes, settings wiring, article-width CSS, manifest contract, single-sourced version, build validation, CI runtime, and build stamping verified.');
+console.log('ALL TESTS PASSED: parser (root-element format detection, item cap, type coercion, position- and clock-independent item ids, CDATA boundaries, Unix epoch window), HTML discovery, strict XSS sanitizer (comment-split tags, glued attributes, lazy-image promotion, click beacons, quoted ">", slash-separated attributes, class-stripping), bounded excerpts, filter rules (ReDoS and quantified-alternation guard, /path/ fallback, deterministic ids), reader view derivation (filter/count/change signatures, J/K neighbour selection), HTTP charset + byte-ceiling helpers, storage (cleanup tombstones and their recency cap, pinned-article retention, quota recovery with tombstones, flag-only writes + hydration, legacy stores, badge dedupe, row normalisation, tag-safe body cap, per-write body budget, global budget eviction, usage readout), feed cap, refresh back-off, shared refresh summary, layout preferences, collapsed-header summary, OPML (feed:// schemes, duplicate collapsing, flat round trip), i18n, CSS regression (reading-pane containment), localised errors, JS syntax, CSP/i18n/a11y wiring, bilingual README + Chinese release notes, settings wiring, article-width CSS, manifest contract, single-sourced version, build validation, CI runtime, and build stamping verified.');

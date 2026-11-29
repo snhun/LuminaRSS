@@ -55,7 +55,8 @@
 ### 隐私与权限
 
 数据只存在本地扩展存储中，不联网上报任何使用信息；抓取订阅源时不携带 Cookie（`credentials: 'omit'`）。
-正文经过正则 + DOM 双层清洗，脚本、内联事件与危险协议一律拦截。
+正文经过正则 + DOM 双层清洗，脚本、内联事件与危险协议一律拦截；
+正文里的懒加载图片（`data-src` / `data-original`）会还原成真实地址，不再显示成破图。
 
 所需权限与用途：
 
@@ -123,7 +124,9 @@ It is built for subscribing: no account, no server, no recommendation feed — e
 ### Privacy & permissions
 
 Data lives in local extension storage only — nothing is reported anywhere. Feed fetches never send cookies (`credentials: 'omit'`),
-and article HTML passes a regex **and** a DOM sanitising pass that removes scripts, inline handlers and unsafe protocols.
+and article HTML passes a regex **and** a DOM sanitising pass that removes scripts, inline handlers and
+unsafe protocols. Lazy-loaded images (`data-src` / `data-original`) are promoted to their real source
+instead of rendering as broken boxes.
 
 | Permission | Why |
 | --- | --- |

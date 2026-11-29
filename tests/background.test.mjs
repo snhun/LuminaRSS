@@ -710,4 +710,38 @@ assert.equal(res.newCount, 1, 'a genuinely new item still counts');
 assert.deepEqual(titlesOf(staleFeed.id), ['Fresh one']);
 await send({ type: 'UPDATE_SETTINGS', settings: { autoPruneDays: 0 } });
 
-console.log(`BACKGROUND TEST PASSED: subscribe, dedupe, HTML discovery, incremental refresh, 304 fast path, redirect id stability, failure bookkeeping, import, read/delete semantics, batched read/unread, immediate retention, pinned-article survival, cleanups that stay done, honest new-article counts, hardened messages, single-fetch de-duplication, cold-start hydration, alarm settings and background notification (${fetchCount} fetches).`);
+// ---------------------------------------------------------------- 26. a merge-time cleanup tombstones too
+// An article that ages past the window *between* refreshes is removed by the merge's own
+// cleanup. That path has to write the tombstone as well: otherwise widening the window later
+// re-downloads it as a brand-new unread article.
+const agingUrl = 'https://aging.example/rss';
+const agingItems = [
+  { title: 'Still fresh', link: 'https://aging.example/1', guid: 'age-fresh', date: daysAgo(0) },
+  { title: 'Aged out', link: 'https://aging.example/2', guid: 'age-old', date: daysAgo(40) },
+];
+routes.set(agingUrl, feedResponse(rss('Aging', agingItems)));
+res = await send({ type: 'ADD_FEED', payload: { url: agingUrl } });
+const agingFeed = snapshot().feeds.find((f) => f.url === agingUrl);
+assert.deepEqual(titlesOf(agingFeed.id).sort(), ['Aged out', 'Still fresh']);
+// Turn the cleanup on without going through UPDATE_SETTINGS, so the *merge* is what prunes.
+store.set('settings', { ...store.get('settings'), autoPruneDays: 7 });
+res = await send({ type: 'REFRESH_FEEDS', feedId: agingFeed.id });
+assert.equal(res.errors.length, 0);
+assert.deepEqual(titlesOf(agingFeed.id), ['Still fresh'], 'the expired article is removed by the refresh');
+const agedRow = (store.get('articles') || []).find((a) => a.title === 'Aged out');
+assert.equal(agedRow, undefined, 'and it is really gone from the store');
+assert.equal(
+  Object.keys(store.get('articleGraves') || {}).some((id) => snapshot().articleGraves[id] === agingFeed.id),
+  true,
+  'the refresh left a tombstone for the feed'
+);
+// Widening the window must not resurrect it.
+store.set('settings', { ...store.get('settings'), autoPruneDays: 0 });
+res = await send({ type: 'REFRESH_FEEDS', feedId: agingFeed.id });
+assert.deepEqual(
+  titlesOf(agingFeed.id),
+  ['Still fresh'],
+  'turning the cleanup off does not bring back an article the cleanup deleted'
+);
+
+console.log(`BACKGROUND TEST PASSED: subscribe, dedupe, HTML discovery, incremental refresh, 304 fast path, redirect id stability, failure bookkeeping, import, read/delete semantics, batched read/unread, immediate retention, pinned-article survival, cleanups that stay done, honest new-article counts, merge-time cleanup tombstones, hardened messages, single-fetch de-duplication, cold-start hydration, alarm settings and background notification (${fetchCount} fetches).`);

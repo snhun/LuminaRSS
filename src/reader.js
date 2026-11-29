@@ -40,6 +40,7 @@ import {
   buildListSignature,
   highlightIdsFor,
   describeActiveFilters,
+  nextArticleId,
 } from './lib/view.js';
 import {
   setLanguage,
@@ -293,16 +294,42 @@ let resizing = false;
 // feedId -> { row, right, badge } so badge/selection updates never re-query the sidebar.
 const feedRowEls = new Map();
 
+/**
+ * Fingerprint of the *rule set* the list is painted with: the hidden view names the rule that
+ * hid each card, so an edit that does not change any count still has to repaint. Bumped only
+ * when the rules actually differ, so unrelated storage changes keep the signature fast path.
+ */
+let rulesGeneration = 0;
+let rulesFingerprint = '';
+
+function rulesSignature(compiled) {
+  return compiled.all
+    .map((rule) => `${rule.id}:${rule.action}:${rule.field}:${rule.feedId}:${rule.pattern}`)
+    .join('\u0001');
+}
+
 function rebuildIndexes() {
   feedById = new Map(state.feeds.map((f) => [f.id, f]));
   articleById = new Map(state.articles.map((a) => [a.id, a]));
-  compiledRules = compileFilterRules(state.filterRules, state.settings);
+  const nextRules = compileFilterRules(state.filterRules, state.settings);
+  const nextFingerprint = rulesSignature(nextRules);
+  if (nextFingerprint !== rulesFingerprint) {
+    rulesFingerprint = nextFingerprint;
+    rulesGeneration += 1;
+  }
+  compiledRules = nextRules;
   if (ui.view.startsWith('feed:') && !feedById.has(ui.view.slice(5))) {
     ui.view = 'all';
   }
   if (ui.selectedArticleId) {
     const sel = articleById.get(ui.selectedArticleId);
-    if (!sel || isArticleHidden(sel, compiledRules)) {
+    // "Not in the current view" and "hidden" are two different things: everything listed in
+    // the 被过滤 view is hidden by definition, so that guard must not apply there or reading a
+    // filtered article closed the pane as soon as its read flag was written.
+    const listedHere = sel
+      ? (ui.view === 'hidden' ? isArticleHidden(sel, compiledRules) : !isArticleHidden(sel, compiledRules))
+      : false;
+    if (!sel || !listedHere) {
       ui.selectedArticleId = null;
       ui.renderedArticleId = null;
     }
@@ -461,25 +488,36 @@ function setupResizers() {
     on(handle, 'pointerup', stopDrag);
     on(handle, 'pointercancel', stopDrag);
 
+    // Pending keyboard width: repeats must build on the value that is on screen, not on the
+    // last *persisted* one (which lags by the debounce), or holding an arrow key moved the
+    // divider exactly one step.
+    let keyWidths = null;
+    let keyTimer = null;
+
     on(handle, 'dblclick', () => {
+      clearTimeout(keyTimer);
+      keyWidths = null;
       persistColumnWidths({ ...DEFAULT_COLUMNS });
     });
 
-    let keyTimer = null;
     on(handle, 'keydown', (event) => {
       if (event.key !== 'ArrowLeft' && event.key !== 'ArrowRight') return;
       event.preventDefault();
       const step = event.shiftKey ? 40 : 16;
-      const next = sanitizeColumnWidths(state.settings.columnWidths);
+      const next = { ...(keyWidths || sanitizeColumnWidths(state.settings.columnWidths)) };
       next[key] = clampNumber(
         next[key] + (event.key === 'ArrowRight' ? step : -step),
         COLUMN_LIMITS[key].min,
         COLUMN_LIMITS[key].max
       );
       // Apply instantly, persist once the key repeat settles.
+      keyWidths = next;
       applyColumnWidths(next);
       clearTimeout(keyTimer);
-      keyTimer = setTimeout(() => persistColumnWidths(next), 400);
+      keyTimer = setTimeout(() => {
+        keyWidths = null;
+        persistColumnWidths(next);
+      }, 400);
     });
   }
 }
@@ -932,6 +970,7 @@ function renderArticleList() {
     hiddenCount,
     selectedId: ui.selectedArticleId,
     feedTitleOf: (feedId) => feedById.get(feedId)?.title || '',
+    rulesKey: String(rulesGeneration),
   });
   if (signature === listSignature) return;
   listSignature = signature;
@@ -1044,6 +1083,9 @@ async function renderReaderPane(forceBodyRefresh = false) {
   syncDocumentTitle();
 
   if (forceBodyRefresh || ui.renderedArticleId !== art.id) {
+    // A background refresh that re-wrote this article's body must not throw the reader back
+    // to the first line: only a *different* article starts at the top.
+    const sameArticle = ui.renderedArticleId === art.id;
     ui.renderedArticleId = art.id;
     const token = ++renderBodyToken;
     let rawBody = '';
@@ -1058,7 +1100,7 @@ async function renderReaderPane(forceBodyRefresh = false) {
     const baseUrl = hasSafeLink ? art.link : (feed?.siteUrl || '');
     const safeHtml = sanitizeHtml(rawBody, baseUrl);
     mountSafeArticleHtml(els.readerBody, safeHtml, art.excerpt || '');
-    els.articleReader.scrollTop = 0;
+    if (!sameArticle) els.articleReader.scrollTop = 0;
   }
 }
 
@@ -1222,6 +1264,10 @@ function reloadState() {
 async function reloadSettingsOnly() {
   state.settings = await getSettings();
   setLanguage(state.settings.lang);
+  // Settings decide which filter rules are active (the built-in pack, per-rule switches and
+  // edits), so the compiled set has to be rebuilt here — otherwise switching the pack off in
+  // the settings panel left every article it hid exactly where it was.
+  rebuildIndexes();
   renderAll(false);
 }
 
@@ -1781,7 +1827,12 @@ async function copyFeedUrl(feedId) {
 
 function editFeedFromReader(feedId) {
   const feed = feedById.get(feedId);
-  if (feed) openFeedModal(feed);
+  if (!feed) return;
+  // The menu button that had focus is hidden by `closeFeedMenu()`, so `openFeedModal` would
+  // remember `<body>` as the return target. Hand it the row instead.
+  const row = feedRowEls.get(feedId)?.row || null;
+  openFeedModal(feed);
+  if (row) modalReturnFocus = row;
 }
 
 function openFeedView(feedId) {
@@ -2184,11 +2235,52 @@ document.querySelectorAll('[data-close]').forEach((btn) => {
   on(btn, 'click', () => closeModal(btn.dataset.close));
 });
 
+const FOCUSABLE_SELECTOR = 'button, [href], input, select, textarea, [tabindex]';
+
+/** Controls a Tab press can reach inside `root`, in document order. */
+function focusableItems(root) {
+  return Array.from(root.querySelectorAll(FOCUSABLE_SELECTOR)).filter((el) => {
+    if (el.disabled || el.hidden) return false;
+    if (el.getAttribute('tabindex') === '-1') return false;
+    if ((el.getAttribute('type') || '').toLowerCase() === 'hidden') return false;
+    return !el.closest('[hidden]');
+  });
+}
+
+/**
+ * Keep Tab inside an open dialog. Without this the tab order walks out into the page behind
+ * the backdrop, where a feed row or a resizer still reacts to Enter and arrow keys — the user
+ * then closes the dialog onto a different list than the one they were looking at.
+ */
+function trapTabKey(modal, event) {
+  if (event.key !== 'Tab') return;
+  const items = focusableItems(modal);
+  if (items.length === 0) return;
+  const first = items[0];
+  const last = items[items.length - 1];
+  if (event.shiftKey && document.activeElement === first) {
+    event.preventDefault();
+    last.focus();
+  } else if (!event.shiftKey && document.activeElement === last) {
+    event.preventDefault();
+    first.focus();
+  }
+}
+
 [['feedModal', els.feedModal], ['filterModal', els.filterModal], ['settingsModal', els.settingsModal]]
   .forEach(([id, modal]) => {
-    on(modal, 'click', (e) => {
-      if (e.target === modal) closeModal(id);
+    // Only a press that both starts and ends on the backdrop closes the dialog: dragging a
+    // text selection out of an input and releasing outside used to discard the whole form.
+    let pressedBackdrop = false;
+    on(modal, 'pointerdown', (e) => {
+      pressedBackdrop = e.target === modal;
     });
+    on(modal, 'click', (e) => {
+      const wasBackdrop = pressedBackdrop;
+      pressedBackdrop = false;
+      if (e.target === modal && wasBackdrop) closeModal(id);
+    });
+    on(modal, 'keydown', (e) => trapTabKey(modal, e));
   });
 
 on(els.searchInput, 'input', () => {
@@ -2433,6 +2525,7 @@ on(els.saveSettingsBtn, 'click', async () => {
   if (res?.ok) {
     state.settings = res.settings;
     setLanguage(state.settings.lang);
+    rebuildIndexes();
     hideModal('settingsModal');
     // Turning the cleanup on, or lowering the retention limit, can remove articles right
     // away: reload instead of repainting the stale list.
@@ -2569,13 +2662,12 @@ on(document, 'keydown', (e) => {
     if (renderedIds.length === 0) return;
     e.preventDefault();
     const forward = key === 'j' || key === 'ArrowDown';
-    const idx = ui.selectedArticleId ? renderedIds.indexOf(ui.selectedArticleId) : -1;
-    let targetIdx;
-    if (idx < 0) targetIdx = forward ? 0 : renderedIds.length - 1;
-    else targetIdx = forward
-      ? Math.min(renderedIds.length - 1, idx + 1)
-      : Math.max(0, idx - 1);
-    const targetId = renderedIds[targetIdx];
+    const targetId = nextArticleId(
+      renderedIds,
+      ui.selectedArticleId,
+      forward,
+      (id) => articleById.get(id)?.publishedAt || 0
+    );
     if (targetId && targetId !== ui.selectedArticleId) selectArticle(targetId).catch(() => {});
   } else if (key === 'm' && ui.selectedArticleId) {
     toggleArticleRead(ui.selectedArticleId).catch(() => {});

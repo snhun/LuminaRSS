@@ -105,9 +105,12 @@ const detectedBtn = detectedRows[0].querySelector('button');
 assert.equal(detectedBtn.textContent, '订阅');
 detectedBtn.dispatchEvent({ type: 'click', target: detectedBtn });
 await tick(20);
-assert.ok(
-  sent.some((m) => m.type === 'ADD_FEED' && m.payload?.url === 'https://blog.test/feed.xml'),
-  'the detected feed is subscribed with one click'
+const detectedAdd = sent.find((m) => m.type === 'ADD_FEED' && m.payload?.url === 'https://blog.test/feed.xml');
+assert.ok(detectedAdd, 'the detected feed is subscribed with one click');
+assert.equal(
+  detectedAdd.payload.title,
+  '',
+  'the page title is not pinned as a custom feed name (the feed keeps its own title)'
 );
 expectNoError('subscribe from detected feed');
 for (const id of ['themeToggleBtn', 'refreshBtn']) {

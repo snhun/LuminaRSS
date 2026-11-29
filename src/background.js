@@ -35,6 +35,7 @@ import {
   getStorageState,
   getArticlesOnly,
   getSettings,
+  maintainStorage,
   saveSettings,
   saveFilterRules,
   saveFeedsOnly,
@@ -64,7 +65,9 @@ const MAX_REFRESH_BODY_CHARS = 8_000_000;
 // A refresh fetches and merges in slices of this size, so peak memory stays proportional to
 // one slice instead of to the whole subscription list.
 const REFRESH_BATCH_FEEDS = 50;
-const REFRESH_BATCH_BYTES = 32 * 1024 * 1024;
+// Measured in characters (`String.length`), the unit the parser already holds; UTF-16
+// strings cost about two bytes per character, so this bounds the text a slice keeps.
+const REFRESH_BATCH_CHARS = 32 * 1024 * 1024;
 // MV3 workers are stopped after ~30s without extension-API activity; a long refresh must
 // keep touching the runtime so a long run can finish instead of dying half-way.
 const KEEPALIVE_INTERVAL_MS = 20_000;
@@ -412,7 +415,7 @@ function runRefreshFeeds(targetFeedId = null, isBackground = false, options = {}
 /**
  * Fetch one bounded slice of the queue.
  *
- * The slice ends when it holds `REFRESH_BATCH_FEEDS` feeds or `REFRESH_BATCH_BYTES` of feed
+ * The slice ends when it holds `REFRESH_BATCH_FEEDS` feeds or `REFRESH_BATCH_CHARS` of feed
  * text, so the parsed payload (and the bodies kept for the merge) never grows with the size
  * of the whole subscription list.
  */
@@ -425,7 +428,7 @@ async function fetchFeedBatch(feeds, start, { deadline, bodyLimit, articleCountB
     while (cursor < feeds.length) {
       if (results.size > 0 && Date.now() > deadline) break;
       if (results.size >= REFRESH_BATCH_FEEDS) break;
-      if (bytes >= REFRESH_BATCH_BYTES) break;
+      if (bytes >= REFRESH_BATCH_CHARS) break;
       const feed = feeds[cursor++];
       const hasExisting = !force && (articleCountByFeed.get(feed.id) || 0) > 0;
       try {
@@ -598,12 +601,16 @@ function mergeFeedResults(fetchResults, { final = true } = {}) {
         if (isGraveArticle(item.id, graves)) continue;
 
         const prev = existingById.get(item.id);
-        // Would the age cleanup delete this in the same run? Then it is not new, not stored,
-        // and not worth a body: counting it made the reader toast "2 new articles" while the
-        // list stayed empty (the article was re-fetched, counted, then pruned before the
-        // write). A pinned copy that is already stored is kept, exactly like the cleanup does.
+        // A *never stored* item that the age cleanup would delete in this same run is not
+        // worth a write, and must not be counted: it produced a "2 new articles" toast while
+        // the list stayed empty (fetched, counted, then pruned before the write).
+        //
+        // A *stored* one has to go through the normal path even when it is expired: the final
+        // cleanup removes it, and that is also the only place that writes its tombstone.
+        // Dropping it here would delete the article silently — and the next refresh, or a
+        // wider cleanup window, would bring it back as brand new.
         if (pruneCutoff > 0
-          && !(prev && isPinnedArticle(prev))
+          && !prev
           && Number(item.publishedAt) > 0
           && Number(item.publishedAt) < pruneCutoff) {
           continue;
@@ -790,7 +797,13 @@ async function refreshFeedsJob(targetFeedId = null, isBackground = false, option
   // batch of a run that the time budget cut short: the badge (and the deferred orphan sweep)
   // has to be recomputed here or it would keep a stale count.
   if (deferredMaintenance) {
-    await updateUnreadBadge().catch(() => {});
+    try {
+      const { articles } = await getArticlesOnly();
+      await maintainStorage(articles);
+      await updateUnreadBadge(articles);
+    } catch (_) {
+      // Housekeeping is best-effort; the next run tries again.
+    }
   }
 
   if (isBackground) {
@@ -1106,27 +1119,51 @@ function applyBuiltinRulesToExisting(settings) {
   });
 }
 
+/**
+ * Repair settings or filter rules written by an older or corrupted version.
+ *
+ * Runs inside the mutation queue and re-reads the stored value there: writing the snapshot
+ * taken when the worker started would clobber a change that landed in between (the UI had
+ * already been told `ok: true`).
+ */
+function repairStoredSettings() {
+  return enqueueStateMutation(async () => {
+    const data = await extApi.storage.local.get('settings');
+    const settings = sanitizeSettings(data.settings);
+    if (JSON.stringify(settings) === JSON.stringify(data.settings)) return settings;
+    return saveSettings({});
+  });
+}
+
+function repairStoredFilterRules() {
+  return enqueueStateMutation(async () => {
+    const data = await extApi.storage.local.get('filterRules');
+    const rules = sanitizeFilterRules(data.filterRules);
+    if (JSON.stringify(rules) === JSON.stringify(data.filterRules)) return rules;
+    return saveFilterRules(rules);
+  });
+}
+
 async function initBackground() {
   try {
-    const raw = await extApi.storage.local.get(['settings', 'articles', 'filterRules']);
-    // Normalise once at boot so every later read (UI, alarms, badge) sees valid shapes.
-    const settings = sanitizeSettings(raw.settings);
-    if (JSON.stringify(settings) !== JSON.stringify(raw.settings)) {
-      await extApi.storage.local.set({ settings });
-    }
-    const filterRules = sanitizeFilterRules(raw.filterRules);
-    if (JSON.stringify(filterRules) !== JSON.stringify(raw.filterRules)) {
-      await extApi.storage.local.set({ filterRules });
-    }
+    const [settings, filterRules] = await Promise.all([
+      repairStoredSettings(),
+      repairStoredFilterRules(),
+    ]);
     await configureAlarm(settings.refreshInterval);
     await applyClickAction(settings.clickAction);
-    // Read the articles back *through* the flags table: stored rows no longer carry
-    // `read`/`starred`, so the raw rows would mark every article unread (a badge showing the
-    // total count) and leave nothing evictable for the body sweep below.
-    const { articles } = await getArticlesOnly();
-    // Sweep oversized body caches left behind by earlier versions or long-lived installs.
-    await trimBodyStorage(articles);
-    await updateUnreadBadge(articles, filterRules);
+    // Body sweep and badge run in the mutation queue against a fresh read: a startup alarm
+    // refresh can be merging into the store at the same time, and a snapshot taken before it
+    // would sweep bodies the merge just wrote and paint a pre-refresh count.
+    await enqueueStateMutation(async () => {
+      // Read the articles back *through* the flags table: stored rows no longer carry
+      // `read`/`starred`, so the raw rows would mark every article unread (a badge showing
+      // the total count) and leave nothing evictable for the body sweep.
+      const { articles } = await getArticlesOnly();
+      // Sweep oversized body caches left behind by earlier versions or long-lived installs.
+      await trimBodyStorage(articles);
+      await updateUnreadBadge(articles, filterRules);
+    });
     if (settings.autoPruneDays > 0) {
       await pruneArticlesNow(settings.autoPruneDays).catch(() => {});
     }

@@ -42,26 +42,15 @@ const VALID_CONTENT_WIDTHS = new Set(['narrow', 'medium', 'wide']);
 export const AUTO_PRUNE_DAYS = Object.freeze([0, 7, 30, 90, 180, 365]);
 
 /**
- * Articles eligible for the age-based cleanup.
+ * Split the stored articles into "still valid" and "expired" for the age-based cleanup.
  *
- * Starred and "kept" (filter-exempt) articles are never removed — both are an explicit
- * "I want this one". An article with no usable timestamp (0) is also kept: there is no
- * evidence that it is old, and deleting it would be irreversible.
+ * Starred and "kept" (filter-exempt) articles never expire — both are an explicit "I want
+ * this one". An article with no usable timestamp (0) is kept too: there is no evidence that
+ * it is old, and deleting it would be irreversible.
  *
- * @param {Array<object>} articles
- * @param {number} days 0 disables the cleanup
- * @param {number} [now]
- * @returns {{kept: Array<object>, removed: number}}
- */
-export function pruneExpiredArticles(articles, days, now = Date.now()) {
-  const { kept, expired } = partitionExpiredArticles(articles, days, now);
-  if (expired.length === 0) return { kept: articles, removed: 0 };
-  return { kept, removed: expired.length };
-}
-
-/**
- * The same split, but with the expired rows themselves: a cleanup has to remember *which*
- * articles it dropped (see `addArticleGraves`), not just how many.
+ * The expired rows themselves are returned, not just a count: a cleanup has to remember
+ * *which* articles it dropped (see `addArticleGraves`), or the next refresh downloads them
+ * again.
  *
  * @param {Array<object>} articles
  * @param {number} days 0 disables the cleanup
@@ -95,21 +84,29 @@ export function partitionExpiredArticles(articles, days, now = Date.now()) {
  * Bounded by insertion order (= deletion order): once the newest `MAX_ARTICLE_GRAVES` are
  * kept, the oldest tombstones are forgotten. The only consequence is that an item which is
  * still inside its feed's window after thousands of later deletions can come back once.
+ *
+ * The cap covers a full library at its largest allowed size (`MAX_FEEDS` × the 200-article
+ * retention ceiling): a single "clean up read articles" can legitimately delete that many,
+ * and keeping only the first 6000 of them would resurrect the newest — i.e. exactly the ones
+ * still in the feed window.
  */
-export const MAX_ARTICLE_GRAVES = 6000;
+export const MAX_ARTICLE_GRAVES = 20000;
 const GRAVE_UNSAFE_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
 
 /** Validate a stored tombstone map; anything unrecognisable is dropped. */
 export function sanitizeArticleGraves(raw) {
-  const out = {};
-  if (!raw || typeof raw !== 'object') return out;
-  let count = 0;
+  if (!raw || typeof raw !== 'object') return {};
+  const entries = [];
   for (const [id, feedId] of Object.entries(raw)) {
-    if (count >= MAX_ARTICLE_GRAVES) break;
     if (!isNonEmptyString(id) || GRAVE_UNSAFE_KEYS.has(id)) continue;
-    out[id] = typeof feedId === 'string' ? feedId : '';
-    count += 1;
+    entries.push([id, typeof feedId === 'string' ? feedId : '']);
   }
+  // Insertion order is deletion order: if a store somehow exceeds the cap, keep the newest.
+  const kept = entries.length > MAX_ARTICLE_GRAVES
+    ? entries.slice(entries.length - MAX_ARTICLE_GRAVES)
+    : entries;
+  const out = {};
+  for (const [id, feedId] of kept) out[id] = feedId;
   return out;
 }
 
@@ -140,7 +137,10 @@ export function addArticleGraves(articles) {
   return enqueueStorageWrite(async () => {
     const data = await extApi.storage.local.get('articleGraves');
     const graves = sanitizeArticleGraves(data.articleGraves);
-    for (const [id, feedId] of rows) {
+    // Oldest first, so that after the cap the *newest* deletions are the ones remembered —
+    // they are the articles most likely to still be inside their feed's window. (Callers
+    // hand us newest-first arrays, which is the order the store keeps.)
+    for (const [id, feedId] of [...rows].reverse()) {
       // Re-inserting moves the id to the end, so the map stays ordered by recency.
       delete graves[id];
       graves[id] = feedId;
@@ -636,6 +636,29 @@ function buildPayload(
 }
 
 /**
+ * Best-effort tombstones for rows a quota-recovery stage had to drop.
+ *
+ * Called from inside a queued write, so it talks to storage directly — enqueuing another job
+ * there would wait for the job that is running it. Failures are swallowed: the store is
+ * already under pressure, and the worst case is that those articles come back next refresh.
+ */
+async function graveDroppedRows(rows) {
+  if (!Array.isArray(rows) || rows.length === 0) return;
+  try {
+    const data = await extApi.storage.local.get('articleGraves');
+    const graves = sanitizeArticleGraves(data.articleGraves);
+    for (const row of [...rows].reverse()) {
+      if (!row || !isNonEmptyString(row.id)) continue;
+      delete graves[row.id];
+      graves[row.id] = isNonEmptyString(row.feedId) ? row.feedId : '';
+    }
+    await extApi.storage.local.set({ articleGraves: capArticleGraves(graves) });
+  } catch (_) {
+    // Out of quota again — nothing more can be done from here.
+  }
+}
+
+/**
  * Persist feeds, article metadata, and optional newly fetched body entries (`{ [articleId]: html }`).
  * Serialized and automatically recovers from QuotaExceededError in progressive stages.
  */
@@ -680,6 +703,13 @@ export function saveFeedsAndArticles(
         await pruneOrphanBodies(savedArticles);
         await extApi.storage.local.set(buildPayload(feeds, savedArticles, null));
       }
+    }
+
+    // Whatever a recovery stage had to drop is gone as far as the user is concerned; without
+    // a tombstone the next refresh would re-download it as a brand-new unread article.
+    if (savedArticles !== articles) {
+      const keptIds = new Set(savedArticles.map((a) => a.id));
+      await graveDroppedRows(articles.filter((a) => a && !keptIds.has(a.id)));
     }
 
     if (deferMaintenance) return savedArticles;
@@ -741,17 +771,28 @@ export async function trimBodyStorage(articles) {
   if (!area || typeof area.getBytesInUse !== 'function' || !Array.isArray(articles) || articles.length === 0) {
     return 0;
   }
-  const evictable = articles
-    .filter((a) => a.read && !a.starred)
-    .sort((a, b) => (a.publishedAt || 0) - (b.publishedAt || 0));
-  if (evictable.length === 0) return 0;
+  // Read articles first (cheapest to lose), then the oldest unread ones: a library nobody
+  // reads must not be able to fill the disk either. Pinned articles are never touched — their
+  // full text is exactly what the user asked to keep, and an unchanged item is never fetched
+  // again, so an evicted body would be gone for good.
+  //
+  // Batches never cross the tier boundary, so the unread bodies are only reached once the
+  // read ones are gone.
+  const byAge = (a, b) => (a.publishedAt || 0) - (b.publishedAt || 0);
+  const batches = [];
+  for (const tier of [
+    articles.filter((a) => a.read && !isPinnedArticle(a)).sort(byAge),
+    articles.filter((a) => !a.read && !isPinnedArticle(a)).sort(byAge),
+  ]) {
+    const size = Math.max(50, Math.ceil(tier.length / 10));
+    for (let i = 0; i < tier.length; i += size) batches.push(tier.slice(i, i + size));
+  }
+  if (batches.length === 0) return 0;
 
   const target = Math.floor(STORAGE_BUDGET_BYTES * STORAGE_TARGET_RATIO);
-  const batchSize = Math.max(50, Math.ceil(evictable.length / 10));
   let removed = 0;
-  let cursor = 0;
 
-  for (let pass = 0; pass < TRIM_MAX_PASSES; pass += 1) {
+  for (let pass = 0; pass < TRIM_MAX_PASSES && batches.length > 0; pass += 1) {
     let used = 0;
     try {
       used = await area.getBytesInUse(null);
@@ -759,17 +800,41 @@ export async function trimBodyStorage(articles) {
       return removed;
     }
     if (!Number.isFinite(used) || used <= target) return removed;
-    if (cursor >= evictable.length) return removed;
-    const keys = evictable.slice(cursor, cursor + batchSize).map((a) => bodyKey(a.id));
-    cursor += batchSize;
+    const batch = batches.shift();
     try {
-      await extApi.storage.local.remove(keys);
-      removed += keys.length;
+      await extApi.storage.local.remove(batch.map((a) => bodyKey(a.id)));
+      removed += batch.length;
     } catch (_) {
       return removed;
     }
   }
   return removed;
+}
+
+/**
+ * Housekeeping a normal save performs for its own payload: drop body entries whose article is
+ * gone, then enforce the global storage budget.
+ *
+ * Exposed so a refresh that never reached its final batch (time budget exhausted, or a tail
+ * of 304s that wrote no articles) can still pay for it once, instead of leaving orphans and
+ * an unbounded cache behind.
+ *
+ * @param {Array<object>} articles current article metadata
+ * @returns {Promise<{orphans: number, evicted: number}>}
+ */
+export function maintainStorage(articles) {
+  const list = Array.isArray(articles) ? articles : [];
+  return enqueueStorageWrite(async () => {
+    let orphans = 0;
+    let evicted = 0;
+    try {
+      orphans = await pruneOrphanBodies(list);
+      evicted = await trimBodyStorage(list);
+    } catch (_) {
+      // Housekeeping must never break the caller.
+    }
+    return { orphans, evicted };
+  });
 }
 
 /**

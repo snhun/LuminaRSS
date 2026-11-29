@@ -283,6 +283,26 @@ await tick(10);
 assert.equal(byId('filterModal').hidden, true, 'Esc closes the rules dialog from its input');
 assertNoToast('escape closes dialogs');
 
+// Tab stays inside an open dialog instead of walking into the page behind the backdrop.
+byId('settingsBtn').dispatchEvent({ type: 'click' });
+await tick(10);
+const settingsModalEl = byId('settingsModal');
+const firstControl = settingsModalEl.querySelector('button');
+byId('saveSettingsBtn').focus();
+settingsModalEl.dispatchEvent({ type: 'keydown', key: 'Tab' });
+assert.equal(doc.activeElement, firstControl, 'Tab from the last control wraps to the first');
+// A press that starts inside the dialog and ends on the backdrop must not discard the form.
+const settingsCard = settingsModalEl.querySelector('.modal-card');
+settingsCard.dispatchEvent({ type: 'pointerdown', target: settingsCard });
+settingsModalEl.dispatchEvent({ type: 'click', target: settingsModalEl });
+await tick(10);
+assert.equal(settingsModalEl.hidden, false, 'a selection drag that ends on the backdrop keeps the dialog');
+settingsModalEl.dispatchEvent({ type: 'pointerdown', target: settingsModalEl });
+settingsModalEl.dispatchEvent({ type: 'click', target: settingsModalEl });
+await tick(10);
+assert.equal(settingsModalEl.hidden, true, 'a real backdrop press still closes it');
+assertNoToast('dialog focus and backdrop');
+
 // Every icon is inline SVG (no text glyphs, no emoji) and every placeholder is hydrated
 const { ICON_NAMES, createIcon, themeIconName } = await import('../src/lib/icons.js');
 assert.ok(ICON_NAMES.length >= 12, 'the icon set is defined');
@@ -472,6 +492,19 @@ doc.dispatchEvent({ type: 'resize' });
 await tick(30);
 assert.equal(byId('appShell').classList.contains('narrow-sidebar'), false, 'widening restores the wordmark');
 
+// Repeated arrow presses on a divider have to accumulate: they used to restart from the last
+// *persisted* width, so holding the key moved the pane exactly one step.
+byId('resizeSidebar').dispatchEvent({ type: 'keydown', key: 'ArrowRight' });
+byId('resizeSidebar').dispatchEvent({ type: 'keydown', key: 'ArrowRight' });
+await tick(20);
+assert.equal(
+  byId('appShell').style.getPropertyValue('--sidebar-w'),
+  '292px',
+  'two presses move two steps (260 + 16 + 16)'
+);
+await tick(450);
+assert.equal(store.get('settings').columnWidths.sidebar, 292, 'and the final width is persisted once');
+
 // The panel reports real hits, so an over-eager rule is visible before it is annoying
 store.set('articles', [
   ...store.get('articles'),
@@ -482,6 +515,38 @@ store.set('articles', [
 ]);
 for (const listener of storageListeners) listener({ articles: {} }, 'local');
 await tick(200);
+assert.equal(byId('countHidden').textContent, '1', 'the new promo post is hidden by the built-in pack');
+
+// The earlier search test left a query in place; drop it so the list shows everything again.
+byId('searchInput').value = '';
+byId('searchInput').dispatchEvent({ type: 'input' });
+await tick(200);
+
+// Switching the pack off has to recompile the rules on the spot: before this it only changed
+// a setting, and everything the pack hid stayed hidden until some unrelated flag write.
+byId('settingsBtn').dispatchEvent({ type: 'click' });
+await tick(10);
+byId('settingBuiltinFilters').checked = false;
+byId('saveSettingsBtn').dispatchEvent({ type: 'click' });
+await tick(40);
+assert.equal(byId('countHidden').textContent, '0', 'switching the pack off releases its matches');
+assert.ok(
+  byId('articleList').querySelector('.article-card[data-article-id="a3"]'),
+  'the released card is back in the list'
+);
+byId('settingsBtn').dispatchEvent({ type: 'click' });
+await tick(10);
+byId('settingBuiltinFilters').checked = true;
+byId('saveSettingsBtn').dispatchEvent({ type: 'click' });
+await tick(40);
+assert.equal(byId('countHidden').textContent, '1', 'and switching it on hides them again');
+assert.equal(
+  byId('articleList').querySelector('.article-card[data-article-id="a3"]'),
+  null,
+  'the card leaves the list again'
+);
+toast.textContent = '';
+
 byId('filterRulesBtn').dispatchEvent({ type: 'click' });
 await tick(10);
 assert.equal(byId('filterBuiltinList').hidden, true, 'the built-in group starts collapsed');
@@ -548,7 +613,26 @@ assert.equal(hiddenCards.length, 1, 'the suppressed article is listed here');
 const ruleChip = hiddenCards[0].querySelector('.card-rule-chip');
 assert.ok(ruleChip && ruleChip.textContent.includes('论坛引流标签'), 'the row names the rule that hid it');
 
-hiddenCards[0].querySelector('[data-card-action="keep"]').dispatchEvent({ type: 'click' });
+// Reading a filtered article must survive the write of its read flag: everything listed in
+// this view is hidden by definition, so the "not in the current view" guard used to close the
+// reading pane the moment the flag landed.
+hiddenCards[0].dispatchEvent({ type: 'click', target: hiddenCards[0] });
+// Wait for the batched auto-mark-read to flush, so the write below is the only pending change.
+await tick(900);
+assert.equal(byId('readerTitle').textContent, '[推广] 加群领福利', 'the filtered article opens');
+for (const listener of storageListeners) listener({ articleFlags: { newValue: { a3: 1 } } }, 'local');
+await tick(60);
+assert.equal(byId('articleReader').hidden, false, 'a flags write keeps the filtered article open');
+assert.equal(byId('readerTitle').textContent, '[推广] 加群领福利');
+assert.equal(
+  byId('articleList').querySelectorAll('.article-card').length,
+  1,
+  'and it is still listed in the hidden view'
+);
+toast.textContent = '';
+
+byId('articleList').querySelector('.article-card[data-article-id="a3"]')
+  .querySelector('[data-card-action="keep"]').dispatchEvent({ type: 'click' });
 await tick(40);
 assert.ok(
   sent.some((m) => m.type === 'SET_ARTICLE_FLAGS' && m.filterExempt === true),
@@ -570,6 +654,7 @@ assert.equal(
   'undoing the exemption hides it again'
 );
 assert.equal(toast.textContent, '已恢复过滤');
+
 assert.equal(handlerErrors.length, 0, `hidden view threw: ${handlerErrors.map(String).join(' | ')}`);
 // Both success toasts are asserted above; clear the last one so later steps can still
 // prove that unrelated actions surface nothing.
@@ -766,4 +851,4 @@ await tick(10);
 assert.equal(toast.textContent, '扩展已更新，请刷新此页面');
 
 console.error = originalError;
-console.log(`READER DOM SMOKE PASSED: initial render, collapse toggle, language switch, article selection, mark-all-read, feed menu actions, settings and filter modals, search (${sent.length} background messages).`);
+console.log(`READER DOM SMOKE PASSED: initial render, collapse toggle, language switch, article selection, mark-all-read, feed menu actions, live rule recompilation, filtered-article reading, dialog focus/backdrop, resizer keys, settings and filter modals, search (${sent.length} background messages).`);

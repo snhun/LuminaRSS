@@ -520,6 +520,26 @@ function parseRss(xml, feedUrl, maxItems, idBase) {
  *   Pass the feed's stored id base here so a URL change (redirect, http -> https) does
  *   not re-key every article and re-add the whole list as new.
  */
+/**
+ * Which parser handles this document?
+ *
+ * The document's *root element* decides. A whole-string search for `<feed` used to misread an
+ * RSS document whose item body merely mentions the element (a post about XML, inside CDATA):
+ * the feed was parsed as Atom, produced zero entries and was stored as an empty subscription.
+ */
+function detectFeedFormat(xml) {
+  // 8 KB covers any realistic prolog (declaration, DOCTYPE, comments); comments are removed
+  // first so a commented-out `<rss>` cannot win.
+  const head = xml.slice(0, 8192).replace(/<!--[\s\S]*?-->/g, '');
+  const root = head.match(/<([a-zA-Z_][\w:.-]*)[\s/>]/);
+  if (!root) return '';
+  const name = root[1].toLowerCase();
+  if (name === 'feed') return 'atom';
+  // RSS 1.0 spells its root `rdf:RDF`; the channel/item elements inside it are unprefixed.
+  if (name === 'rss' || name === 'rdf:rdf' || name === 'channel') return 'rss';
+  return '';
+}
+
 export function parseFeed(rawText, feedUrl = '', maxItems = MAX_ITEMS_PER_FEED, idBase = '') {
   if (!rawText || typeof rawText !== 'string') {
     throw new Error('Empty feed content');
@@ -531,11 +551,8 @@ export function parseFeed(rawText, feedUrl = '', maxItems = MAX_ITEMS_PER_FEED, 
   if (trimmed.startsWith('{')) {
     return parseJsonFeed(trimmed, feedUrl, limit, idBase);
   }
-  if (/<feed[\s>]/i.test(trimmed)) {
-    return parseAtom(trimmed, feedUrl, limit, idBase);
-  }
-  if (/<rss[\s>]|<rdf:RDF[\s>]|<channel[\s>]/i.test(trimmed)) {
-    return parseRss(trimmed, feedUrl, limit, idBase);
-  }
+  const format = detectFeedFormat(trimmed);
+  if (format === 'atom') return parseAtom(trimmed, feedUrl, limit, idBase);
+  if (format === 'rss') return parseRss(trimmed, feedUrl, limit, idBase);
   throw new Error('Unsupported feed format (expected RSS, Atom, or JSON Feed)');
 }

@@ -206,7 +206,10 @@ els.detectedList.addEventListener('click', async (e) => {
   btn.textContent = t('subscribing');
   const res = await sendMessage({
     type: 'ADD_FEED',
-    payload: { url: df.url, title: df.title, folder: '' },
+    // No title on purpose: the detected title is the *page's* (often "Example Blog — Home")
+    // or the feed URL itself, and the background treats any supplied title as a custom name
+    // that the feed's own title may never replace. The quick-add path below does the same.
+    payload: { url: df.url, title: '', folder: '' },
   });
   if (res?.ok) {
     showToast(t('feedAddedSuccess', { title: res.feed?.title || df.url }));
