@@ -43,9 +43,10 @@ import {
   saveArticleFlags,
   trimBodyStorage,
   updateUnreadBadge,
-  makeFeedId,
+  uniqueFeedId,
   getFaviconUrl,
   normalizeFeedUrl,
+  normalizeFeedInputUrl,
 } from './lib/storage.js';
 
 const ALARM_NAME = 'lumina_rss_refresh';
@@ -257,7 +258,9 @@ async function fetchAndParseFeed(feed, useConditionalHeaders = true, bodyLimit =
 }
 
 async function addFeed({ url, title, folder }) {
-  let cleanUrl = normalizeFeedUrl(url);
+  // `feed://` and the podcast spellings are accepted here too: the OPML importer has always
+  // rewritten them, and a URL pasted from an older reader should not be rejected as invalid.
+  let cleanUrl = normalizeFeedInputUrl(url);
   if (!/^https?:\/\//i.test(cleanUrl)) {
     throw new Error('INVALID_URL');
   }
@@ -311,7 +314,7 @@ async function addFeed({ url, title, folder }) {
       throw new Error('FEED_LIMIT');
     }
 
-    const feedId = makeFeedId(canonicalUrl);
+    const feedId = uniqueFeedId(canonicalUrl, freshState.feeds);
     const feedObj = {
       id: feedId,
       url: canonicalUrl,
@@ -901,7 +904,7 @@ async function importFeedList(entries) {
       existingUrls.add(cleanUrl.toLowerCase());
 
       state.feeds.push({
-        id: makeFeedId(cleanUrl),
+        id: uniqueFeedId(cleanUrl, state.feeds),
         url: cleanUrl,
         // Salt for item ids; pinned now so a later redirect cannot re-key the articles.
         idBase: cleanUrl,
@@ -976,7 +979,10 @@ function setArticleFlags({ articleId, read, starred, filterExempt }) {
     }
     // "Keep this article" survives every rule, including the built-in pack.
     if (typeof filterExempt === 'boolean' && Boolean(art.filterExempt) !== filterExempt) {
-      art.filterExempt = filterExempt;
+      // Removed rather than set to `false` so the in-memory shape matches what
+      // `hydrateArticle()` hands back on the next read (the filter engine tests for presence).
+      if (filterExempt) art.filterExempt = true;
+      else delete art.filterExempt;
       changed = true;
     }
     if (changed) {
@@ -1162,7 +1168,10 @@ async function initBackground() {
       const { articles } = await getArticlesOnly();
       // Sweep oversized body caches left behind by earlier versions or long-lived installs.
       await trimBodyStorage(articles);
-      await updateUnreadBadge(articles, filterRules);
+      // `settings` is handed over explicitly: the repair above may have validated the stored
+      // object without writing it, and a badge computed from defaults would count articles
+      // the user's built-in pack hides.
+      await updateUnreadBadge(articles, filterRules, settings);
     });
     if (settings.autoPruneDays > 0) {
       await pruneArticlesNow(settings.autoPruneDays).catch(() => {});

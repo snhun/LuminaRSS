@@ -94,7 +94,11 @@ async function findReaderTab(baseUrl) {
  */
 export async function openReaderPage(articleId = '') {
   const baseUrl = extApi.runtime.getURL('reader.html');
-  const url = articleId ? `${baseUrl}?article=${encodeURIComponent(articleId)}` : baseUrl;
+  // Address of a reader that has to be loaded from scratch (no tab yet, or one that could
+  // not be reached). A tab that already shows the reader and answered the message must not
+  // be navigated: a plain `reader.html` URL reloaded the page and discarded the article the
+  // user was reading.
+  const deepLinkUrl = articleId ? `${baseUrl}?article=${encodeURIComponent(articleId)}` : baseUrl;
   const existing = await findReaderTab(baseUrl);
 
   if (existing && existing.id !== undefined) {
@@ -108,7 +112,11 @@ export async function openReaderPage(articleId = '') {
           switched = false;
         }
       }
-      await extApi.tabs.update(existing.id, switched ? { active: true } : { active: true, url });
+      // `switched` is false when the reader did not confirm the jump (still booting, or
+      // reloaded underneath us): only then does a navigation help. With no article id at
+      // all the tab is already showing the right page, so it is merely focused.
+      const navigateTo = articleId && !switched ? deepLinkUrl : '';
+      await extApi.tabs.update(existing.id, navigateTo ? { active: true, url: navigateTo } : { active: true });
       if (typeof existing.windowId === 'number') {
         try {
           await extApi.windows.update(existing.windowId, { focused: true });
@@ -123,7 +131,7 @@ export async function openReaderPage(articleId = '') {
   }
 
   try {
-    return await extApi.tabs.create({ url });
+    return await extApi.tabs.create({ url: deepLinkUrl });
   } catch (_) {
     return null;
   }

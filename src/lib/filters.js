@@ -367,6 +367,39 @@ export function countBuiltinRuleMatches(articles, settings, sampleLimit = 3) {
 }
 
 /**
+ * Compile cache: see `compileFilterRules`. Bounded so a page cannot accumulate one compiled
+ * set per distinct rule list; eight covers the pack, the user's rules, and the per-rule
+ * probe `countBuiltinRuleMatches` builds.
+ */
+const COMPILE_CACHE_LIMIT = 8;
+const compileCache = new Map();
+const KEY_SEP = '\u0001';
+const KEY_RULE_SEP = '\u0002';
+
+/** Content fingerprint of a resolved rule list; everything that reaches the compiled object. */
+function compileKey(source) {
+  if (!Array.isArray(source) || source.length === 0) return '';
+  const parts = [];
+  for (const r of source) {
+    if (!r || typeof r !== 'object') {
+      parts.push('-');
+      continue;
+    }
+    parts.push([
+      r.id ?? '',
+      r.pattern ?? '',
+      r.field ?? '',
+      r.feedId ?? '',
+      r.action ?? '',
+      r.enabled === false ? '0' : '1',
+      r.nameKey || '',
+      r.builtin ? '1' : '0',
+    ].join(KEY_SEP));
+  }
+  return parts.join(KEY_RULE_SEP);
+}
+
+/**
  * Parse a pattern string into a fast matcher descriptor.
  * Supports `/pattern/flags` syntax (with ReDoS & invalid-syntax fallback to literal substring)
  * or plain case-insensitive substring matching.
@@ -404,9 +437,24 @@ function compilePattern(pattern) {
 /**
  * Pre-compile enabled filter rules into fast matchers grouped by action.
  * Pass `settings` to prepend the built-in pack; omitting it compiles user rules only.
+ *
+ * Results are memoised by the content of the resolved rule list. The per-article hidden
+ * verdict is cached in a WeakMap keyed on the compiled object identity, and every storage
+ * reload recompiles the rules: without this, an unchanged rule set handed out a fresh
+ * identity on each reload and threw away one cached verdict per stored article (three
+ * passes over a 20k-article library per read toggle instead of one).
  */
 export function compileFilterRules(rules, settings = null) {
   const source = settings ? resolveFilterRules(rules, settings) : rules;
+  const key = compileKey(source);
+  const cached = compileCache.get(key);
+  if (cached) {
+    // Re-insert to keep the most recently requested set at the back of the queue.
+    compileCache.delete(key);
+    compileCache.set(key, cached);
+    return cached;
+  }
+
   const compiled = [];
   if (Array.isArray(source)) {
     for (const r of source) {
@@ -437,13 +485,19 @@ export function compileFilterRules(rules, settings = null) {
     byAction[c.action].push(c);
   }
 
-  return {
+  const result = {
     all: compiled,
     byAction,
     hasHide: byAction.hide.length > 0,
     hasHighlight: byAction.highlight.length > 0,
     hasIngestionRules: byAction.markRead.length > 0 || byAction.star.length > 0,
   };
+
+  if (compileCache.size >= COMPILE_CACHE_LIMIT) {
+    compileCache.delete(compileCache.keys().next().value);
+  }
+  compileCache.set(key, result);
+  return result;
 }
 
 function matchesRule(rule, article) {

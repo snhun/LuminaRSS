@@ -15,6 +15,7 @@ import {
   applyFlagsTable,
   isPinnedArticle,
   sanitizeColumnWidths,
+  normalizeFeedInputUrl,
   BODY_KEY_PREFIX,
   STORAGE_DATA_KEYS,
   MAX_FEEDS,
@@ -279,6 +280,16 @@ let ui = {
 const bodyCache = new Map();
 let bodyCacheChars = 0;
 const pendingReadIds = new Set();
+/**
+ * Flag writes that are in flight: `id -> { read?, starred?, filterExempt? }`.
+ *
+ * A read/star toggle patches the article and the card immediately, but the write reaches the
+ * store later. A full reload that takes its snapshot in between replaced `state.articles` with
+ * pre-toggle rows, and because the repainted signature then matched the one already on screen,
+ * the stale card survived: the row showed a star the store never had. Every overlay below is
+ * dropped again as soon as the matching write settles.
+ */
+const optimisticFlags = new Map();
 let readFlushTimer = null;
 let readFlushRetries = 0;
 let searchDebounce = null;
@@ -424,6 +435,10 @@ function applyColumnWidths(raw) {
   const widths = fitToViewport(sanitizeColumnWidths(raw));
   els.appShell.style.setProperty('--sidebar-w', `${widths.sidebar}px`);
   els.appShell.style.setProperty('--list-w', `${widths.list}px`);
+  // Announced value for the two `role="separator"` handles; min/max are attached once in
+  // setupResizers() from the same limits the drag and keyboard paths clamp to.
+  els.resizeSidebar?.setAttribute('aria-valuenow', String(widths.sidebar));
+  els.resizeList?.setAttribute('aria-valuenow', String(widths.list));
   // Below this the wordmark would be a few pixels wide in English; drop it so the header
   // actions keep their full width on one line.
   els.appShell.classList.toggle('narrow-sidebar', widths.sidebar < 240);
@@ -443,6 +458,8 @@ function setupResizers() {
   for (const handle of [els.resizeSidebar, els.resizeList]) {
     if (!handle) continue;
     const key = handle.dataset.resize === 'list' ? 'list' : 'sidebar';
+    handle.setAttribute('aria-valuemin', String(COLUMN_LIMITS[key].min));
+    handle.setAttribute('aria-valuemax', String(COLUMN_LIMITS[key].max));
     let pointerId = null;
     let startX = 0;
     let startWidths = null;
@@ -604,6 +621,9 @@ async function fetchBodyCached(articleId) {
 function queueAutoRead(articleId) {
   pendingReadIds.add(articleId);
   if (readFlushTimer) return;
+  // A new batch gets a new retry budget: leaving the exhausted counter at its ceiling made
+  // every later batch single-shot after one transient failure.
+  readFlushRetries = 0;
   readFlushTimer = setTimeout(() => { flushPendingReads(); }, AUTO_READ_FLUSH_MS);
 }
 
@@ -624,7 +644,14 @@ async function flushPendingReads() {
   // instead of dropping them until the next article is opened. The retry count is bounded
   // so a dead extension context does not spin forever.
   for (const id of ids) pendingReadIds.add(id);
-  if (readFlushRetries >= READ_FLUSH_MAX_RETRIES) return;
+  if (readFlushRetries >= READ_FLUSH_MAX_RETRIES) {
+    // Giving up silently left the sidebar claiming "0 unread" while the stored flags — and
+    // the toolbar badge the background computes from them — still said otherwise.
+    pendingReadIds.clear();
+    readFlushRetries = 0;
+    showToast(isExtensionAlive() ? t('readFlushFailed') : t('contextInvalidated'));
+    return;
+  }
   readFlushRetries += 1;
   if (!readFlushTimer) {
     readFlushTimer = setTimeout(() => { flushPendingReads(); }, AUTO_READ_FLUSH_MS * 3);
@@ -690,10 +717,16 @@ function syncDocumentTitle() {
 
 function updateActiveNavSelection() {
   for (const btn of navItems) {
-    btn.classList.toggle('active', btn.dataset.view === ui.view);
+    const active = btn.dataset.view === ui.view;
+    btn.classList.toggle('active', active);
+    // The highlight is the only visual cue, so the selection is also exposed to assistive
+    // technology instead of being a colour a screen reader cannot report.
+    btn.setAttribute('aria-current', active ? 'true' : 'false');
   }
   for (const [feedId, entry] of feedRowEls) {
-    entry.row.classList.toggle('active', `feed:${feedId}` === ui.view);
+    const active = `feed:${feedId}` === ui.view;
+    entry.row.classList.toggle('active', active);
+    entry.row.setAttribute('aria-current', active ? 'true' : 'false');
   }
 }
 
@@ -852,14 +885,25 @@ function renderSidebar() {
   els.feedTree.scrollTop = prevScroll;
 }
 
+/** Selected state of a rendered card: the class paints it, `aria-current` announces it. */
+function markCardSelected(card, selected) {
+  if (!card) return;
+  card.classList.toggle('selected', selected);
+  card.setAttribute('aria-current', selected ? 'true' : 'false');
+}
+
 /**
  * One list card. Extracted so a single malformed article record cannot blank the
  * whole list (which also made every subsequent click report an error).
  */
 function buildArticleCard(art, highlighted) {
   const card = document.createElement('div');
-  card.className = `article-card${art.read ? ' is-read' : ''}${art.id === ui.selectedArticleId ? ' selected' : ''}${highlighted ? ' is-highlighted' : ''}`;
+  const selected = art.id === ui.selectedArticleId;
+  card.className = `article-card${art.read ? ' is-read' : ''}${selected ? ' selected' : ''}${highlighted ? ' is-highlighted' : ''}`;
   card.dataset.articleId = art.id;
+  // The list also holds the "load more" button and the "hidden by rules" notice, so the
+  // container cannot be a `role="list"`; the selected row is still announced by itself.
+  card.setAttribute('aria-current', selected ? 'true' : 'false');
 
   const top = document.createElement('div');
   top.className = 'card-top';
@@ -877,8 +921,8 @@ function buildArticleCard(art, highlighted) {
   const sourceFeed = feedById.get(art.feedId);
   feedSpan.textContent = sourceFeed ? sourceFeed.title : t('unknownFeed');
   const timeSpan = document.createElement('span');
-  // A data attribute, not a class: it is a script hook with no styling, and keeping it out
-  // of the class list means every class the reader uses is styled by a sheet it loads.
+  // A data attribute rather than a class: reader.css styles it (and draws the "·" separator
+  // before it), while keeping the card's class list free for state the script toggles.
   timeSpan.dataset.cardTime = '1';
   timeSpan.textContent = formatRelativeTime(art.publishedAt);
   timeSpan.title = formatFullDateTime(art.publishedAt);
@@ -951,7 +995,9 @@ function renderArticleList() {
   }
 
   for (const pill of filterPills) {
-    pill.classList.toggle('active', pill.dataset.filter === ui.filter);
+    const active = pill.dataset.filter === ui.filter;
+    pill.classList.toggle('active', active);
+    pill.setAttribute('aria-pressed', String(active));
   }
   updateListSummary();
 
@@ -1024,6 +1070,9 @@ function renderArticleList() {
 async function renderReaderPane(forceBodyRefresh = false) {
   const art = articleById.get(ui.selectedArticleId);
   if (!art) {
+    // Invalidate a body render that may still be awaiting storage: it would otherwise mount
+    // into a pane that has just been emptied.
+    renderBodyToken += 1;
     syncDocumentTitle();
     ui.renderedArticleId = null;
     els.readerBody.replaceChildren();
@@ -1086,15 +1135,19 @@ async function renderReaderPane(forceBodyRefresh = false) {
     // A background refresh that re-wrote this article's body must not throw the reader back
     // to the first line: only a *different* article starts at the top.
     const sameArticle = ui.renderedArticleId === art.id;
-    ui.renderedArticleId = art.id;
     const token = ++renderBodyToken;
     let rawBody = '';
+    let bodyFailed = false;
     try {
       rawBody = await fetchBodyCached(art.id);
     } catch (_) {
+      // Recorded only after a successful read: a failed one must be retried the next time
+      // this article is rendered instead of leaving the excerpt on screen for good.
+      bodyFailed = true;
       rawBody = '';
     }
     if (token !== renderBodyToken) return;
+    ui.renderedArticleId = bodyFailed ? null : art.id;
     // Only an http(s) base resolves relative links/images; otherwise fall back to the
     // feed's site URL instead of leaving broken relative hrefs behind.
     const baseUrl = hasSafeLink ? art.link : (feed?.siteUrl || '');
@@ -1157,15 +1210,12 @@ async function selectArticle(articleId) {
 
   // O(1) incremental DOM update on article list (preserves scroll & keeps item visible in Unread view)
   if (prevId && prevId !== articleId) {
-    els.articleList.querySelector(`[data-article-id="${CSS.escape(prevId)}"]`)?.classList.remove('selected');
+    markCardSelected(els.articleList.querySelector(`[data-article-id="${CSS.escape(prevId)}"]`), false);
   }
   const card = els.articleList.querySelector(`[data-article-id="${CSS.escape(articleId)}"]`);
   if (card) {
-    card.classList.add('selected');
-    if (art?.read) {
-      card.classList.add('is-read');
-      card.querySelector('.unread-dot')?.remove();
-    }
+    markCardSelected(card, true);
+    if (art?.read) paintReadState(articleId, true);
     card.scrollIntoView({ block: 'nearest' });
   }
 
@@ -1175,43 +1225,90 @@ async function selectArticle(articleId) {
   if (mutated) queueAutoRead(articleId);
 }
 
+/** "Kept" is presence, not a boolean, so the shape matches what the store hydrates. */
+function applyFlag(art, key, value) {
+  if (key === 'filterExempt') {
+    if (value) art.filterExempt = true;
+    else delete art.filterExempt;
+    return;
+  }
+  art[key] = value;
+}
+
+/**
+ * Persist a flag change that the UI has already painted.
+ *
+ * Returns false when the write was rejected (a reloaded extension or a restarting worker):
+ * the caller puts the previous value back, so the reader never keeps a state the store does
+ * not have. The overlay is dropped as soon as the write settles, whether it succeeded or not.
+ */
+async function persistArticleFlags(articleId, patch) {
+  optimisticFlags.set(articleId, { ...(optimisticFlags.get(articleId) || {}), ...patch });
+  const res = await sendMessage({ type: 'SET_ARTICLE_FLAGS', articleId, ...patch });
+  const outstanding = { ...(optimisticFlags.get(articleId) || {}) };
+  for (const key of Object.keys(patch)) delete outstanding[key];
+  if (Object.keys(outstanding).length === 0) optimisticFlags.delete(articleId);
+  else optimisticFlags.set(articleId, outstanding);
+  if (res?.ok) return true;
+  showToast(isExtensionAlive() ? t('genericError') : t('contextInvalidated'));
+  return false;
+}
+
+/** Read/unread state of one rendered card, without touching the article record. */
+function paintReadState(articleId, read) {
+  const card = els.articleList.querySelector(`[data-article-id="${CSS.escape(articleId)}"]`);
+  if (!card) return;
+  card.classList.toggle('is-read', read);
+  const meta = card.querySelector('.card-meta');
+  const existingDot = meta?.querySelector('.unread-dot');
+  if (read && existingDot) {
+    existingDot.remove();
+  } else if (!read && !existingDot && meta) {
+    const dot = document.createElement('span');
+    dot.className = 'unread-dot';
+    meta.prepend(dot);
+  }
+}
+
+/** Star state of one rendered card, without touching the article record. */
+function paintStarState(articleId, starred) {
+  const card = els.articleList.querySelector(`[data-article-id="${CSS.escape(articleId)}"]`);
+  const starBtn = card?.querySelector('[data-card-action="star"]');
+  if (!starBtn) return;
+  starBtn.classList.toggle('starred', starred);
+  setLabel(starBtn, starred ? t('unstar') : t('star'));
+}
+
 async function toggleArticleRead(articleId) {
   const art = articleById.get(articleId);
   if (!art) return;
   // An explicit toggle must win over a still-queued auto-mark-read for the same article.
   pendingReadIds.delete(articleId);
-  art.read = !art.read;
-  const card = els.articleList.querySelector(`[data-article-id="${CSS.escape(articleId)}"]`);
-  if (card) {
-    card.classList.toggle('is-read', art.read);
-    const meta = card.querySelector('.card-meta');
-    const existingDot = meta?.querySelector('.unread-dot');
-    if (art.read && existingDot) {
-      existingDot.remove();
-    } else if (!art.read && !existingDot && meta) {
-      const dot = document.createElement('span');
-      dot.className = 'unread-dot';
-      meta.prepend(dot);
-    }
-  }
+  const next = !art.read;
+  art.read = next;
+  paintReadState(articleId, next);
   updateSidebarCounts();
   renderReaderPane(false).catch(() => {});
-  await sendMessage({ type: 'SET_ARTICLE_FLAGS', articleId, read: art.read });
+  if (await persistArticleFlags(articleId, { read: next })) return;
+  art.read = !next;
+  paintReadState(articleId, !next);
+  updateSidebarCounts();
+  renderReaderPane(false).catch(() => {});
 }
 
 async function toggleArticleStar(articleId) {
   const art = articleById.get(articleId);
   if (!art) return;
-  art.starred = !art.starred;
-  const card = els.articleList.querySelector(`[data-article-id="${CSS.escape(articleId)}"]`);
-  const starBtn = card?.querySelector('[data-card-action="star"]');
-  if (starBtn) {
-    starBtn.classList.toggle('starred', art.starred);
-    setLabel(starBtn, art.starred ? t('unstar') : t('star'));
-  }
+  const next = !art.starred;
+  art.starred = next;
+  paintStarState(articleId, next);
   updateSidebarCounts();
   renderReaderPane(false).catch(() => {});
-  await sendMessage({ type: 'SET_ARTICLE_FLAGS', articleId, starred: art.starred });
+  if (await persistArticleFlags(articleId, { starred: next })) return;
+  art.starred = !next;
+  paintStarState(articleId, !next);
+  updateSidebarCounts();
+  renderReaderPane(false).catch(() => {});
 }
 
 // Right-clicking an article title opens the original page (the card still selects on
@@ -1228,6 +1325,21 @@ on(els.articleList, 'contextmenu', (event) => {
   window.open(art.link, '_blank', 'noopener,noreferrer');
 });
 
+/**
+ * Re-apply the read/star/kept changes this tab has made but the store may not reflect yet.
+ * One pass over booleans, called right after every snapshot of the store (`reloadState`) and
+ * on the flags-only fast path, which applies another context's table in place.
+ */
+function overlayOptimisticMarks(articles) {
+  if (pendingReadIds.size === 0 && optimisticFlags.size === 0) return;
+  for (const art of articles) {
+    if (pendingReadIds.size > 0 && !art.read && pendingReadIds.has(art.id)) art.read = true;
+    const patch = optimisticFlags.get(art.id);
+    if (!patch) continue;
+    for (const [key, value] of Object.entries(patch)) applyFlag(art, key, value);
+  }
+}
+
 function reloadState() {
   if (reloadInFlight) {
     // A storage change landed mid-read: guarantee one more pass so it is not lost.
@@ -1238,13 +1350,9 @@ function reloadState() {
     do {
       reloadDirty = false;
       state = await getStorageState();
-      // Keep optimistic read marks that are still queued for the background, so a
-      // concurrent refresh cannot visually revert them before the batch is flushed.
-      if (pendingReadIds.size > 0) {
-        for (const art of state.articles) {
-          if (!art.read && pendingReadIds.has(art.id)) art.read = true;
-        }
-      }
+      // Keep optimistic marks that are still queued for (or in flight to) the background, so
+      // a snapshot taken before their write cannot visibly revert them.
+      overlayOptimisticMarks(state.articles);
       rebuildIndexes();
       setLanguage(state.settings.lang);
       renderAll(false);
@@ -1287,6 +1395,21 @@ function scheduleReload(kind) {
 
 const scheduleReloadState = () => scheduleReload('full');
 const scheduleSettingsReload = () => scheduleReload('settings');
+
+/**
+ * Reload the store at the end of an explicit refresh.
+ *
+ * The background's write also fires `storage.onChanged`, which schedules another full read a
+ * moment later — and a refresh is the one write that changes the article array, so that is a
+ * second deserialisation and hydration of the whole library. The read below already contains
+ * the write that event is about, so the pending debounce is dropped first.
+ */
+async function reloadAfterRefresh() {
+  clearTimeout(reloadTimer);
+  reloadTimer = null;
+  pendingReloadKind = '';
+  await reloadState();
+}
 
 /**
  * Remember where focus came from, so closing a dialog returns the user to the control that
@@ -1763,7 +1886,7 @@ async function refreshFeed(feedId) {
     showToast(t('refreshing'));
     const res = await sendMessage({ type: 'REFRESH_FEEDS', feedId });
     showToast(refreshSummary(res, 1));
-    await reloadState();
+    await reloadAfterRefresh();
   } finally {
     refreshingFeedIds.delete(feedId);
   }
@@ -1880,15 +2003,20 @@ function openFeedMenu(feedId, x, y, anchorRow = null) {
   els.feedMenu.querySelector('[data-menu-action]')?.focus?.();
 }
 
-function runFeedMenuAction(action) {
+/**
+ * Dispatch one menu item. Async and awaited by the click handler on purpose: the actions
+ * below hit the network and rewrite the store, and a rejection that nobody awaits would
+ * surface as an unhandled promise instead of the error toast every other path shows.
+ */
+async function runFeedMenuAction(action) {
   const feedId = feedMenuFeedId;
   closeFeedMenu();
   if (!feedId || !action) return;
-  if (action === 'refresh') refreshFeed(feedId);
-  else if (action === 'markRead') markFeedRead(feedId);
-  else if (action === 'copyUrl') copyFeedUrl(feedId);
+  if (action === 'refresh') await refreshFeed(feedId);
+  else if (action === 'markRead') await markFeedRead(feedId);
+  else if (action === 'copyUrl') await copyFeedUrl(feedId);
   else if (action === 'edit') editFeedFromReader(feedId);
-  else if (action === 'delete') deleteFeedFromReader(feedId);
+  else if (action === 'delete') await deleteFeedFromReader(feedId);
 }
 
 on(els.feedTree, 'contextmenu', (e) => {
@@ -1899,9 +2027,9 @@ on(els.feedTree, 'contextmenu', (e) => {
   openFeedMenu(row.dataset.feedId, byKeyboard ? 0 : e.clientX, byKeyboard ? 0 : e.clientY, row);
 });
 
-on(els.feedMenu, 'click', (e) => {
+on(els.feedMenu, 'click', async (e) => {
   const item = e.target && e.target.closest ? e.target.closest('[data-menu-action]') : null;
-  if (item) runFeedMenuAction(item.dataset.menuAction);
+  if (item) await runFeedMenuAction(item.dataset.menuAction);
 });
 
 on(els.feedMenu, 'keydown', (e) => {
@@ -2195,12 +2323,10 @@ async function setFilterExempt(articleId, exempt) {
   if (!art) return;
   if (Boolean(art.filterExempt) === exempt) return;
 
-  const res = await sendMessage({ type: 'SET_ARTICLE_FLAGS', articleId, filterExempt: exempt });
-  if (!res?.ok) {
-    showToast(t('genericError'));
-    return;
-  }
-  art.filterExempt = exempt;
+  // Registered as an optimistic mark: a reload that snapshots the store before this write
+  // lands would otherwise re-hide an article the user just asked to keep.
+  if (!await persistArticleFlags(articleId, { filterExempt: exempt })) return;
+  applyFlag(art, 'filterExempt', exempt);
   rebuildIndexes();
   renderAll(false);
   showToast(exempt ? t('articleKept') : t('articleRefiltered'));
@@ -2306,7 +2432,7 @@ on(els.refreshAllBtn, 'click', async () => {
     els.refreshAllBtn.disabled = false;
   }
   showToast(refreshSummary(res, state.feeds.length));
-  if (res?.ok) await reloadState();
+  if (res?.ok) await reloadAfterRefresh();
 });
 
 on(els.markAllReadBtn, 'click', async () => {
@@ -2456,7 +2582,8 @@ on(els.feedForm, 'submit', async (e) => {
     return;
   }
 
-  const url = els.feedUrlInput.value.trim();
+  // Accepts `feed://` / `feed:https://` spellings as well, which older readers export.
+  const url = normalizeFeedInputUrl(els.feedUrlInput.value);
   if (!/^https?:\/\//i.test(url)) {
     showToast(t('errorInvalidUrl'));
     return;
@@ -2757,17 +2884,13 @@ extApi.storage.onChanged.addListener((changes, area) => {
     && !STORAGE_DATA_KEYS.some((key) => key !== 'articleFlags' && changes[key]);
   if (flagOnly) {
     // A missing `newValue` means the key was removed, i.e. every flag was cleared.
-    let changed = applyFlagsTable(state.articles, changes.articleFlags.newValue || {});
-    // Read marks that are still queued for the background must survive another tab's write,
-    // otherwise an article the user just opened flips back to unread for half a second.
-    if (pendingReadIds.size > 0) {
-      for (const art of state.articles) {
-        if (!art.read && pendingReadIds.has(art.id)) {
-          art.read = true;
-          changed = true;
-        }
-      }
-    }
+    const changed = applyFlagsTable(state.articles, changes.articleFlags.newValue || {});
+    // Marks this tab has queued or in flight must survive another context's write, otherwise
+    // an article the user just opened (or starred) flips back until the write lands.
+    overlayOptimisticMarks(state.articles);
+    // `changed` only reports "some row differs from the incoming table", which the overlay may
+    // have just undone. Rendering anyway is cheap: the list repaint is skipped on an unchanged
+    // signature, while the counts are recomputed from the post-overlay state.
     if (!changed) return;
     builtinHitsCache = null;
     rebuildIndexes();
@@ -2784,6 +2907,7 @@ extApi.storage.onChanged.addListener((changes, area) => {
 });
 
 window.addEventListener('pagehide', () => {
+  clearInterval(relativeTimeTimer);
   if (pendingReadIds.size > 0) flushPendingReads();
 });
 

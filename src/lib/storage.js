@@ -95,18 +95,25 @@ const GRAVE_UNSAFE_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
 
 /** Validate a stored tombstone map; anything unrecognisable is dropped. */
 export function sanitizeArticleGraves(raw) {
-  if (!raw || typeof raw !== 'object') return {};
-  const entries = [];
-  for (const [id, feedId] of Object.entries(raw)) {
-    if (!isNonEmptyString(id) || GRAVE_UNSAFE_KEYS.has(id)) continue;
-    entries.push([id, typeof feedId === 'string' ? feedId : '']);
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {};
+  const ids = Object.keys(raw);
+  // This runs on every storage read, so the common case (an intact map) is scanned once and
+  // handed back as-is instead of being rebuilt into a second 20k-key object per read.
+  let dirty = false;
+  for (const id of ids) {
+    if (!id || GRAVE_UNSAFE_KEYS.has(id) || typeof raw[id] !== 'string') {
+      dirty = true;
+      break;
+    }
   }
   // Insertion order is deletion order: if a store somehow exceeds the cap, keep the newest.
-  const kept = entries.length > MAX_ARTICLE_GRAVES
-    ? entries.slice(entries.length - MAX_ARTICLE_GRAVES)
-    : entries;
+  const kept = ids.length > MAX_ARTICLE_GRAVES ? ids.slice(ids.length - MAX_ARTICLE_GRAVES) : ids;
+  if (!dirty && kept.length === ids.length) return raw;
   const out = {};
-  for (const [id, feedId] of kept) out[id] = feedId;
+  for (const id of kept) {
+    if (!id || GRAVE_UNSAFE_KEYS.has(id)) continue;
+    out[id] = typeof raw[id] === 'string' ? raw[id] : '';
+  }
   return out;
 }
 
@@ -727,11 +734,18 @@ export function saveFeedsAndArticles(
 
 let lastBadgeText = null;
 
-export async function updateUnreadBadge(articlesArg = null, filterRulesArg = null) {
+/**
+ * Recompute the toolbar unread badge.
+ *
+ * @param {Array<object>|null} articlesArg hydrated articles, when the caller already has them
+ * @param {Array<object>|null} filterRulesArg active user rules, when already loaded
+ * @param {object|null} settingsArg settings the caller already holds (saves a storage read)
+ */
+export async function updateUnreadBadge(articlesArg = null, filterRulesArg = null, settingsArg = null) {
   try {
     let articles = articlesArg;
     let filterRules = filterRulesArg;
-    let settings = null;
+    let settings = settingsArg && typeof settingsArg === 'object' ? settingsArg : null;
     if (!articles || !filterRules) {
       const state = await getStorageState();
       if (!articles) articles = state.articles;
@@ -909,23 +923,8 @@ export async function getStorageUsage() {
   }
 }
 
-/**
- * Canonical form of a feed address: trimmed, fragment dropped, scheme/host normalised by the
- * URL parser. `https://Example.com/rss` and `https://example.com/rss#top` are the same
- * subscription as `https://example.com/rss`, and the store must not hold both.
- */
-export function normalizeFeedUrl(raw) {
-  const trimmed = String(raw ?? '').trim();
-  if (!trimmed) return '';
-  try {
-    const url = new URL(trimmed);
-    // A fragment is never sent to the server, so it cannot select a different feed.
-    url.hash = '';
-    return url.href;
-  } catch (_) {
-    return trimmed;
-  }
-}
+/** Canonical feed addresses live in `url.js`; re-exported so callers keep one import site. */
+export { normalizeFeedUrl, normalizeFeedInputUrl } from './url.js';
 
 export function makeFeedId(url) {
   let hash = 2166136261;
@@ -934,6 +933,29 @@ export function makeFeedId(url) {
     hash = Math.imul(hash, 16777619);
   }
   return `feed_${(hash >>> 0).toString(36)}`;
+}
+
+/**
+ * A feed id no stored subscription uses yet.
+ *
+ * `makeFeedId` is a 32-bit hash, so two unrelated addresses can land on the same id. Articles,
+ * filter scopes and the sidebar all key on the feed id: a collision would silently fuse two
+ * subscriptions into one row and drop one of the two article lists on the next merge. The
+ * suffix keeps them apart; the overwhelmingly common no-collision case stays deterministic.
+ *
+ * @param {string} url canonical feed URL
+ * @param {Array<object>} feeds subscriptions already stored
+ */
+export function uniqueFeedId(url, feeds) {
+  const base = makeFeedId(String(url || ''));
+  const taken = new Set();
+  for (const feed of Array.isArray(feeds) ? feeds : []) {
+    if (feed && isNonEmptyString(feed.id)) taken.add(feed.id);
+  }
+  if (!taken.has(base)) return base;
+  let suffix = 2;
+  while (taken.has(`${base}_${suffix}`)) suffix += 1;
+  return `${base}_${suffix}`;
 }
 
 export function getFaviconUrl(siteUrl, feedUrl, explicitIcon) {

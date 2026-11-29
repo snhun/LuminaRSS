@@ -15,7 +15,7 @@
     <aside class="sidebar">
       <div class="sidebar-header">
         <div class="brand">
-          <img src="icons/icon32.png" alt="Logo" class="brand-icon" />
+          <img src="icons/icon32.png" alt="" class="brand-icon" />
           <span class="brand-title" data-i18n="appName">流光 RSS</span>
         </div>
         <div class="sidebar-header-actions">
@@ -112,6 +112,7 @@
               id="searchInput"
               type="search"
               class="search-input"
+              data-i18n-title="searchLabel"
               data-i18n-placeholder="searchPlaceholder"
               placeholder="搜索文章标题、摘要或作者..."
             />
@@ -126,7 +127,7 @@
             <button class="pill" data-filter="starred" data-i18n="filterStarred">收藏</button>
           </div>
           <div class="filter-subbar">
-            <select id="timeFilterSelect" class="time-select">
+            <select id="timeFilterSelect" class="time-select" data-i18n-title="timeFilterLabel">
               <option value="all" data-i18n="timeAll">全部时间</option>
               <option value="today" data-i18n="timeToday">24 小时内</option>
               <option value="7d" data-i18n="time7d">近 7 天</option>
@@ -166,7 +167,7 @@
       </div>
 
       <div id="readerEmpty" class="reader-empty">
-        <img src="icons/icon128.png" alt="Lumina RSS" class="empty-logo" />
+        <img src="icons/icon128.png" alt="" class="empty-logo" />
         <h3 id="readerEmptyTitle" data-i18n="emptyReaderTitle">选择一篇文章开始阅读</h3>
         <p id="readerEmptyDesc" data-i18n="emptyReaderHint">使用键盘 J / K 快速切换文章，M 切换已读，S 收藏，O 打开原文。</p>
         <div id="onboardingActions" class="onboarding-actions" hidden>
@@ -194,7 +195,7 @@
     <div class="modal-card" role="dialog" aria-modal="true" aria-labelledby="feedModalTitle">
       <div class="modal-header">
         <h3 id="feedModalTitle" data-i18n="addFeedTitle">添加 RSS / Atom 订阅源</h3>
-        <button class="btn btn-ghost btn-icon" data-close="feedModal" data-i18n-title="close"><span data-icon="close"></span></button>
+        <button class="btn btn-ghost btn-icon" data-close="feedModal" data-i18n-title="close" title="关闭"><span data-icon="close"></span></button>
       </div>
       <form id="feedForm" class="modal-body">
         <input type="hidden" id="editFeedId" />
@@ -224,7 +225,7 @@
     <div class="modal-card modal-card-wide" role="dialog" aria-modal="true" aria-labelledby="filterModalTitle">
       <div class="modal-header">
         <h3 id="filterModalTitle" data-i18n="filterRulesTitle">文章过滤规则</h3>
-        <button class="btn btn-ghost btn-icon" data-close="filterModal" data-i18n-title="close"><span data-icon="close"></span></button>
+        <button class="btn btn-ghost btn-icon" data-close="filterModal" data-i18n-title="close" title="关闭"><span data-icon="close"></span></button>
       </div>
       <div class="modal-body">
         <div id="filterEditBanner" class="filter-edit-banner" hidden>
@@ -289,7 +290,7 @@
     <div class="modal-card" role="dialog" aria-modal="true" aria-labelledby="settingsModalTitle">
       <div class="modal-header">
         <h3 id="settingsModalTitle" data-i18n="settingsTitle">阅读器设置</h3>
-        <button class="btn btn-ghost btn-icon" data-close="settingsModal" data-i18n-title="close"><span data-icon="close"></span></button>
+        <button class="btn btn-ghost btn-icon" data-close="settingsModal" data-i18n-title="close" title="关闭"><span data-icon="close"></span></button>
       </div>
       <div class="modal-body">
         <label class="field">

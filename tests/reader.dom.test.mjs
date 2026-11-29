@@ -843,6 +843,66 @@ assert.equal(
 );
 assertNoToast('malformed article');
 
+// A flag write that is still in flight must survive another context's flags write: the row
+// used to lose its star (and its count) while the click was in flight, because the incoming
+// table was applied over the article the user had just toggled.
+byId('searchInput').value = '';
+byId('searchInput').dispatchEvent({ type: 'input', target: byId('searchInput') });
+for (const nav of byId('appShell').querySelectorAll('.nav-item[data-view]')) {
+  if (nav.dataset.view === 'all') nav.dispatchEvent({ type: 'click', target: nav });
+}
+await tick(160);
+const starTarget = byId('articleList').querySelector('.article-card[data-article-id="a1"]');
+assert.ok(starTarget, 'article a1 is listed again before the flag write is exercised');
+let releaseFlagWrite;
+const heldFlagWrite = new Promise((resolve) => { releaseFlagWrite = resolve; });
+const heldBackup = globalThis.chrome.runtime.sendMessage;
+globalThis.chrome.runtime.sendMessage = async (message) => (
+  message?.type === 'SET_ARTICLE_FLAGS' ? heldFlagWrite : heldBackup(message)
+);
+const starButton = starTarget.querySelector('[data-card-action="star"]');
+starButton.dispatchEvent({ type: 'click', target: starButton });
+await tick(20);
+assert.equal(
+  byId('articleList').querySelector('.article-card[data-article-id="a1"] [data-card-action="star"]')
+    .classList.contains('starred'),
+  true,
+  'the click paints immediately, before the write settles'
+);
+for (const listener of storageListeners) listener({ articleFlags: { newValue: {} } }, 'local');
+await tick(20);
+assert.equal(
+  byId('articleList').querySelector('.article-card[data-article-id="a1"] [data-card-action="star"]')
+    .classList.contains('starred'),
+  true,
+  'an in-flight star is not erased by another context writing the flags table'
+);
+assert.equal(byId('countStarred').textContent, '1', 'and the sidebar count agrees with the card');
+releaseFlagWrite({ ok: true });
+await tick(20);
+globalThis.chrome.runtime.sendMessage = heldBackup;
+
+// A rejected flag write must be rolled back instead of leaving the reader claiming a state
+// the store never accepted (the extension was reloaded underneath the tab).
+const rejectBackup = globalThis.chrome.runtime.sendMessage;
+globalThis.chrome.runtime.sendMessage = async (message) => (
+  message?.type === 'SET_ARTICLE_FLAGS'
+    ? { ok: false, error: 'no context' }
+    : rejectBackup(message)
+);
+const revertedCard = byId('articleList').querySelector('.article-card[data-article-id="a1"]');
+const revertedStar = revertedCard.querySelector('[data-card-action="star"]');
+revertedStar.dispatchEvent({ type: 'click', target: revertedStar });
+await tick(20);
+assert.equal(
+  byId('articleList').querySelector('.article-card[data-article-id="a1"] [data-card-action="star"]')
+    .classList.contains('starred'),
+  true,
+  'a rejected un-star is rolled back to the starred state'
+);
+assert.notEqual(toast.textContent, '', 'a rejected write tells the user instead of failing silently');
+globalThis.chrome.runtime.sendMessage = rejectBackup;
+
 // A tab left open across an extension update must say so instead of failing silently
 delete globalThis.chrome.runtime.id;
 doc.visibilityState = 'visible';
@@ -851,4 +911,4 @@ await tick(10);
 assert.equal(toast.textContent, '扩展已更新，请刷新此页面');
 
 console.error = originalError;
-console.log(`READER DOM SMOKE PASSED: initial render, collapse toggle, language switch, article selection, mark-all-read, feed menu actions, live rule recompilation, filtered-article reading, dialog focus/backdrop, resizer keys, settings and filter modals, search (${sent.length} background messages).`);
+console.log(`READER DOM SMOKE PASSED: initial render, collapse toggle, language switch, article selection, mark-all-read, feed menu actions, live rule recompilation, filtered-article reading, dialog focus/backdrop, resizer keys, optimistic flag writes (kept and rolled back), settings and filter modals, search (${sent.length} background messages).`);

@@ -24,6 +24,9 @@
   --danger: #dc2626;
   --danger-soft: #fee2e2;
   --star: #f59e0b;
+  /* Readable amber for a starred marker drawn as a 1.9px stroke on a light card (4.9:1);
+     `--star` itself is a fill colour and only reaches 2.15:1 there. */
+  --star-ink: #b45309;
 
   --shadow-md: 0 8px 24px rgba(15, 23, 42, 0.12);
   --radius-sm: 6px;
@@ -34,7 +37,12 @@
   --font-mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
 }
 
-/* Explicit dark override */
+/* Explicit dark override.
+ *
+ * Kept as its own block (instead of collapsing both palettes into `light-dark()`) so an
+ * older Chromium without that function still gets a complete colour set: the values below
+ * are the same as the `prefers-color-scheme` block further down, and the two have to be
+ * kept in sync by hand when a token changes. */
 :root[data-theme="dark"] {
   color-scheme: dark;
   --bg-app: #0b1120;
@@ -57,11 +65,13 @@
   --danger: #f87171;
   --danger-soft: rgba(248, 113, 113, 0.16);
   --star: #fbbf24;
+  --star-ink: #fbbf24;
 
   --shadow-md: 0 12px 32px rgba(0, 0, 0, 0.45);
 }
 
-/* Automatic Browser / OS dark mode (instant before JS hydration) */
+/* Automatic Browser / OS dark mode (instant before JS hydration).
+ * Same token values as `:root[data-theme="dark"]` above — see the note there. */
 @media (prefers-color-scheme: dark) {
   :root:not([data-theme="light"]) {
     color-scheme: dark;
@@ -85,8 +95,9 @@
     --danger: #f87171;
     --danger-soft: rgba(248, 113, 113, 0.16);
     --star: #fbbf24;
+    --star-ink: #fbbf24;
 
-      --shadow-md: 0 12px 32px rgba(0, 0, 0, 0.45);
+    --shadow-md: 0 12px 32px rgba(0, 0, 0, 0.45);
   }
 }
 
@@ -185,14 +196,43 @@ a:hover {
 }
 
 .btn-primary {
-  background: var(--accent);
-  border-color: var(--accent);
+  /* `--accent` carrying white text is 3.56:1 — below AA for the 13px label every primary
+     action uses. The resting fill is the same orange one step darker (5.18:1 with white),
+     and hover goes one step darker again, so the button still reads as "the orange one". */
+  background: var(--accent-hover);
+  border-color: var(--accent-hover);
   color: #ffffff;
 }
 
 .btn-primary:hover:not(:disabled) {
+  background: var(--accent-text);
+  border-color: var(--accent-text);
+}
+
+/* Dark mode flips the pair: the accent there is a light orange, so the label has to be
+   dark (6.27:1) instead of white (2.80:1). */
+:root[data-theme="dark"] .btn-primary {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: var(--bg-app);
+}
+
+:root[data-theme="dark"] .btn-primary:hover:not(:disabled) {
   background: var(--accent-hover);
   border-color: var(--accent-hover);
+}
+
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) .btn-primary {
+    background: var(--accent);
+    border-color: var(--accent);
+    color: var(--bg-app);
+  }
+
+  :root:not([data-theme="light"]) .btn-primary:hover:not(:disabled) {
+    background: var(--accent-hover);
+    border-color: var(--accent-hover);
+  }
 }
 
 .btn-ghost {

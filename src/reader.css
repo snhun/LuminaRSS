@@ -73,6 +73,10 @@ html, body {
 .brand-title {
   font-size: 15px;
   font-weight: 700;
+  /* `min-width: 0` is what lets the ellipsis actually fire: a flex item defaults to
+     `min-width: auto`, i.e. its full nowrap content width, so the header grew instead of
+     the wordmark truncating. */
+  min-width: 0;
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -250,6 +254,8 @@ html, body {
 }
 
 .feed-name {
+  /* Without this the row grew to the longest feed title and painted over the unread badge. */
+  min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -487,6 +493,8 @@ html, body {
   margin: 0;
   font-size: 15px;
   font-weight: 700;
+  /* A long feed name used to spill over the "mark all read" button next to it. */
+  min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -525,6 +533,13 @@ html, body {
 .search-input:focus {
   border-color: var(--accent);
   background: var(--bg-surface);
+}
+
+/* `outline: none` above removes the ring the shared `:focus-visible` rule draws, which left
+   keyboard users with a 1px border change as the only cue. */
+.search-input:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
 }
 
 .filter-btn {
@@ -579,6 +594,11 @@ html, body {
 
 .time-select:focus {
   border-color: var(--accent);
+}
+
+.time-select:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
 }
 
 .sort-btn {
@@ -692,7 +712,10 @@ html, body {
   border: none;
   border-radius: var(--radius-sm);
   background: transparent;
-  color: var(--border-strong);
+  /* `--border-strong` is a hairline colour (1.48:1 on the card): fine for a divider, but this
+     glyph is the list's only starring affordance, so it uses the neutral-icon colour the
+     feed fallback glyph already uses (4.76:1). */
+  color: var(--text-muted);
   cursor: pointer;
   line-height: 1;
 }
@@ -703,7 +726,9 @@ html, body {
 }
 
 .card-star-btn.starred {
-  color: var(--star);
+  /* The amber highlight is 2.15:1 against a white card, so the filled star also needs a
+     readable outline colour; the fill below carries the "starred" signal. */
+  color: var(--star-ink);
 }
 
 .card-star-btn.starred .ui-icon {
@@ -902,6 +927,8 @@ html, body {
   --content-max: 62%;
 }
 
+/* Same value as the base rule on purpose: the three settings are declared as a symmetric
+   trio, so "medium" is readable here instead of having to be inferred from the default. */
 .article-reader.width-medium {
   --content-max: 78%;
 }
@@ -1124,6 +1151,11 @@ html, body {
   border-color: var(--accent);
 }
 
+.field input:focus-visible, .field select:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+
 .checkbox-field {
   display: flex;
   align-items: flex-start;
@@ -1198,10 +1230,15 @@ html, body {
   font-weight: 600;
   color: var(--text-secondary);
   text-align: left;
+}
+
+/* The collapsed group is a <button>; the always-open "我的规则" header is a plain <div>, so
+   the pointer affordance is scoped or it invites a click that does nothing. */
+button.filter-group-head {
   cursor: pointer;
 }
 
-.filter-group-head:hover {
+button.filter-group-head:hover {
   color: var(--text-primary);
 }
 
@@ -1272,14 +1309,13 @@ html, body {
   color: var(--text-muted);
 }
 
-.rule-tag-edited {
-  color: var(--accent-text);
-  background: var(--accent-soft);
-  border-color: transparent;
-}
-
-/* How many stored articles a built-in rule touches: the evidence behind the toggle. */
-.rule-tag-count {
+/* The "accent" chip family. Every action of the rule form has a colour: markRead used to be
+   the only one without a rule, so it rendered as the neutral grey tag. */
+.rule-tag-edited,
+.rule-tag-count,
+.rule-tag-highlight,
+.rule-tag-star,
+.rule-tag-markRead {
   color: var(--accent-text);
   background: var(--accent-soft);
   border-color: transparent;
@@ -1298,6 +1334,10 @@ html, body {
   max-height: 260px;
   overflow-y: auto;
   scrollbar-width: thin;
+  /* Room for the 2px+1px focus ring of the first and last row, which a scrollport
+     otherwise clips at either end. */
+  padding: 3px 3px 3px 1px;
+  margin: -3px 0;
 }
 
 .filter-rules-empty {
@@ -1356,13 +1396,6 @@ html, body {
 .rule-tag-hide {
   color: var(--danger);
   background: var(--danger-soft);
-  border-color: transparent;
-}
-
-.rule-tag-highlight,
-.rule-tag-star {
-  color: var(--accent-text);
-  background: var(--accent-soft);
   border-color: transparent;
 }
 

@@ -130,10 +130,26 @@ function resolveUrlValue(rawValue, baseUrl) {
   return decoded;
 }
 
+/**
+ * One cached matcher per attribute name. `readAttribute` runs for every `<img>` in a body
+ * (and the lazy-source probe calls it four times per tag), so rebuilding the RegExp each time
+ * meant thousands of compilations for an image-heavy article. The names are literals from
+ * this module, so nothing user-controlled ever reaches `new RegExp`.
+ */
+const ATTRIBUTE_READERS = new Map();
+
+function attributeReader(name) {
+  let re = ATTRIBUTE_READERS.get(name);
+  if (!re) {
+    re = new RegExp(`(?:^|[\\s/])${name}\\s*=\\s*(?:"([^"]*)"|'([^']*)'|([^\\s>]+))`, 'i');
+    ATTRIBUTE_READERS.set(name, re);
+  }
+  return re;
+}
+
 /** Read one attribute value out of the raw attribute string (quoted or bare). */
 function readAttribute(attrs, name) {
-  const re = new RegExp(`(?:^|[\\s/])${name}\\s*=\\s*(?:"([^"]*)"|'([^']*)'|([^\\s>]+))`, 'i');
-  const match = attrs.match(re);
+  const match = attributeReader(name).exec(attrs);
   return match ? (match[1] ?? match[2] ?? match[3] ?? '') : '';
 }
 

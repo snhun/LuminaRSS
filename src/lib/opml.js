@@ -2,6 +2,7 @@
  * OPML 2.0 Importer and Exporter (pure JS, no DOMParser dependency).
  */
 import { parseAttributes, stripXmlComments } from './parser.js';
+import { normalizeFeedInputUrl } from './url.js';
 
 function escapeXml(str) {
   return String(str || '')
@@ -10,20 +11,6 @@ function escapeXml(str) {
     .replace(/>/g, '&gt;')
     .replace(/"/g, '&quot;')
     .replace(/'/g, '&apos;');
-}
-
-/**
- * `feed://` (and its podcast cousins) is a common spelling in exports from older readers.
- * It means "the HTTP URL that follows", not a distinct protocol, so it is normalised instead
- * of being dropped as a non-http(s) entry.
- */
-function normalizeXmlUrl(raw) {
-  const url = String(raw || '').trim();
-  if (!url) return '';
-  const prefixed = url.match(/^(?:feed|itpc|pcast):(.*)$/i);
-  if (!prefixed) return url;
-  const rest = prefixed[1].replace(/^\/\//, '');
-  return /^https?:\/\//i.test(rest) ? rest : `https://${rest}`;
 }
 
 /**
@@ -57,7 +44,9 @@ export function parseOpml(xmlText, defaultFolder = '') {
     }
 
     const attrs = parseAttributes(attrStr);
-    const xmlUrl = normalizeXmlUrl(attrs.xmlurl);
+    // `feed://` (and the podcast spellings) are a common export convention; the shared helper
+    // rewrites them to the HTTP URL they mean and canonicalises the rest.
+    const xmlUrl = normalizeFeedInputUrl(attrs.xmlurl);
     const title = (attrs.title || attrs.text || '').trim();
 
     if (xmlUrl) {

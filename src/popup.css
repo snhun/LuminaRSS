@@ -26,6 +26,8 @@ body {
 .brand-name {
   font-weight: 700;
   font-size: 14px;
+  /* Lets the ellipsis fire instead of the header pushing the action buttons out. */
+  min-width: 0;
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -144,6 +146,12 @@ body {
   border-color: var(--accent);
 }
 
+/* The base rule sets `outline: none`, which removed the shared `:focus-visible` ring. */
+.quick-add input:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+
 .article-list {
   display: flex;
   flex-direction: column;
@@ -188,6 +196,7 @@ body {
 }
 
 .article-feed {
+  min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;

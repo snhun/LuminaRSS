@@ -2265,4 +2265,68 @@ try {
   else delete globalThis.chrome.scripting;
 }
 
-console.log('ALL TESTS PASSED: parser (root-element format detection, item cap, type coercion, position- and clock-independent item ids, CDATA boundaries, Unix epoch window), HTML discovery, strict XSS sanitizer (comment-split tags, glued attributes, lazy-image promotion, click beacons, quoted ">", slash-separated attributes, class-stripping), bounded excerpts, filter rules (ReDoS and quantified-alternation guard, /path/ fallback, deterministic ids), reader view derivation (filter/count/change signatures, J/K neighbour selection), HTTP charset + byte-ceiling helpers, storage (cleanup tombstones and their recency cap, pinned-article retention, quota recovery with tombstones, flag-only writes + hydration, legacy stores, badge dedupe, row normalisation, tag-safe body cap, per-write body budget, global budget eviction, usage readout), feed cap, refresh back-off, shared refresh summary, layout preferences, collapsed-header summary, OPML (feed:// schemes, duplicate collapsing, flat round trip), i18n, CSS regression (reading-pane containment), localised errors, JS syntax, CSP/i18n/a11y wiring, bilingual README + Chinese release notes, settings wiring, article-width CSS, manifest contract, single-sourced version, build validation, CI runtime, and build stamping verified.');
+// 59. An unchanged rule set keeps its compiled identity: the per-article hidden verdict is
+// cached against that identity, so handing out a fresh object per storage reload recomputed
+// every verdict on every read toggle (three full passes over the library instead of one).
+const memoRules = [{ id: 'm1', pattern: 'spam', field: 'title', action: 'hide', enabled: true }];
+const memoFirst = compileFilterRules(memoRules, {});
+assert.equal(compileFilterRules(memoRules, {}), memoFirst, 'the same rule set reuses the compiled object');
+assert.notEqual(
+  compileFilterRules([{ ...memoRules[0], pattern: 'junk' }], {}),
+  memoFirst,
+  'an edited pattern must produce a different compiled set'
+);
+assert.notEqual(
+  compileFilterRules([...memoRules, { id: 'm2', pattern: 'x', field: 'title', action: 'hide', enabled: true }], {}),
+  memoFirst,
+  'an added rule must produce a different compiled set'
+);
+assert.notEqual(
+  compileFilterRules(memoRules, { builtinFilters: false }),
+  memoFirst,
+  'the built-in pack is part of the cached identity'
+);
+const memoArticle = { id: 'memo1', feedId: 'f1', title: 'spam 一周精选', excerpt: '', author: '' };
+assert.equal(isArticleHidden(memoArticle, compileFilterRules(memoRules, {})), true, 'memoised rules still hide');
+assert.equal(
+  isArticleHidden({ ...memoArticle, filterExempt: true }, compileFilterRules(memoRules, {})),
+  false,
+  'the cache never outlives a "keep this" flag'
+);
+
+// 60. Two feed addresses that hash to the same 32-bit id must not fuse into one subscription:
+// articles, filter scopes and the sidebar all key on the feed id.
+const collidingId = storageMod.makeFeedId('https://a.test/feed');
+assert.equal(
+  storageMod.uniqueFeedId('https://a.test/feed', []),
+  collidingId,
+  'an unused hash is used as-is (subscription ids stay deterministic)'
+);
+assert.equal(
+  storageMod.uniqueFeedId('https://a.test/feed', [{ id: collidingId }]),
+  `${collidingId}_2`,
+  'a collision gets a suffix instead of overwriting the other feed'
+);
+assert.equal(
+  storageMod.uniqueFeedId('https://a.test/feed', [{ id: collidingId }, { id: `${collidingId}_2` }]),
+  `${collidingId}_3`,
+  'the suffix keeps counting past the first free slot'
+);
+
+// 61. A clean tombstone map is handed back untouched, so a library with thousands of deleted
+// ids is not rebuilt on every storage read; a damaged one is still repaired by value.
+const cleanGraves = { a1: 'f1', a2: '' };
+assert.equal(storageMod.sanitizeArticleGraves(cleanGraves), cleanGraves, 'a valid map is not copied');
+assert.deepEqual(storageMod.sanitizeArticleGraves(null), {});
+assert.deepEqual(storageMod.sanitizeArticleGraves([]), {}, 'an array is not a tombstone map');
+const dirtyGraves = JSON.parse('{"a1":"f1","__proto__":"f2","a2":5}');
+const cleanedGraves = storageMod.sanitizeArticleGraves(dirtyGraves);
+assert.deepEqual(Object.keys(cleanedGraves), ['a1', 'a2'], 'unsafe keys are dropped, the rest survives');
+assert.equal(cleanedGraves.a2, '', 'a non-string owner is normalised instead of kept');
+const oversizedGraves = {};
+for (let i = 0; i < storageMod.MAX_ARTICLE_GRAVES + 5; i += 1) oversizedGraves[`g${i}`] = 'f1';
+const cappedGraves = storageMod.sanitizeArticleGraves(oversizedGraves);
+assert.equal(Object.keys(cappedGraves).length, storageMod.MAX_ARTICLE_GRAVES, 'an oversized map keeps the newest');
+assert.ok(cappedGraves[`g${storageMod.MAX_ARTICLE_GRAVES + 4}`], 'the newest tombstone is the one kept');
+
+console.log('ALL TESTS PASSED: parser (root-element format detection, item cap, type coercion, position- and clock-independent item ids, CDATA boundaries, Unix epoch window), HTML discovery, strict XSS sanitizer (comment-split tags, glued attributes, lazy-image promotion, click beacons, quoted ">", slash-separated attributes, class-stripping), bounded excerpts, filter rules (ReDoS and quantified-alternation guard, /path/ fallback, deterministic ids), reader view derivation (filter/count/change signatures, J/K neighbour selection), HTTP charset + byte-ceiling helpers, storage (cleanup tombstones and their recency cap, pinned-article retention, quota recovery with tombstones, flag-only writes + hydration, legacy stores, badge dedupe, row normalisation, tag-safe body cap, per-write body budget, global budget eviction, usage readout), feed cap, refresh back-off, shared refresh summary, rule-set memo identity, feed-id collision suffixes, tombstone-map fast path, layout preferences, collapsed-header summary, OPML (feed:// schemes, duplicate collapsing, flat round trip), i18n, CSS regression (reading-pane containment), localised errors, JS syntax, CSP/i18n/a11y wiring, bilingual README + Chinese release notes, settings wiring, article-width CSS, manifest contract, single-sourced version, build validation, CI runtime, and build stamping verified.');

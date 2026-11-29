@@ -8,7 +8,13 @@ import {
   openReaderPage,
   detectActiveTabFeeds,
 } from './lib/browser-api.js';
-import { getStorageState, normalizeFeedUrl, STORAGE_DATA_KEYS, MAX_FEEDS } from './lib/storage.js';
+import {
+  getStorageState,
+  normalizeFeedUrl,
+  normalizeFeedInputUrl,
+  STORAGE_DATA_KEYS,
+  MAX_FEEDS,
+} from './lib/storage.js';
 import { compileFilterRules } from './lib/filters.js';
 import { hydrateIcons, setIcon, themeIconName } from './lib/icons.js';
 import { collectUnread } from './lib/view.js';
@@ -286,7 +292,8 @@ els.refreshBtn.addEventListener('click', async () => {
 
 els.quickAddForm.addEventListener('submit', async (e) => {
   e.preventDefault();
-  const url = els.quickAddInput.value.trim();
+  // Accepts `feed://` / `feed:https://` spellings as well, which older readers export.
+  const url = normalizeFeedInputUrl(els.quickAddInput.value);
   if (!/^https?:\/\//i.test(url)) {
     showToast(t('errorInvalidUrl'));
     return;

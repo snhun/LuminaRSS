@@ -26,6 +26,9 @@ const store = new Map([
 ]);
 
 const sent = [];
+// Every `tabs.update` is recorded: the reuse path must focus an open reader without
+// navigating it away from the article it is showing.
+const tabUpdates = [];
 let createdTabs = 0;
 globalThis.chrome = {
   runtime: {
@@ -64,7 +67,7 @@ globalThis.chrome = {
   tabs: {
     // The popup runs on this tab, which advertises one feed (see `scripting` below).
     query: async () => ([{ id: 11, url: 'https://blog.test/post', active: true, currentWindow: true }]),
-    update: async () => ({}),
+    update: async (id, props) => { tabUpdates.push({ id, props }); return {}; },
     create: async () => { createdTabs += 1; return { id: 7 }; },
     sendMessage: async () => ({ ok: true }),
   },
@@ -164,6 +167,24 @@ const tabsBeforeReuse = createdTabs;
 byId('openReaderBtn').dispatchEvent({ type: 'click' });
 await tick(20);
 assert.equal(createdTabs, tabsBeforeReuse, 'an existing reader tab must be reused, not duplicated');
+const reuseCall = tabUpdates.filter((call) => call.id === 9).pop();
+assert.ok(reuseCall, 'the open reader tab is the one that gets focused');
+assert.equal(
+  reuseCall.props.url,
+  undefined,
+  'focusing an open reader must not navigate it: a bare reader.html URL reloaded the page and closed the article being read'
+);
 expectNoError('open reader (reuse)');
+
+// Deep link into a reader that cannot take the jump yet (still booting) has to navigate.
+globalThis.chrome.tabs.sendMessage = async () => ({ ok: false });
+const deepTarget = byId('articleList').querySelector('.article-item[data-article-id]');
+const updatesBeforeDeepLink = tabUpdates.length;
+deepTarget.dispatchEvent({ type: 'click', target: deepTarget });
+await tick(20);
+const deepCall = tabUpdates.slice(updatesBeforeDeepLink).find((call) => call.props.url);
+assert.ok(deepCall, 'a reader that did not confirm the jump is navigated to the deep link');
+assert.match(deepCall.props.url, /reader\.html\?article=/, 'the deep link carries the article id');
+assert.equal(createdTabs, tabsBeforeReuse, 'the jump still happens in the existing tab');
 
 console.log(`POPUP DOM SMOKE PASSED: render, theme/language toggles, refresh, quick add (${sent.length} background messages).`);
