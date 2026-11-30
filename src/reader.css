@@ -272,7 +272,7 @@ html, body {
   padding: 0 4px;
   border-radius: 999px;
   background: var(--danger-soft);
-  color: var(--danger);
+  color: var(--danger-ink);
   font-size: 10px;
   font-weight: 700;
   line-height: 15px;
@@ -653,8 +653,8 @@ html, body {
 }
 
 .article-card.is-read .card-excerpt {
+  /* No opacity: `--text-muted` is already 4.76:1, and fading it took the excerpt below AA. */
   color: var(--text-muted);
-  opacity: 0.85;
 }
 
 .card-top {
@@ -765,7 +765,7 @@ html, body {
   font-size: 11px;
   padding: 1px 6px;
   border-radius: 4px;
-  color: var(--danger);
+  color: var(--danger-ink);
   background: var(--danger-soft);
 }
 
@@ -1340,7 +1340,8 @@ button.filter-group-head:hover {
 }
 
 .rule-tag-count.is-muted {
-  color: var(--text-muted);
+  /* On the rule row's `--bg-subtle`, `--text-muted` is 4.34:1 — `--text-secondary` is 6.9:1. */
+  color: var(--text-secondary);
   background: transparent;
   border-color: var(--border-color);
 }
@@ -1375,8 +1376,15 @@ button.filter-group-head:hover {
   border: 1px solid var(--border-color);
 }
 
+/* "Off" is said with the border and the pattern colour, not by fading the whole row: `opacity`
+   dragged the 11px tags down to 2.5:1, which is below any readable threshold. */
 .filter-rule-item.is-disabled {
-  opacity: 0.55;
+  background: transparent;
+  border-style: dashed;
+}
+
+.filter-rule-item.is-disabled .filter-rule-pattern {
+  color: var(--text-secondary);
 }
 
 .filter-rule-info {
@@ -1412,7 +1420,7 @@ button.filter-group-head:hover {
 }
 
 .rule-tag-hide {
-  color: var(--danger);
+  color: var(--danger-ink);
   background: var(--danger-soft);
   border-color: transparent;
 }

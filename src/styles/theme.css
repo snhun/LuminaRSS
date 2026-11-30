@@ -23,6 +23,9 @@
 
   --danger: #dc2626;
   --danger-soft: #fee2e2;
+  /* `--danger` on `--danger-soft` is 3.95:1 — fine for a hairline, too weak for the 10–13px
+     labels that sit on it (error badge, danger button, "hidden by rule" chip). */
+  --danger-ink: #b91c1c;
   --star: #f59e0b;
   /* Readable amber for a starred marker drawn as a 1.9px stroke on a light card (4.9:1);
      `--star` itself is a fill colour and only reaches 2.15:1 there. */
@@ -64,6 +67,7 @@
 
   --danger: #f87171;
   --danger-soft: rgba(248, 113, 113, 0.16);
+  --danger-ink: #f87171;
   --star: #fbbf24;
   --star-ink: #fbbf24;
 
@@ -94,6 +98,7 @@
 
     --danger: #f87171;
     --danger-soft: rgba(248, 113, 113, 0.16);
+    --danger-ink: #f87171;
     --star: #fbbf24;
     --star-ink: #fbbf24;
 
@@ -249,7 +254,7 @@ a:hover {
 }
 
 .btn-danger {
-  color: var(--danger);
+  color: var(--danger-ink);
   border-color: transparent;
   background: var(--danger-soft);
 }

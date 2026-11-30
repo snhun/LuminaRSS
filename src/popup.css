@@ -120,7 +120,8 @@ body {
 
 .detected-url {
   font-size: 11px;
-  color: var(--text-muted);
+  /* 4.34:1 on `--bg-subtle` with `--text-muted`; the secondary tone is 6.9:1. */
+  color: var(--text-secondary);
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
