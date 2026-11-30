@@ -997,7 +997,7 @@ export async function getStorageUsage() {
 }
 
 /** Canonical feed addresses live in `url.js`; re-exported so callers keep one import site. */
-export { normalizeFeedUrl, normalizeFeedInputUrl } from './url.js';
+export { normalizeFeedUrl, normalizeFeedInputUrl, feedDedupeKey } from './url.js';
 
 export function makeFeedId(url) {
   let hash = 2166136261;

@@ -298,6 +298,76 @@ assert.equal(res.max, 100, 'the import reports the subscription cap');
 state = snapshot();
 assert.equal(state.feeds.length, 4);
 
+// A hole in the outline list must not abort the import. The OPML parser is user-supplied input;
+// a `null` where an object was expected used to throw on `entry.url`, lose every feed after the
+// bad row, and surface the raw "Cannot read properties of null" string in the UI.
+routes.set('https://junk-a.example/rss', feedResponse(rss('Junk A', [twoItems[0]])));
+routes.set('https://junk-b.example/rss', feedResponse(rss('Junk B', [twoItems[0]])));
+const beforeJunkImport = snapshot().feeds.length;
+res = await send({ type: 'IMPORT_FEEDS', entries: [
+  null,
+  { url: 'https://junk-a.example/rss', title: 'Junk A' },
+  'not an object',
+  undefined,
+  { url: 'https://junk-b.example/rss', title: 'Junk B' },
+] });
+assert.equal(res.ok, true, 'an import with holes in it still succeeds');
+assert.equal(res.added, 2, 'and keeps every usable entry');
+assert.equal(snapshot().feeds.length, beforeJunkImport + 2);
+await waitFor(() => Object.fromEntries(store).feeds
+  .filter((f) => /^https:\/\/junk-[ab]\.example/.test(f.url))
+  .every((f) => f.lastFetched > 0));
+
+// `/rss` and `/rss/` are one subscription. The OPML parser has always collapsed them, but the
+// importer used to re-expand them into two feeds — two fetches of one address, every article
+// stored twice under two feed ids, and no later pass able to merge them.
+routes.set('https://slash.example/rss', feedResponse(rss('Slash', [twoItems[0]])));
+routes.set('https://slash.example/rss/', feedResponse(rss('Slash', [twoItems[0]])));
+const feedsBeforeSlash = snapshot().feeds.length;
+res = await send({ type: 'IMPORT_FEEDS', entries: [
+  { url: 'https://slash.example/rss' },
+  { url: 'https://slash.example/rss/' },
+  { url: 'https://SLASH.example/rss' },
+] });
+assert.equal(res.added, 1, 'a trailing slash is the same subscription, not a second one');
+assert.equal(snapshot().feeds.length, feedsBeforeSlash + 1);
+assert.equal(
+  snapshot().feeds.filter((f) => /^https:\/\/slash\.example\/rss\/?$/.test(f.url)).length,
+  1,
+  'and only one row is stored'
+);
+// The add box agrees, so the same address cannot be added again by hand either.
+res = await send({ type: 'ADD_FEED', payload: { url: 'https://slash.example/rss/' } });
+assert.equal(res.ok, false);
+assert.equal(res.error, 'ALREADY_EXISTS');
+await waitFor(() => Object.fromEntries(store).feeds
+  .filter((f) => /^https:\/\/slash\.example/.test(f.url))
+  .every((f) => f.lastFetched > 0));
+
+// Five concurrent adds of one URL: a double-click, or the popup racing the reader. Exactly one
+// may claim the subscription — but the other four used to fetch the same feed first (the
+// existence check runs before the fetch, and the write is only serialised afterwards), so a
+// stray double-click cost five downloads. One fetch, one success, four honest refusals.
+routes.set('https://race.example/rss', feedResponse(rss('Race', [twoItems[0]])));
+const fetchesBeforeRace = fetchCount;
+const raceResults = await Promise.all(Array.from({ length: 5 }, () =>
+  send({ type: 'ADD_FEED', payload: { url: 'https://race.example/rss' } })));
+assert.equal(fetchesBeforeRace + 1, fetchCount, 'five concurrent adds share one fetch');
+assert.equal(raceResults.filter((r) => r.ok).length, 1, 'exactly one of them subscribes');
+assert.equal(
+  raceResults.filter((r) => !r.ok && r.error === 'ALREADY_EXISTS').length,
+  4,
+  'the others say "already subscribed" instead of claiming a second subscription'
+);
+assert.equal(
+  snapshot().feeds.filter((f) => /^https:\/\/race\.example/.test(f.url)).length,
+  1,
+  'and only one row is stored'
+);
+await waitFor(() => Object.fromEntries(store).feeds
+  .filter((f) => /^https:\/\/race\.example/.test(f.url))
+  .every((f) => f.lastFetched > 0));
+
 // ---------------------------------------------------------------- 9. read + delete semantics
 const blogArticles = state.articles.filter((a) => a.feedId === blogFeed.id);
 const starredId = blogArticles.find((a) => a.starred).id;

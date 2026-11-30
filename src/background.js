@@ -48,6 +48,7 @@ import {
   getFaviconUrl,
   normalizeFeedUrl,
   normalizeFeedInputUrl,
+  feedDedupeKey,
 } from './lib/storage.js';
 
 const ALARM_NAME = 'lumina_rss_refresh';
@@ -185,10 +186,11 @@ async function fetchFeedRaw(url, { etag, lastModified } = {}) {
  * the same subscription instead of duplicating it.
  */
 function isSameFeedUrl(feed, url) {
-  const needle = normalizeFeedUrl(url).toLowerCase();
+  // `feedDedupeKey` is what the OPML parser and the importer use too, so a file declaring both
+  // `/rss` and `/rss/` cannot slip through as two subscriptions.
+  const needle = feedDedupeKey(url);
   if (!needle) return false;
-  return normalizeFeedUrl(feed.url).toLowerCase() === needle
-    || normalizeFeedUrl(feed.idBase).toLowerCase() === needle;
+  return feedDedupeKey(feed.url) === needle || feedDedupeKey(feed.idBase) === needle;
 }
 
 /** Absolute http(s) URL of the response after redirects, or the requested URL. */
@@ -260,7 +262,38 @@ async function fetchAndParseFeed(feed, useConditionalHeaders = true, bodyLimit =
   };
 }
 
-async function addFeed({ url, title, folder }) {
+/**
+ * In-flight `ADD_FEED` calls, keyed by dedupe key.
+ *
+ * The existence check happens before the fetch (it has to: "already subscribed" is the more
+ * useful answer, and it is free). But the write is only serialised *after* the network round
+ * trip, so five concurrent adds of one URL — a double-click, or the popup racing the reader —
+ * each fetched the same feed before the first of them could claim the slot. Sharing the
+ * in-flight promise keeps one fetch. The followers report `ALREADY_EXISTS` rather than the
+ * leader's success: they did not add anything, and telling a caller "subscribed to X" for all
+ * five would be a lie.
+ */
+const activeFeedAdds = new Map();
+
+function addFeed(payload) {
+  const { url } = payload || {};
+  const key = feedDedupeKey(normalizeFeedInputUrl(url));
+  if (!key) return addFeedOnce(payload);
+  const running = activeFeedAdds.get(key);
+  if (running) {
+    return running.then(
+      () => { throw new Error('ALREADY_EXISTS'); },
+      (err) => { throw err; }
+    );
+  }
+  const job = addFeedOnce(payload).finally(() => {
+    activeFeedAdds.delete(key);
+  });
+  activeFeedAdds.set(key, job);
+  return job;
+}
+
+async function addFeedOnce({ url, title, folder }) {
   // `feed://` and the podcast spellings are accepted here too: the OPML importer has always
   // rewritten them, and a URL pasted from an older reader should not be rejected as invalid.
   let cleanUrl = normalizeFeedInputUrl(url);
@@ -887,24 +920,31 @@ async function importFeedList(entries) {
     const state = await getStorageState();
     const existingUrls = new Set();
     for (const feed of state.feeds) {
-      const url = normalizeFeedUrl(feed.url);
-      if (url) existingUrls.add(url.toLowerCase());
-      const idBase = normalizeFeedUrl(feed.idBase);
-      if (idBase) existingUrls.add(idBase.toLowerCase());
+      const url = feedDedupeKey(feed.url);
+      if (url) existingUrls.add(url);
+      const idBase = feedDedupeKey(feed.idBase);
+      if (idBase) existingUrls.add(idBase);
     }
     let count = 0;
     let limitSkipped = 0;
 
     for (const entry of entries) {
+      // An OPML file is user-supplied: a hole in the outline list (`null` where an object was
+      // expected) used to throw on `entry.url` and abort the whole import — every feed after
+      // the bad row was lost, and the UI showed a raw "Cannot read properties of null" string.
+      if (!entry || typeof entry !== 'object') continue;
       const cleanUrl = normalizeFeedUrl(entry.url);
       if (!cleanUrl || !/^https?:\/\//i.test(cleanUrl)) continue;
-      if (existingUrls.has(cleanUrl.toLowerCase())) continue;
+      // One key per address: `/rss` and `/rss/` are the same subscription here as they already
+      // are in the OPML parser, so a file that lists both imports once.
+      const dedupeKey = feedDedupeKey(cleanUrl);
+      if (!dedupeKey || existingUrls.has(dedupeKey)) continue;
       // A 5 MB OPML can hold tens of thousands of outlines; stop at the cap and report it.
       if (state.feeds.length >= MAX_FEEDS) {
         limitSkipped += 1;
         continue;
       }
-      existingUrls.add(cleanUrl.toLowerCase());
+      existingUrls.add(dedupeKey);
 
       state.feeds.push({
         id: uniqueFeedId(cleanUrl, state.feeds),

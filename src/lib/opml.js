@@ -2,7 +2,7 @@
  * OPML 2.0 Importer and Exporter (pure JS, no DOMParser dependency).
  */
 import { parseAttributes, stripXmlComments } from './parser.js';
-import { normalizeFeedInputUrl } from './url.js';
+import { normalizeFeedInputUrl, feedDedupeKey } from './url.js';
 
 function escapeXml(str) {
   return String(str || '')
@@ -60,7 +60,8 @@ export function parseOpml(xmlText, defaultFolder = '') {
     if (xmlUrl) {
       // One file often lists the same feed twice with and without a trailing slash; treating
       // those as two subscriptions would store every article of that feed twice.
-      const normalizedKey = xmlUrl.replace(/\/+$/, '').toLowerCase();
+      // The same key the store uses, so the parser and the importer agree on what is one feed.
+      const normalizedKey = feedDedupeKey(xmlUrl);
       if (/^https?:\/\//i.test(xmlUrl) && !seen.has(normalizedKey)) {
         seen.add(normalizedKey);
         results.push({

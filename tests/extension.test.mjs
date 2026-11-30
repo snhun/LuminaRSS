@@ -2635,6 +2635,27 @@ assert.equal(
   'a > inside an <outline> attribute still does not cut the tag short'
 );
 
+// 66b. One dedupe key for "is this the same subscription?", shared by the OPML parser, the
+// importer, `addFeed` and `isSameFeedUrl`. They used to disagree: the parser collapsed
+// `/rss` and `/rss/`, the store did not, so an OPML file declaring both was deduped on the way
+// in and re-expanded on the way out into two subscriptions — two fetches of one address, every
+// article stored twice under two feed ids, and no later pass able to merge them.
+assert.equal(storageMod.feedDedupeKey('https://a.example/rss'), storageMod.feedDedupeKey('https://a.example/rss/'), 'a trailing slash is the same feed');
+assert.equal(storageMod.feedDedupeKey('https://a.example/rss'), storageMod.feedDedupeKey('https://A.EXAMPLE/rss'), 'host case is the same feed');
+assert.equal(storageMod.feedDedupeKey('https://a.example/rss'), storageMod.feedDedupeKey('https://a.example/rss#frag'), 'a fragment is the same feed');
+assert.equal(storageMod.feedDedupeKey('https://a.example/'), storageMod.feedDedupeKey('https://a.example'), 'the site root is the same feed');
+// …but a query string selects a different feed, and so does a different path.
+assert.notEqual(storageMod.feedDedupeKey('https://a.example/rss'), storageMod.feedDedupeKey('https://a.example/rss?x=1'));
+assert.notEqual(storageMod.feedDedupeKey('https://a.example/rss'), storageMod.feedDedupeKey('https://a.example/rss2'));
+assert.equal(storageMod.feedDedupeKey(''), '');
+assert.equal(storageMod.feedDedupeKey(null), '');
+// The OPML parser now uses the same key, so a file declaring `/rss` and `/rss/` imports once.
+assert.equal(
+  parseOpml('<opml><body><outline text="A" xmlUrl="https://a.example/rss"/><outline text="B" xmlUrl="https://a.example/rss/"/></body></opml>').length,
+  1,
+  'one file cannot import the same feed twice'
+);
+
 // 65. The tag scanner must reach the end of every tag a browser would recognise, or the tag is
 // left unprocessed and keeps attributes the passes exist to remove.
 //   * `<img src="x"/>` — a self-closing slash with no space before it. Treating the slash as an
