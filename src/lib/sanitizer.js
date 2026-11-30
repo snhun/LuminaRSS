@@ -44,6 +44,11 @@ const EVENT_ATTR_RE = /(?:^|[\s/]+)on[a-z0-9_-]+\s*=\s*(?:"[^"]*"|'[^']*'|[^\s/>
 // class namespace (a feed could otherwise paint `.modal-backdrop` or `.toast` over the UI).
 const CLASS_ATTR_RE = /(?:^|[\s/]+)class\s*=\s*(?:"[^"]*"|'[^']*'|[^\s/>]+)/gi;
 const HTML_COMMENT_RE = /<!--[\s\S]*?-->/g;
+// A CDATA section that survived the feed parser (a JSON Feed carrying XML, hand-written
+// markup). HTML has no CDATA in the body: the browser turns the marker into a bogus comment
+// that swallows everything up to the next `>`, so `<p><![CDATA[<b>x</b>]]></p>` rendered as an
+// empty paragraph. Unwrapping keeps the text, and the passes below still vet its contents.
+const CDATA_WRAPPER_RE = /<!\[CDATA\[([\s\S]*?)\]\]>/g;
 const STRIP_BLOCK_RE = /<(script|style|noscript|iframe|object|embed|svg|math)\b[^>]*>[\s\S]*?<\/\1>/gi;
 // Attribute values are matched with their quotes, so a legitimate `>` inside a title or a
 // URL (`<a href="…?a>b">`) no longer truncates the tag and spills the rest as text.
@@ -73,6 +78,9 @@ export function isSafeHttpUrl(url) {
 function stripHtml(html) {
   if (!html) return '';
   const noBlocks = String(html)
+    // Same reason as `sanitizeHtml`: a leftover CDATA marker would otherwise swallow text up
+    // to the next `>` and leave `]]>` in the excerpt.
+    .replace(CDATA_WRAPPER_RE, '$1')
     .replace(STRIP_BLOCK_RE, ' ')
     .replace(/<[^>]+>/g, ' ');
   return decodeXmlEntities(noBlocks).replace(/\s+/g, ' ').trim();
@@ -251,6 +259,10 @@ function sanitizeTagAttributes(tagName, rawAttrs, baseUrl) {
 export function sanitizeHtml(rawHtml, baseUrl = '') {
   if (!rawHtml) return '';
   let html = String(rawHtml);
+
+  // 0. Unwrap XML CDATA so its contents are evaluated as the markup they claim to be instead
+  //    of being turned into a comment by the browser.
+  html = html.replace(CDATA_WRAPPER_RE, '$1');
 
   // 1. Remove HTML comments *first*. A comment can sit inside a tag name
   //    (`<scr<!-- -->ipt>`): browsers join the halves and run the result, so stripping
