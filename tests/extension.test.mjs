@@ -2742,4 +2742,83 @@ assert.equal(parseFeed(rssWithTitle('a').replace('https://x/1', hugeUrl), 'https
 const dataUrl = `data:text/html,${'x'.repeat(MAX_URL_CHARS)}`;
 assert.equal(parseFeed(rssWithTitle('a').replace('https://x/1', dataUrl), 'https://x/').items[0].link, '', 'a data-URL "link" is dropped');
 
+// 69. Raw-text elements are removed. Their content is not parsed as markup, and `<plaintext>`
+// has no closing tag at all — everything after it becomes text. Left in, one such tag swallowed
+// the rest of the article *and* the reader's own markup that followed it, so a body could blank
+// the page. The rest of the family (`<xmp>`, `<listing>`, `<noembed>`, `<noframes>`) is obsolete
+// but still honoured by every browser.
+for (const tag of ['plaintext', 'xmp', 'listing', 'noembed', 'noframes']) {
+  const out = sanitizeHtml(`<p>before</p><${tag}><b>hidden</b></${tag}><p>after</p>`, 'https://site.example/');
+  assert.equal(out.includes(`<${tag}`), false, `<${tag}> is removed`);
+  assert.ok(out.includes('<p>before</p>'), `<${tag}> does not swallow what came before it`);
+}
+// `<plaintext>` never closes, so the text after it must survive as text, not as markup.
+const plaintextOut = sanitizeHtml('<p>first</p><plaintext><p>second</p>', 'https://site.example/');
+assert.equal(plaintextOut, '<p>first</p><p>second</p>', 'the rest of the article survives a <plaintext>');
+
+// 70. Mutation-XSS: markup that a browser re-parses into something more dangerous than the
+// string pass inspected. None of these may leave a script, a handler or a javascript: URL.
+const mxssVectors = [
+  '<noscript><p title="</noscript><img src=x onerror=alert(1)>">',
+  '<svg><foreignObject><iframe src="javascript:alert(1)"></iframe></foreignObject></svg>',
+  '<math><mtext><script>alert(1)</script></mtext></math>',
+  '<template><script>alert(1)</script></template>',
+  '<form><button formaction="javascript:alert(1)">x</button></form>',
+  '<textarea></textarea><img src=x onerror=alert(1)>',
+  '<title></title><img src=x onerror=alert(1)>',
+  '<select><option><img src=x onerror=alert(1)></option></select>',
+  '<img src="x"\nonerror="alert(1)">',
+  '<![CDATA[<script>alert(1)</script>]]>',
+  '<scr<!---->ipt>alert(1)</scr<!---->ipt>',
+  '<a href="javascript&#x3a;alert(1)">x</a>',
+  '<a href="java&#10;script:alert(1)">x</a>',
+];
+for (const vector of mxssVectors) {
+  const out = sanitizeHtml(vector, 'https://site.example/');
+  const tags = (out.match(/<[a-zA-Z][^>]*>/g) || []).join(' ');
+  assert.equal(/<script/i.test(tags), false, `no script survives: ${vector.slice(0, 40)}`);
+  assert.equal(/\son[a-z]+\s*=/i.test(tags), false, `no handler survives: ${vector.slice(0, 40)}`);
+  assert.equal(
+    /(?:href|src|action|formaction)\s*=\s*["']?\s*javascript:/i.test(tags),
+    false,
+    `no javascript: URL survives: ${vector.slice(0, 40)}`
+  );
+}
+
+// 71. A handler with no value at all is still an attribute to the browser, and the stripper used
+// to require the `=`: `<keygen onload formaction=x>` came through with `onload` intact. A
+// valueless handler is an empty handler, so it has to go the same way.
+for (const vector of [
+  '<keygen onload formaction=/rel.png>x</keygen>',
+  '<audio onerror srcdoc=/rel.png>x</audio>',
+  '<video onload>x</video>',
+  '<p onclick>valueless</p>',
+  '<i onmouseover>x</i>',
+]) {
+  const out = sanitizeHtml(vector, 'https://site.example/');
+  const tags = (out.match(/<[a-zA-Z][^>]*>/g) || []).join(' ');
+  assert.equal(/\son[a-z]+\b/i.test(tags), false, `a valueless handler is removed: ${vector.slice(0, 40)}`);
+}
+
+// 72. Removing an attribute must not leave its `=` behind as a bare token. The unsafe-attribute
+// pattern excluded `/` from a bare value, so `formaction=/submit` matched only the name and the
+// rebuilt tag came out as `<keygen =/submit>` — inert, but markup nobody wrote.
+for (const vector of [
+  '<keygen formaction=/rel.png>x</keygen>',
+  '<div style=/x>y</div>',
+  '<video autoplay>z</video>',
+  '<img srcset=/a.jpg alt="ok">',
+]) {
+  const out = sanitizeHtml(vector, 'https://site.example/');
+  const tags = (out.match(/<[a-zA-Z][^>]*>/g) || []).join(' ');
+  assert.equal(/(?:^|[\s/])=/.test(tags), false, `no orphan "=" on the rebuilt tag: ${vector.slice(0, 40)}`);
+  assert.equal(/\s(?:style|srcset|formaction|autoplay)\b/i.test(tags), false, `the attribute is gone: ${vector.slice(0, 40)}`);
+}
+// A `/` inside a legitimate attribute value is still kept.
+assert.equal(
+  sanitizeHtml('<a href="/relative/path">x</a>', 'https://site.example/post/1').includes('href="https://site.example/relative/path"'),
+  true,
+  'a relative URL with slashes is resolved, not truncated'
+);
+
 console.log('ALL TESTS PASSED: parser (root-element format detection, item cap, type coercion, position- and clock-independent item ids, CDATA boundaries, Unix epoch window), HTML discovery, strict XSS sanitizer (comment-split tags, glued attributes, lazy-image promotion, click beacons, quoted ">", slash-separated attributes, class-stripping, leftover CDATA), bounded excerpts, filter rules (ReDoS and quantified-alternation guard, /path/ fallback, deterministic ids), reader view derivation (filter/count/change signatures, bounded list window, pane fitting at narrow windows, J/K neighbour selection), HTTP charset + byte-ceiling helpers, storage (cleanup tombstones and their recency cap, pinned-article retention, quota recovery with tombstones (both stages), flag-only writes + hydration, legacy stores, badge dedupe, row normalisation, duplicated feed ids, tag-safe body cap, per-write body budget, global budget eviction, usage readout), feed cap, refresh back-off, shared refresh summary, rule-set memo identity, feed-id collision suffixes, tombstone-map fast path, layout preferences, collapsed-header summary, OPML (feed:// schemes, duplicate collapsing, flat round trip), i18n, CSS regression (reading-pane containment), localised errors, JS syntax, CSP/i18n/a11y wiring, bilingual README + Chinese release notes, settings wiring, dark-palette drift, article-width CSS, manifest contract, single-sourced version, build validation, CI runtime, and build stamping verified.');

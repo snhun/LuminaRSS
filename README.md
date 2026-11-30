@@ -187,6 +187,15 @@ node scripts/build.mjs            # 产出 dist/ 下的 Chromium 与 Firefox 包
   `parser.js` / `opml.js` / 摘要里的 `stripHtml` 有同一类问题（未闭合的 `<link`、`<outline`、
   `<title`，以及正文里根本没有 `>` 的情况），修法一致：**裸值字符类一律排除 `<`**。
   这些都有测试守着，`npm test` 会按时间预算判定，退化即失败。
+- **清洗分两层，第二层（DOM）不是装饰**。正则层看不见"解析之后才成形"的东西：属性名粘在
+  引号后、`data-i18n*` 这类改名钩子、以及浏览器自己的重解析规则。所以正文挂载前还有一遍
+  `scrubDomSubtree` 在真实 DOM 上再扫一次，两层共用同一份 `FORBIDDEN_TAGS` /
+  `UNSAFE_ATTRIBUTES`，不会各自漂移。这两层以前**没有被测试覆盖**——`tests/dom-shim.mjs`
+  的 `DOMParser` 返回空 body，于是"挂载正文"的断言永远对着空节点通过。现在 shim 真的解析
+  HTML，`tests/reader-body-mount.dom.test.mjs` 会检查挂载后的树。
+- **原始文本元素（`<plaintext>`/`<xmp>`/`<listing>`/`<noembed>`/`<noframes>`）整条移除**。
+  它们的内容不按标记解析，而 `<plaintext>` 根本没有闭合标签——之后的一切都变成文本。留着它们，
+  一条 `<plaintext>` 就能吞掉正文剩余部分以及紧随其后的阅读器自身结构。
 - **短文本字段在解析时就截断**（标题 512 字、作者 256 字、URL 4096 字符）。这些字段每篇文章
   都要存一份、每个订阅源都要存一份、而且永久保存，所以无上限不只是渲染问题：一个把标题
   补到 5000 字的源，单订阅就要 1 MB 行数据，100 个源就是 200 MB 预算里的 98 MB——正文缓存

@@ -56,7 +56,26 @@ export class Element {
     this.ownerDocument = ownerDocument;
     this.childNodes = [];
     this.parentNode = null;
-    this.attributes = new Map();
+    // A real `element.attributes` is a NamedNodeMap of Attr objects (`{name, value}`), and it
+    // is iterable. Keeping a bare Map here meant `Array.from(el.attributes)` yielded
+    // `[name, value]` pairs, so `attr.name` was undefined and the reader's DOM scrubber threw
+    // on the first element — the second sanitising pass was never actually exercised.
+    const attrMap = new Map();
+    this.attributes = {
+      get size() { return attrMap.size; },
+      has: (name) => attrMap.has(name),
+      get: (name) => attrMap.get(name),
+      set: (name, value) => attrMap.set(name, value),
+      delete: (name) => attrMap.delete(name),
+      keys: () => attrMap.keys(),
+      values: () => attrMap.values(),
+      entries: () => attrMap.entries(),
+      forEach: (fn) => attrMap.forEach(fn),
+      [Symbol.iterator]: () => [...attrMap.entries()]
+        .map(([name, value]) => ({ name, value }))
+        [Symbol.iterator](),
+      item: (index) => [...attrMap.entries()].map(([name, value]) => ({ name, value }))[index] ?? null,
+    };
     this.listeners = new Map();
     this.style = new Style();
     this.classList = new ClassList(this);
@@ -144,8 +163,22 @@ export class Element {
   appendChild(node) {
     if (!node) return node;
     if (node.nodeType === NODE.DOCUMENT_FRAGMENT_NODE) {
-      for (const child of [...node.childNodes]) this.appendChild(child);
+      // Flatten the fragment's children into this node. A fragment appended *to* a fragment
+      // used to recurse into this same branch and grow the array without bound ("Invalid array
+      // length") — `mountSafeArticleHtml` does exactly that: it builds a fragment, then
+      // `replaceChildren(frag)` appends it to another one.
+      for (const child of [...node.childNodes]) {
+        child.parentNode = this;
+        this.childNodes.push(child);
+      }
+      node.childNodes.length = 0;
       return node;
+    }
+    // Appending a node that already has a parent *moves* it, exactly like the DOM: without
+    // this, `while (parent.firstChild) frag.appendChild(parent.firstChild)` re-appended the
+    // same node forever and grew the array until it threw.
+    if (node.parentNode && node.parentNode !== this) {
+      node.parentNode.removeChild(node);
     }
     node.parentNode = this;
     this.childNodes.push(node);
@@ -250,9 +283,12 @@ export class Element {
 }
 
 function parseSelectorPart(part) {
-  const m = String(part).match(/^([a-zA-Z][a-zA-Z0-9-]*)?((?:[.#][\w-]+|\[[^\]]+\])*)$/);
+  // `*` (the universal selector) is supported as a tag name meaning "any element"; without it
+  // `querySelectorAll('*')` parsed to a null tag and silently matched nothing, so a test could
+  // not see the elements a pane actually contained.
+  const m = String(part).match(/^(\*|[a-zA-Z][a-zA-Z0-9-]*)?((?:[.#][\w-]+|\[[^\]]+\])*)$/);
   if (!m) return null;
-  const out = { tag: m[1] ? m[1].toUpperCase() : null, classes: [], id: null, attrs: [] };
+  const out = { tag: m[1] && m[1] !== '*' ? m[1].toUpperCase() : null, classes: [], id: null, attrs: [] };
   for (const token of m[2].match(/[.#][\w-]+|\[[^\]]+\]/g) || []) {
     if (token.startsWith('.')) out.classes.push(token.slice(1));
     else if (token.startsWith('#')) out.id = token.slice(1);
@@ -365,7 +401,19 @@ export function createDocument(htmlString, url = 'chrome-extension://test/reader
   const stack = [root];
   const tagRe = /<!--[\s\S]*?-->|<!DOCTYPE[^>]*>|<(\/?)([a-zA-Z][a-zA-Z0-9-]*)((?:"[^"]*"|'[^']*'|[^>"'])*?)(\/?)>/gi;
   let match;
+  // Text between tags. Without this every element's `textContent` was empty, so assertions
+  // about what a pane actually says ("the body text is mounted", "text after a raw-text tag
+  // survives") could only ever compare against "".
+  let textCursor = 0;
+  const appendText = (raw) => {
+    const text = raw;
+    if (!text) return;
+    const node = doc.createTextNode(text);
+    stack[stack.length - 1].appendChild(node);
+  };
   while ((match = tagRe.exec(htmlString)) !== null) {
+    appendText(htmlString.slice(textCursor, match.index));
+    textCursor = match.index + match[0].length;
     if (!match[2]) continue; // comments / doctype
     const isClose = match[1] === '/';
     const tag = match[2].toLowerCase();
@@ -388,6 +436,8 @@ export function createDocument(htmlString, url = 'chrome-extension://test/reader
     if (!VOID_TAGS.has(tag) && !match[4]) stack.push(el);
     if (tag === 'body') doc.body = el;
   }
+  // Trailing text after the last tag.
+  appendText(htmlString.slice(textCursor));
 
   if (!doc.body) doc.body = doc.querySelector('body') || root;
   return doc;
@@ -419,9 +469,17 @@ export function installGlobals({ html, url, windowExtras = {} }) {
   globalThis.Node = NODE;
   globalThis.CSS = { escape: (s) => String(s).replace(/[^\w-]/g, (c) => `\\${c}`) };
   globalThis.DOMParser = class {
-    parseFromString() {
-      const parsed = createDocument('<html><body></body></html>');
-      return parsed;
+    /**
+     * Parse `html` into a detached document.
+     *
+     * This used to return an empty body, which quietly made every assertion about mounted
+     * article HTML meaningless: `mountSafeArticleHtml` ran `scrubDomSubtree` over nothing and
+     * the reading pane stayed blank, so the reader's second sanitising pass (and the body
+     * cache) were never exercised. The shim already has an HTML parser for the page itself;
+     * reusing it is what makes those paths testable.
+     */
+    parseFromString(html) {
+      return createDocument(`<html><body>${String(html ?? '')}</body></html>`);
     }
   };
   globalThis.HTMLImageElement = class {};

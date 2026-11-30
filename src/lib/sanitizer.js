@@ -15,6 +15,12 @@ export const FORBIDDEN_TAGS = new Set([
   'script', 'style', 'iframe', 'frame', 'frameset', 'object', 'embed', 'applet',
   'form', 'input', 'button', 'textarea', 'select', 'meta', 'link', 'base',
   'noscript', 'svg', 'math', 'template',
+  // Raw-text elements. Their content is *not* parsed as markup, and `<plaintext>` has no
+  // closing tag at all: everything after it becomes text. Left in, `<p>a</p><plaintext><p>b</p>`
+  // renders as "a" plus a literal "<p>b</p>", so one such tag swallowed the rest of the article
+  // and the reader's own chrome that followed it. `<xmp>`, `<listing>`, `<noembed>` and
+  // `<noframes>` are the same family (obsolete, but still honoured by every browser).
+  'plaintext', 'xmp', 'listing', 'noembed', 'noframes',
 ]);
 
 /**
@@ -38,8 +44,12 @@ const DANGEROUS_BLOCK_RE = new RegExp(`<\\s*(${TAG_ALT})\\b[^>]{0,4096}>[\\s\\S]
 const DANGEROUS_SELF_RE = new RegExp(`<\\s*\\/?\\s*(?:${TAG_ALT})\\b[^>]{0,4096}\\/?>`, 'gi');
 // Value is optional so valueless boolean attributes such as <video autoplay> are dropped
 // too; the lookahead keeps longer names (e.g. `background-position`) from being truncated.
+//
+// A `/` is allowed inside a bare value (`formaction=/submit`): excluding it made the name match
+// on its own and left `=/submit` behind as an orphan token on the rebuilt tag. Only `>` ends a
+// value, exactly as in the scanner.
 const UNSAFE_ATTR_RE = new RegExp(
-  `(?:^|[\\s/]+)(?:${UNSAFE_ATTR_ALT})(?=\\s*=|\\s|\\/?>|$)(?:\\s*=\\s*(?:"[^"]*"|'[^']*'|[^\\s/>]+))?`,
+  `(?:^|[\\s/]+)(?:${UNSAFE_ATTR_ALT})(?=\\s*=|\\s|\\/?>|$)(?:\\s*=\\s*(?:"[^"]*"|'[^']*'|[^\\s><]+))?`,
   'gi'
 );
 // Event handlers, with three details the plain `on\w+="…"` form misses:
@@ -51,10 +61,24 @@ const UNSAFE_ATTR_RE = new RegExp(
 //   * a bare value ends at whitespace, `/`, `>` or `<` — the scanner treats a `<` inside an
 //     attribute run as a broken tag, and letting this pattern run past one left a handler
 //     behind on a tag that had already been rebuilt (`onload=>3`).
-const EVENT_ATTR_RE = /(?:^|[\s/]+)on[a-z0-9_-]+\s*=\s*(?:"[^"]*"|'[^']*'|[^\s><]+)?/gi;
-/** Remove handler attributes, swallowing the gap a valueless one leaves behind. */
+//
+// The `=` and its value are optional: `onload` with no value at all is still an attribute to
+// the browser (an empty handler), and requiring the `=` left `onload formaction=…` completely
+// untouched — the handler survived on a rebuilt tag.
+const EVENT_ATTR_RE = /(?:^|[\s/]+)on[a-z0-9_-]+(?:\s*=\s*(?:"[^"]*"|'[^']*'|[^\s><]+)?)?/gi;
+/**
+ * Remove handler attributes, swallowing the gap a valueless one leaves behind.
+ *
+ * `onload` with no value consumes only the name, so the following `=value` stayed behind as a
+ * bare token (`<keygen onload formaction=x>` became `<keygen =x>`). That is inert to a browser
+ * but it is markup nobody wrote, so the stray `=` and its value go too.
+ */
 function stripEventAttributes(attrs) {
-  return attrs.replace(EVENT_ATTR_RE, (match) => (/=\s*$/.test(match) ? '' : ' '));
+  return attrs
+    .replace(EVENT_ATTR_RE, (match) => (/=\s*$/.test(match) ? '' : ' '))
+    // A `=` with no name in front of it can only be the orphan of a stripped handler: an
+    // attribute always has a name, so this cannot touch anything legitimate.
+    .replace(/(^|[\s/])=+\s*(?:"[^"]*"|'[^']*'|[^\s><]*)/g, '$1 ');
 }
 // `class` is dropped from feed markup: article HTML must not reach into the reader's own
 // class namespace (a feed could otherwise paint `.modal-backdrop` or `.toast` over the UI).
