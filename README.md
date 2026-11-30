@@ -150,9 +150,9 @@ node scripts/build.mjs            # 产出 dist/ 下的 Chromium 与 Firefox 包
 ```
 
 - 代码分层：`src/background.js`（抓取与状态）、`src/reader.js` + `src/popup.js`（界面）、
-  `src/lib/`（解析、清洗、存储、过滤、视图、HTTP、调度、OPML、i18n、跨浏览器 API）。
-  其中 `parser.js`、`sanitizer.js`、`filters.js`、`view.js`、`http.js`、`schedule.js` 不依赖浏览器 API，
-  由 `npm test` 直接覆盖；`tests/background.test.mjs` 用模拟的 `chrome` API 与 `fetch` 跑通
+  `src/lib/`（解析、清洗、存储、过滤、视图、HTTP、调度、OPML、i18n、订阅地址规范化、图标、跨浏览器 API）。
+  其中 `parser.js`、`sanitizer.js`、`filters.js`、`view.js`、`http.js`、`schedule.js`、`opml.js`、`url.js`
+  不依赖浏览器 API，由 `npm test` 直接覆盖；`tests/background.test.mjs` 用模拟的 `chrome` API 与 `fetch` 跑通
   订阅、去重、增量刷新、304 短路、重定向与删除的完整状态机。
 - CI（`.github/workflows/release.yml`）**纯手动运行**：只有点击 *Run workflow* 才会构建，推送与 PR 都不会触发；
   勾选「发布到 GitHub Releases」才会打 tag 并发版。**版本号在运行工作流时填写（默认 `1.0.0`）**，
