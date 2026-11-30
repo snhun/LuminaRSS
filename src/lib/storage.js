@@ -296,6 +296,7 @@ export const DEFAULT_SETTINGS = {
   columnWidths: { ...DEFAULT_COLUMNS },
   refreshInterval: 30, // minutes (0 = manual)
   notifyNew: false,
+  openUnread: false,      // the reader opens on the unread view
   autoMarkRead: true,
   maxArticlesPerFeed: DEFAULT_MAX_ARTICLES_PER_FEED,
   autoPruneDays: 0,       // 0 = never; otherwise drop articles older than N days
@@ -338,6 +339,7 @@ export function sanitizeSettings(raw) {
     columnWidths: sanitizeColumnWidths(merged.columnWidths),
     refreshInterval: Number.isFinite(interval) && interval >= 5 ? Math.round(interval) : 0,
     notifyNew: Boolean(merged.notifyNew),
+    openUnread: merged.openUnread === true,
     autoMarkRead: Boolean(merged.autoMarkRead),
     maxArticlesPerFeed: Number.isFinite(maxArt)
       ? Math.max(

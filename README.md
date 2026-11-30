@@ -37,7 +37,8 @@
   （收藏与「保留」的不删，默认不清理），设置面板显示文章数、订阅数与本机占用，
   也可随时手动清理已读旧文章；**清掉的文章不会被下一轮刷新重新抓回来**（删过的 id 会被记住）；
   正文缓存按「最旧且已读未收藏」优先回收，长期使用也不会无限膨胀。
-- **可配置的点击行为**：工具栏图标既可打开弹窗（默认），也可直接进入完整阅读器。
+- **可配置的点击行为**：工具栏图标既可打开弹窗（默认），也可直接进入完整阅读器；
+  反之也可以设置**打开阅读器时直接进入「未读」**，不必每次先看全部文章。
 - **中英文双语**：界面默认简体中文，弹窗与阅读器内一键切换 `中文 / EN`。
 - **OPML 导入导出**：与其它阅读器互通的迁移方式。
 
@@ -106,7 +107,8 @@ It is built for subscribing: no account, no server, no recommendation feed — e
   locally, one-click cleanup of read articles, and cached bodies evicted oldest-read-first —
   and **a cleaned-up article stays gone**: its id is remembered so the next refresh does not
   download it again — a long-lived install cannot grow without bound.
-- **Configurable click action**: the toolbar icon opens the popup (default) or goes straight to the full reader.
+- **Configurable click action**: the toolbar icon opens the popup (default) or goes straight to the full reader —
+  and the reader itself can be set to **open on the unread view** instead of All Articles.
 - **Bilingual UI**: Simplified Chinese by default, one-click switch to English.
 - **OPML import & export** for moving subscriptions in and out.
 

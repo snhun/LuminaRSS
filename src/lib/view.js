@@ -69,13 +69,20 @@ export function selectArticles(articles, ui, compiledRules, now = Date.now()) {
   return { items, hiddenCount };
 }
 
-/** Sidebar counters, computed over every article that filter rules do not hide. */
+/**
+ * Sidebar counters, computed over every article that filter rules do not hide.
+ *
+ * `visibleByFeed` is the total per subscription the sidebar row *badges* do not show (they
+ * show unread only); the list header needs it so a feed view can say "3 / 57" instead of
+ * comparing against a number from another section.
+ */
 export function countArticles(articles, compiledRules) {
   let visibleTotal = 0;
   let unreadCount = 0;
   let starredCount = 0;
   let hiddenCount = 0;
   const unreadByFeed = new Map();
+  const visibleByFeed = new Map();
 
   for (const article of articles) {
     if (isArticleHidden(article, compiledRules)) {
@@ -83,13 +90,60 @@ export function countArticles(articles, compiledRules) {
       continue;
     }
     visibleTotal += 1;
+    visibleByFeed.set(article.feedId, (visibleByFeed.get(article.feedId) || 0) + 1);
     if (!article.read) {
       unreadCount += 1;
       unreadByFeed.set(article.feedId, (unreadByFeed.get(article.feedId) || 0) + 1);
     }
     if (article.starred) starredCount += 1;
   }
-  return { visibleTotal, unreadCount, starredCount, hiddenCount, unreadByFeed };
+  return { visibleTotal, unreadCount, starredCount, hiddenCount, unreadByFeed, visibleByFeed };
+}
+
+/**
+ * How many articles the current section holds *before* the query (filter pills, time range,
+ * search). This is exactly the number the sidebar paints for the same section, which is what
+ * makes the list header's "matched / total" pair impossible to read as a contradiction.
+ *
+ * @param {{view: string}} ui
+ * @param {ReturnType<typeof countArticles>} counts
+ */
+export function sectionTotal(ui, counts) {
+  if (!counts) return 0;
+  const view = (ui && ui.view) || 'all';
+  const feedId = viewFeedId(view);
+  // `visibleByFeed` is spelled out defensively: a render path that received counters from an
+  // older shape must fall back to zero rather than throw and blank the whole list.
+  if (feedId) return (counts.visibleByFeed && counts.visibleByFeed.get(feedId)) || 0;
+  if (view === 'unread') return counts.unreadCount || 0;
+  if (view === 'starred') return counts.starredCount || 0;
+  if (view === 'hidden') return counts.hiddenCount || 0;
+  return counts.visibleTotal || 0;
+}
+
+/**
+ * The number next to the list title.
+ *
+ * Two different questions were sharing one slot: the sidebar badge answers "how much is in
+ * this section", the list header answered "how many rows does my query produce". They were
+ * painted the same way, so an active filter made the header look like a stale duplicate of
+ * the badge. The header now states the pair whenever they differ — `12` for an unfiltered
+ * section, `3 / 12` once a filter, time range or search narrows it — with the long form in
+ * the tooltip.
+ *
+ * @returns {{text: string, hint: string}} empty strings when the section has nothing at all
+ */
+export function describeListCount(matched, total) {
+  const sectionSize = Math.max(0, Number(total) || 0);
+  if (sectionSize === 0) return { text: '', hint: '' };
+  const hits = Math.max(0, Math.min(Number(matched) || 0, sectionSize));
+  if (hits >= sectionSize) {
+    return { text: String(sectionSize), hint: t('listCountTotal', { total: sectionSize }) };
+  }
+  return {
+    text: `${hits} / ${sectionSize}`,
+    hint: t('listCountFiltered', { matched: hits, total: sectionSize }),
+  };
 }
 
 /**
@@ -211,6 +265,8 @@ export function nextArticleId(renderedIds, currentId, forward, publishedAtOf = (
  * @param {Array<object>} input.visible cards that would be rendered
  * @param {Set<string>} input.highlightIds ids matched by highlight rules
  * @param {number} input.total total matches (drives the "load more" button)
+ * @param {number} input.sectionSize size of the whole section, the denominator of the header
+ *   counter: an article arriving outside the current query changes it without changing `total`
  * @param {number} input.hiddenCount rows suppressed by filter rules
  * @param {string|null} input.selectedId currently selected article
  * @param {(feedId: string) => string} input.feedTitleOf feed title lookup
@@ -223,6 +279,7 @@ export function buildListSignature({
   visible,
   highlightIds,
   total,
+  sectionSize = 0,
   hiddenCount,
   selectedId,
   feedTitleOf,
@@ -234,6 +291,7 @@ export function buildListSignature({
     listContextKey(ui),
     String(ui.visibleLimit),
     String(total),
+    String(sectionSize),
     String(hiddenCount),
     selectedId || '',
   ];

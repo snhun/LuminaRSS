@@ -42,6 +42,8 @@ import {
   highlightIdsFor,
   describeActiveFilters,
   nextArticleId,
+  sectionTotal,
+  describeListCount,
 } from './lib/view.js';
 import {
   setLanguage,
@@ -236,6 +238,7 @@ const els = {
   settingInterval: document.getElementById('settingInterval'),
   settingMaxArticles: document.getElementById('settingMaxArticles'),
   settingAutoPrune: document.getElementById('settingAutoPrune'),
+  settingOpenUnread: document.getElementById('settingOpenUnread'),
   settingAutoMarkRead: document.getElementById('settingAutoMarkRead'),
   settingNotifyNew: document.getElementById('settingNotifyNew'),
   clearReadBtn: document.getElementById('clearReadBtn'),
@@ -263,6 +266,12 @@ let state = { feeds: [], articles: [], settings: {}, filterRules: [] };
 let feedById = new Map();
 let articleById = new Map();
 let compiledRules = compileFilterRules([]);
+/**
+ * Last counters painted by the sidebar. The list header shows the *per-section total*, which
+ * has to be the same number the sidebar badge shows, so it reads them from here instead of
+ * recounting with a different definition.
+ */
+let countsCache = null;
 
 let ui = {
   view: 'all',          // 'all' | 'unread' | 'starred' | 'feed:<id>'
@@ -329,6 +338,8 @@ function rebuildIndexes() {
     rulesGeneration += 1;
   }
   compiledRules = nextRules;
+  // The counters depend on both, and a reload may not be followed by a sidebar paint.
+  countsCache = null;
   if (ui.view.startsWith('feed:') && !feedById.has(ui.view.slice(5))) {
     ui.view = 'all';
   }
@@ -658,13 +669,29 @@ async function flushPendingReads() {
   }
 }
 
+/** What the second pane says when the current query produced no rows. */
+function emptyListMessage() {
+  if (ui.view === 'hidden') return t('hiddenEmptyList');
+  const queryActive = ui.filter !== 'all'
+    || ui.timeRange !== 'all'
+    || String(ui.search || '').trim() !== '';
+  if (ui.view === 'unread' && !queryActive) return t('emptyUnreadList');
+  return t('emptyArticleList');
+}
+
 /** Filter the article list for the current view; thin wrapper over the pure helper. */
 function getFilteredArticlesWithStats() {
   return selectArticles(state.articles, ui, compiledRules);
 }
 
 function computeCounts() {
-  return countArticles(state.articles, compiledRules);
+  countsCache = countArticles(state.articles, compiledRules);
+  return countsCache;
+}
+
+/** Counters for a caller that only paints (the sidebar already refreshed them this pass). */
+function currentCounts() {
+  return countsCache || computeCounts();
 }
 
 function applyFeedBadges(unreadByFeed) {
@@ -691,6 +718,7 @@ function applyFeedBadges(unreadByFeed) {
  */
 function updateSidebarCounts(stats = null) {
   const counts = stats || computeCounts();
+  countsCache = counts;
   els.countAll.textContent = String(counts.visibleTotal);
   els.countUnread.textContent = String(counts.unreadCount);
   els.countStarred.textContent = String(counts.starredCount);
@@ -1002,7 +1030,12 @@ function renderArticleList() {
   updateListSummary();
 
   const { items: filtered, hiddenCount } = getFilteredArticlesWithStats();
-  els.listCount.textContent = filtered.length > 0 ? String(filtered.length) : '';
+  const sectionSize = sectionTotal(ui, currentCounts());
+  const listCount = describeListCount(filtered.length, sectionSize);
+  els.listCount.textContent = listCount.text;
+  els.listCount.title = listCount.hint;
+  if (listCount.hint) els.listCount.setAttribute('aria-label', listCount.hint);
+  else els.listCount.removeAttribute('aria-label');
   const visible = filtered.slice(0, ui.visibleLimit);
   // Evaluate highlight rules once per visible article and reuse the result for both
   // the change signature and the cards themselves.
@@ -1013,6 +1046,7 @@ function renderArticleList() {
     visible,
     highlightIds,
     total: filtered.length,
+    sectionSize,
     hiddenCount,
     selectedId: ui.selectedArticleId,
     feedTitleOf: (feedId) => feedById.get(feedId)?.title || '',
@@ -1031,7 +1065,9 @@ function renderArticleList() {
   if (filtered.length === 0) {
     const empty = document.createElement('div');
     empty.className = 'list-empty';
-    empty.textContent = ui.view === 'hidden' ? t('hiddenEmptyList') : t('emptyArticleList');
+    // "No matching articles" is wrong when the section itself is empty: with the unread view as
+    // the opening default, that is the first thing a caught-up reader would see.
+    empty.textContent = emptyListMessage();
     frag.appendChild(empty);
   } else {
     for (const art of visible) {
@@ -1254,6 +1290,25 @@ async function persistArticleFlags(articleId, patch) {
   return false;
 }
 
+/**
+ * Report a refused bulk write and resync.
+ *
+ * The actions below paint their result before the write settles (a list that lags a click
+ * feels broken). When the write is refused — the extension was updated, the worker is
+ * restarting — the optimistic result has to be undone, and the authoritative snapshot is the
+ * cheapest way to put every affected row back at once.
+ */
+async function reportWriteFailure() {
+  const alive = isExtensionAlive();
+  showToast(alive ? t('genericError') : t('contextInvalidated'));
+  if (!alive) return;
+  try {
+    await reloadState();
+  } catch (_) {
+    // The toast above already told the user; a failing read means the page is unusable anyway.
+  }
+}
+
 /** Read/unread state of one rendered card, without touching the article record. */
 function paintReadState(articleId, read) {
   const card = els.articleList.querySelector(`[data-article-id="${CSS.escape(articleId)}"]`);
@@ -1340,6 +1395,18 @@ function overlayOptimisticMarks(articles) {
   }
 }
 
+/**
+ * Honour `settings.openUnread` on the very first load only: it decides which section the
+ * reader starts on, not where a reload puts the user afterwards.
+ */
+let openingViewApplied = false;
+
+function applyOpeningView() {
+  if (openingViewApplied) return;
+  openingViewApplied = true;
+  if (state.settings.openUnread === true) ui.view = 'unread';
+}
+
 function reloadState() {
   if (reloadInFlight) {
     // A storage change landed mid-read: guarantee one more pass so it is not lost.
@@ -1350,6 +1417,7 @@ function reloadState() {
     do {
       reloadDirty = false;
       state = await getStorageState();
+      applyOpeningView();
       // Keep optimistic marks that are still queued for (or in flight to) the background, so
       // a snapshot taken before their write cannot visibly revert them.
       overlayOptimisticMarks(state.articles);
@@ -1849,6 +1917,7 @@ async function openSettingsModal() {
     state.settings.maxArticlesPerFeed || DEFAULT_MAX_ARTICLES_PER_FEED
   );
   els.settingAutoPrune.value = String(state.settings.autoPruneDays || 0);
+  els.settingOpenUnread.checked = state.settings.openUnread === true;
   els.settingAutoMarkRead.checked = Boolean(state.settings.autoMarkRead);
   els.settingNotifyNew.checked = Boolean(state.settings.notifyNew);
   els.settingsModal.hidden = false;
@@ -1907,7 +1976,8 @@ async function deleteFeedFromReader(feedId) {
   }
   clearBodyCache();
   renderAll();
-  await sendMessage({ type: 'DELETE_FEED', feedId });
+  const res = await sendMessage({ type: 'DELETE_FEED', feedId });
+  if (!res?.ok) await reportWriteFailure();
 }
 
 /**
@@ -1929,7 +1999,7 @@ async function markFeedRead(feedId) {
     articleIds: targets.map((art) => art.id),
   });
   if (!res?.ok) {
-    showToast(t('genericError'));
+    await reportWriteFailure();
     return;
   }
   showToast(t('markFeedReadDone', { count: targets.length }));
@@ -2448,7 +2518,8 @@ on(els.markAllReadBtn, 'click', async () => {
     updateSidebarCounts();
     renderArticleList();
     renderReaderPane(false).catch(() => {});
-    await sendMessage({ type: 'MARK_ARTICLES_READ', articleIds: unreadIds });
+    const res = await sendMessage({ type: 'MARK_ARTICLES_READ', articleIds: unreadIds });
+    if (!res?.ok) await reportWriteFailure();
   }
 });
 
@@ -2645,6 +2716,7 @@ on(els.saveSettingsBtn, 'click', async () => {
       )
     ),
     autoPruneDays: Number(els.settingAutoPrune.value) || 0,
+    openUnread: els.settingOpenUnread.checked,
     autoMarkRead: els.settingAutoMarkRead.checked,
     notifyNew: els.settingNotifyNew.checked,
   };
@@ -2675,7 +2747,11 @@ on(els.saveSettingsBtn, 'click', async () => {
 
 on(els.clearReadBtn, 'click', async () => {
   const res = await sendMessage({ type: 'CLEAR_READ_ARTICLES' });
-  const removed = res?.ok ? (res.removed || 0) : 0;
+  if (!res?.ok) {
+    await reportWriteFailure();
+    return;
+  }
+  const removed = res.removed || 0;
   if (removed > 0) {
     state.articles = state.articles.filter((a) => !a.read || isPinnedArticle(a));
     rebuildIndexes();

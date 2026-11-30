@@ -1,0 +1,189 @@
+/**
+ * "Open the unread view by default" + the list-header counter.
+ *
+ * A separate file because `src/reader.js` is a module: its top-level code runs once per
+ * process, so the opening view can only be observed on the first boot. The main reader smoke
+ * test covers the default (`openUnread: false`); this one boots with the setting on and also
+ * pins what the two counters mean, because they used to disagree on screen.
+ */
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { installGlobals } from './dom-shim.mjs';
+
+const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+const html = fs.readFileSync(path.join(ROOT, 'src/reader.html'), 'utf8');
+const now = Date.now();
+
+const store = new Map(Object.entries({
+  settings: {
+    lang: 'zh_CN', theme: 'system', refreshInterval: 30, maxArticlesPerFeed: 50,
+    openUnread: true, autoMarkRead: false,
+  },
+  feeds: [{ id: 'f1', url: 'https://a.test/rss', title: 'A', folder: '', icon: '', lastFetched: 0 }],
+  articles: [
+    { id: 'u1', feedId: 'f1', title: '未读一', link: 'https://a.test/1', excerpt: '', author: '', publishedAt: now - 1000, read: false, starred: false },
+    { id: 'u2', feedId: 'f1', title: '未读二', link: 'https://a.test/2', excerpt: '', author: '', publishedAt: now - 2000, read: false, starred: false },
+    { id: 'r1', feedId: 'f1', title: '已读一', link: 'https://a.test/3', excerpt: '', author: '', publishedAt: now - 3000, read: true, starred: false },
+  ],
+  filterRules: [],
+}));
+
+const sent = [];
+const storageListeners = [];
+globalThis.chrome = {
+  runtime: {
+    id: 'test-extension',
+    getURL: (p) => `chrome-extension://test/${p}`,
+    sendMessage: async (message) => {
+      sent.push(message);
+      if (message?.type === 'UPDATE_SETTINGS') {
+        const next = { ...store.get('settings'), ...(message.settings || {}) };
+        store.set('settings', next);
+        return { ok: true, settings: next };
+      }
+      return { ok: true };
+    },
+    onMessage: { addListener() {} },
+    onInstalled: { addListener() {} },
+    onStartup: { addListener() {} },
+    getPlatformInfo: async () => ({}),
+  },
+  storage: {
+    local: {
+      async get(keys) {
+        if (keys === null || keys === undefined) return Object.fromEntries(store);
+        const list = Array.isArray(keys) ? keys : [keys];
+        const out = {};
+        for (const key of list) if (store.has(key)) out[key] = store.get(key);
+        return out;
+      },
+      async set(obj) {
+        for (const [key, value] of Object.entries(obj)) store.set(key, value);
+        for (const fn of storageListeners) {
+          fn(Object.fromEntries(Object.keys(obj).map((k) => [k, { newValue: obj[k] }])), 'local');
+        }
+      },
+      async remove(keys) { for (const key of Array.isArray(keys) ? keys : [keys]) store.delete(key); },
+      async getKeys() { return [...store.keys()]; },
+      async getBytesInUse() { return 1024; },
+    },
+    onChanged: { addListener(fn) { storageListeners.push(fn); } },
+  },
+  action: {
+    setBadgeText: async () => {},
+    setBadgeBackgroundColor: async () => {},
+    setBadgeTextColor: async () => {},
+    setPopup: async () => {},
+    onClicked: { addListener() {} },
+  },
+  alarms: { get: async () => undefined, create: async () => {}, clear: async () => {}, onAlarm: { addListener() {} } },
+  notifications: { create: async () => {}, onClicked: { addListener() {} } },
+  tabs: { query: async () => [], update: async () => ({}), create: async () => ({ id: 1 }), sendMessage: async () => ({ ok: true }) },
+  windows: { update: async () => ({}) },
+  scripting: { executeScript: async () => [] },
+};
+
+const { doc } = installGlobals({ html, url: 'chrome-extension://test/reader.html' });
+const tick = (ms = 0) => new Promise((resolve) => setTimeout(resolve, ms));
+
+await import('../src/reader.js');
+await tick(40);
+
+const byId = (id) => doc.getElementById(id);
+const titles = () => byId('articleList')
+  .querySelectorAll('.article-card')
+  .map((card) => card.querySelector('.card-title').textContent);
+const navItem = (view) => byId('appShell').querySelectorAll(`.nav-item[data-view="${view}"]`)[0];
+
+// ---------------------------------------------------------------- opening view
+assert.equal(byId('currentViewTitle').textContent, '未读文章', 'the reader opens on Unread');
+assert.deepEqual(titles(), ['未读一', '未读二'], 'and lists only what is unread');
+assert.equal(navItem('unread').classList.contains('active'), true, 'the Unread row is highlighted');
+assert.equal(navItem('unread').getAttribute('aria-current'), 'true');
+assert.equal(navItem('all').getAttribute('aria-current'), 'false');
+assert.equal(byId('countUnread').textContent, '2', 'the sidebar badge counts unread');
+
+// ---------------------------------------------------------------- the two counters
+// Header: the section holds 2 articles and the query shows all of them -> one number, the
+// same one the sidebar badge shows.
+assert.equal(byId('listCount').textContent, '2');
+assert.equal(byId('listCount').title, '本栏共 2 篇');
+assert.equal(byId('countAll').textContent, '3', 'the All badge keeps counting the whole library');
+
+// A search narrows the list: the header now states the pair instead of looking like a stale
+// copy of the sidebar badge.
+byId('searchInput').value = '未读一';
+byId('searchInput').dispatchEvent({ type: 'input', target: byId('searchInput') });
+await tick(180);
+assert.deepEqual(titles(), ['未读一']);
+assert.equal(byId('listCount').textContent, '1 / 2', 'the header shows matched / section total');
+assert.equal(byId('listCount').title, '筛选命中 1 篇，本栏共 2 篇');
+assert.equal(byId('listCount').getAttribute('aria-label'), '筛选命中 1 篇，本栏共 2 篇');
+assert.equal(byId('countUnread').textContent, '2', 'searching never changes the sidebar counter');
+
+// Switching section keeps the search, and the denominator follows the new section.
+navItem('all').dispatchEvent({ type: 'click', target: navItem('all') });
+await tick(20);
+assert.equal(byId('currentViewTitle').textContent, '全部文章');
+assert.equal(byId('listCount').textContent, '1 / 3', 'the denominator is the new section size');
+assert.equal(navItem('all').getAttribute('aria-current'), 'true');
+assert.equal(navItem('unread').getAttribute('aria-current'), 'false');
+
+// Clearing the search collapses the pair back to a single number.
+byId('searchInput').value = '';
+byId('searchInput').dispatchEvent({ type: 'input', target: byId('searchInput') });
+await tick(180);
+assert.equal(byId('listCount').textContent, '3');
+assert.equal(byId('listCount').title, '本栏共 3 篇');
+
+// ---------------------------------------------------------------- refused bulk write
+// Mark-all-read paints first and writes after. A refused write must put the rows back:
+// leaving them "read" in one tab while the store says unread is the kind of divergence that
+// makes the badge and the list disagree.
+const bulkBackup = globalThis.chrome.runtime.sendMessage;
+globalThis.chrome.runtime.sendMessage = async (message) => (
+  message?.type === 'MARK_ARTICLES_READ' ? { ok: false, error: 'no context' } : bulkBackup(message)
+);
+navItem('unread').dispatchEvent({ type: 'click', target: navItem('unread') });
+await tick(20);
+byId('markAllReadBtn').dispatchEvent({ type: 'click', target: byId('markAllReadBtn') });
+await tick(60);
+assert.equal(byId('countUnread').textContent, '2', 'a refused mark-all-read is rolled back');
+assert.deepEqual(titles(), ['未读一', '未读二'], 'and the rows come back as unread');
+assert.notEqual(byId('toast').textContent, '', 'and the failure is reported');
+globalThis.chrome.runtime.sendMessage = bulkBackup;
+
+// ---------------------------------------------------------------- caught up
+navItem('unread').dispatchEvent({ type: 'click', target: navItem('unread') });
+await tick(20);
+assert.equal(byId('listCount').textContent, '2', 'the unread section holds two articles again');
+
+byId('markAllReadBtn').dispatchEvent({ type: 'click', target: byId('markAllReadBtn') });
+await tick(40);
+assert.deepEqual(titles(), [], 'mark-all-read empties the unread view');
+assert.equal(
+  byId('articleList').textContent,
+  '没有未读文章，全部读完了',
+  'an empty section says so instead of blaming a filter'
+);
+assert.equal(byId('listCount').textContent, '', 'and an empty section shows no count at all');
+assert.equal(byId('countUnread').textContent, '0', 'the sidebar badge follows');
+
+// ---------------------------------------------------------------- the setting itself
+byId('settingsBtn').dispatchEvent({ type: 'click', target: byId('settingsBtn') });
+await tick(20);
+assert.equal(byId('settingsModal').hidden, false, 'the settings dialog opens');
+assert.equal(byId('settingOpenUnread').checked, true, 'the switch reflects the saved value');
+
+byId('settingOpenUnread').checked = false;
+byId('saveSettingsBtn').dispatchEvent({ type: 'click', target: byId('saveSettingsBtn') });
+await tick(30);
+const saved = sent.filter((m) => m.type === 'UPDATE_SETTINGS').pop();
+assert.ok(saved, 'saving sends UPDATE_SETTINGS');
+assert.equal(saved.settings.openUnread, false, 'the switch is written back');
+assert.equal(store.get('settings').openUnread, false, 'and the store has it');
+assert.equal(byId('settingsModal').hidden, true, 'the dialog closes after a successful save');
+
+console.log('UNREAD-BY-DEFAULT SMOKE PASSED: opening view, section counters, matched/total pair, settings round trip.');

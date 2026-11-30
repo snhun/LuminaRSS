@@ -579,6 +579,8 @@ const {
   highlightIdsFor,
   viewFeedId,
   nextArticleId,
+  sectionTotal,
+  describeListCount,
   PAGE_SIZE,
 } = await import('../src/lib/view.js');
 
@@ -642,6 +644,30 @@ assert.equal(viewCounts.hiddenCount, 1, 'the sidebar can count what is being sup
 assert.deepEqual([...viewCounts.unreadByFeed.entries()].sort(), [['fA', 1], ['fB', 2]]);
 assert.deepEqual(highlightIdsFor(viewArticles, viewRules), new Set(['v1']));
 assert.equal(highlightIdsFor(viewArticles, compileFilterRules([])).size, 0);
+
+// The list header states "matched / section total", and the total is the same number the
+// sidebar badge paints for that section — otherwise the two panes look out of sync.
+assert.deepEqual([...viewCounts.visibleByFeed.entries()].sort(), [['fA', 1], ['fB', 2]]);
+assert.equal(sectionTotal({ view: 'all' }, viewCounts), 3);
+assert.equal(sectionTotal({ view: 'unread' }, viewCounts), 3);
+assert.equal(sectionTotal({ view: 'starred' }, viewCounts), 1);
+assert.equal(sectionTotal({ view: 'hidden' }, viewCounts), 1);
+assert.equal(sectionTotal({ view: 'feed:fB' }, viewCounts), 2, 'a feed view counts its own articles');
+assert.equal(sectionTotal({ view: 'feed:unknown' }, viewCounts), 0);
+assert.equal(sectionTotal({ view: 'all' }, null), 0, 'no counters yet → no total');
+
+setLanguage('zh_CN');
+assert.deepEqual(describeListCount(3, 3), { text: '3', hint: '本栏共 3 篇' });
+assert.deepEqual(describeListCount(1, 3), { text: '1 / 3', hint: '筛选命中 1 篇，本栏共 3 篇' });
+assert.deepEqual(describeListCount(0, 3), { text: '0 / 3', hint: '筛选命中 0 篇，本栏共 3 篇' });
+assert.deepEqual(describeListCount(0, 0), { text: '', hint: '' }, 'an empty section shows no count at all');
+assert.equal(describeListCount(9, 3).text, '3', 'a matched count is never allowed to exceed its section');
+assert.equal(describeListCount(2, NaN).text, '', 'a missing total degrades to no count');
+setLanguage('en');
+assert.equal(describeListCount(1, 3).text, '1 / 3');
+assert.equal(describeListCount(1, 3).hint, '1 of 3 match the current filter');
+assert.equal(describeListCount(3, 3).hint, '3 in this view');
+setLanguage('zh_CN');
 
 assert.equal(listContextKey(uiBase), listContextKey({ ...uiBase }));
 assert.notEqual(listContextKey(uiBase), listContextKey({ ...uiBase, view: 'unread' }));
@@ -1127,6 +1153,7 @@ assert.deepEqual(storageMod.sanitizeSettings({}), {
   columnWidths: { sidebar: 260, list: 340 },
   refreshInterval: 30,
   notifyNew: false,
+  openUnread: false,
   autoMarkRead: true,
   maxArticlesPerFeed: 50,
   autoPruneDays: 0,
