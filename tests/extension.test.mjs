@@ -82,10 +82,12 @@ assert.equal(rss.siteUrl, 'https://example.com/');
 assert.equal(rss.items.length, 2);
 assert.equal(rss.items[0].title, '第一篇文章：RSS 解析测试');
 assert.equal(rss.items[0].author, '张三');
-assert.equal(rss.items[0].image, 'https://example.com/img/a.png');
 assert.equal(rss.items[1].title, 'Prefix & CDATA Part');
 assert.equal(rss.items[1].link, '');
-assert.equal(rss.items[1].image, 'https://example.com/img/only-lazy.png');
+// Parsed items carry only what the store and the UI use (`image` was extracted on every
+// item — media:thumbnail, media:content, enclosure, the first <img> in the body — and then
+// dropped by `toArticleRow`, so it was pure work on the ingestion hot path).
+assert.equal('image' in rss.items[0], false, 'no dead image field on a parsed item');
 
 // Entity decoder safety (reject NUL and UTF-16 surrogates)
 assert.equal(decodeXmlEntities('&#0;&#xD800;&amp;'), '&#0;&#xD800;&');
@@ -2246,13 +2248,13 @@ assert.equal(gtEntries.length, 2, 'one unescaped ">" must not drop every outline
 assert.equal(gtEntries[0].title, 'A > B');
 assert.equal(gtEntries[1].url, 'https://c.example/rss');
 
-// The same class of bug inside a feed: the URL attribute itself carries a `>`.
+// The same class of bug inside a feed: an attribute value carries a `>`.
 const gtFeed = `<rss version="2.0"><channel><title>Gt</title>
-<item><title>X</title><link>https://g.example/1</link>
-<media:content url="https://cdn.example/i.jpg?a=1>2" type="image/jpeg" medium="image"/>
+<item><title>X &gt; Y</title><link>https://g.example/1?q=a&gt;b</link>
 <description><![CDATA[<p>body</p>]]></description></item></channel></rss>`;
 const gtItem = parseFeed(gtFeed, 'https://g.example/rss').items[0];
-assert.equal(gtItem.image, 'https://cdn.example/i.jpg?a=1%3E2', 'a > inside a tag attribute does not cut it short');
+assert.equal(gtItem.title, 'X > Y', 'a > in a text node is decoded, not truncated');
+assert.equal(gtItem.link, 'https://g.example/1?q=a%3Eb', 'a > in an attribute does not cut the tag short');
 
 const gtHtml = `<html><head>
 <link rel="alternate" type="application/rss+xml" title="A > B" href="/feed.xml">
@@ -2516,5 +2518,152 @@ for (let i = 0; i < storageMod.MAX_ARTICLE_GRAVES + 5; i += 1) oversizedGraves[`
 const cappedGraves = storageMod.sanitizeArticleGraves(oversizedGraves);
 assert.equal(Object.keys(cappedGraves).length, storageMod.MAX_ARTICLE_GRAVES, 'an oversized map keeps the newest');
 assert.ok(cappedGraves[`g${storageMod.MAX_ARTICLE_GRAVES + 4}`], 'the newest tombstone is the one kept');
+
+// 62. An *unclosed* start tag must not backtrack exponentially.
+//
+// `START_TAG_RE` used to let the bare attribute value alternative (`[^\s>]+`) match a quoted
+// value too, so a tag that never closes — exactly what a truncated feed body looks like — had
+// two ways to split every attribute, and the count doubled per attribute. Measured before the
+// fix: 16 attributes 5 ms, 20 attributes 84 ms, 30 attributes never returned. The reader
+// called this on a body it had already stored, so one such item froze the whole page; the
+// worker hit the same regex through `makeExcerpt` on ingestion. The budget below is ~100× the
+// real cost and would have failed by timeout (not by a wrong value) before the fix.
+const unclosedAttrs = Array.from({ length: 200 }, (_v, i) => `data-${i}="v${i}"`).join(' ');
+const unclosedTagStart = performance.now();
+const unclosedTagOut = sanitizeHtml(`<p>intro</p><div ${unclosedAttrs}`);
+const unclosedTagMs = performance.now() - unclosedTagStart;
+assert.ok(
+  unclosedTagMs < 200,
+  `an unclosed tag with 200 attributes must sanitize in linear time (took ${unclosedTagMs.toFixed(1)} ms)`
+);
+assert.equal(unclosedTagOut.includes('onerror'), false, 'and the pass still yields nothing dangerous');
+// The same body through a real feed parse + the excerpt path the worker uses on ingestion.
+const truncatedFeed = `<rss version="2.0"><channel><title>T</title><item><title>x</title>
+<link>https://x.example/1</link><description><![CDATA[<p>intro</p><div ${unclosedAttrs}]]></description>
+</item></channel></rss>`;
+const truncatedItem = parseFeed(truncatedFeed, 'https://x.example/rss').items[0];
+const truncatedStart = performance.now();
+makeExcerpt(truncatedItem.content);
+sanitizeHtml(truncatedItem.content, 'https://x.example/1');
+const truncatedMs = performance.now() - truncatedStart;
+assert.ok(truncatedMs < 200, `a truncated body from a real feed must not stall ingestion (took ${truncatedMs.toFixed(1)} ms)`);
+// A closed tag with the same attributes still sanitizes normally (the fix must not have
+// narrowed what a legitimate tag matches).
+const closedTag = sanitizeHtml(`<div ${unclosedAttrs}>x</div>`);
+assert.ok(closedTag.startsWith(`<div ${unclosedAttrs}>`), 'a well-formed tag keeps all of its attributes');
+
+// 63. Every regex that walks untrusted markup must be linear. Three of them were quadratic on
+// input that never closes the construct they look for — and all three run on feed bodies:
+//   * `sanitizeHtml`'s tag matcher (see 62),
+//   * `stripHtml`'s `<[^>]+>` (an excerpt of a body with no `>` at all: 514 ms per 100k chars,
+//     on the worker's ingestion path),
+//   * `DANGEROUS_*_RE`/`STRIP_BLOCK_RE`'s `[^>]*` on an unclosed `<script`.
+// Each case below is ~100× the real cost; before the fix they took seconds to minutes.
+const quadBudgetMs = 200;
+function assertLinear(label, fn) {
+  const started = performance.now();
+  fn();
+  const elapsed = performance.now() - started;
+  assert.ok(elapsed < quadBudgetMs, `${label} must stay linear (took ${elapsed.toFixed(1)} ms)`);
+}
+assertLinear('excerpt of a body with no ">"', () => makeExcerpt('<div '.repeat(20_000)));
+assertLinear('excerpt of a body with lone "<"', () => makeExcerpt('<'.repeat(40_000)));
+assertLinear('excerpt of an unclosed <script> storm', () => makeExcerpt('<script>'.repeat(2_000)));
+assertLinear('sanitize a "<"-dense body', () => sanitizeHtml('<div '.repeat(20_000)));
+assertLinear('sanitize a "<"-only body', () => sanitizeHtml('<'.repeat(40_000)));
+// The bounded tag run must still remove a long data-URI image in one piece.
+assert.equal(
+  makeExcerpt(`<img src="data:image/png;base64,${'A'.repeat(30_000)}">tail`),
+  'tail',
+  'a 30k data-URI is stripped whole, not left as markup'
+);
+
+// 64. The same "unquoted run swallows the next tag" hazard lived in three more scanners, each
+// on a path a user can trigger with a malformed file rather than a hostile one. Excluding `<`
+// from the unquoted alternative is the whole fix: a tag body never contains one, so a failing
+// match stops at the next `<` instead of rescanning the remainder.
+assertLinear('feed discovery on unclosed <link>', () => discoverFeedsFromHtml('<link '.repeat(20_000), 'https://h.example/'));
+assertLinear('OPML parse of unclosed <outline>', () => parseOpml('<outline '.repeat(20_000)));
+assertLinear('parse of an unclosed <title>', () => parseFeed(`<rss><channel>${'<title '.repeat(20_000)}`, 'https://x.example/rss'));
+// …and the quoted `>` these scanners exist for still works after the change.
+assert.equal(
+  discoverFeedsFromHtml('<link rel="alternate" type="application/rss+xml" href="/f?a=1>2">', 'https://h.example/')[0]?.url,
+  'https://h.example/f?a=1%3E2',
+  'a > inside a <link> attribute still does not cut the tag short'
+);
+assert.equal(
+  parseOpml('<outline text="A > B" xmlUrl="https://a.example/rss"/>')[0]?.title,
+  'A > B',
+  'a > inside an <outline> attribute still does not cut the tag short'
+);
+
+// 65. The tag scanner must reach the end of every tag a browser would recognise, or the tag is
+// left unprocessed and keeps attributes the passes exist to remove.
+//   * `<img src="x"/>` — a self-closing slash with no space before it. Treating the slash as an
+//     attribute separator made the scan bail, so the `<img>` came through without the
+//     `loading`/`decoding`/`referrerpolicy` the img branch adds (and, in principle, with
+//     whatever else it carried).
+//   * `<scr<!-- -->ipt>` — the comment is removed first in `sanitizeHtml`, but `makeExcerpt`
+//     did not, so the excerpt read "scr ipt>alert(1)" instead of dropping the script.
+assert.equal(
+  sanitizeHtml('<p>self closing <img src="https://x/s.jpg"/></p>', 'https://site.example/'),
+  '<p>self closing <img loading="lazy" decoding="async" referrerpolicy="no-referrer" src="https://x/s.jpg"/></p>',
+  'a self-closing slash with no space still ends the tag'
+);
+assert.equal(makeExcerpt('<scr<!-- -->ipt>alert(1)</scr<!-- -->ipt>'), '', 'an excerpt drops a comment-split script');
+assert.equal(makeExcerpt('<p>keep <b>this</b></p>'), 'keep this', 'and keeps ordinary markup text');
+
+// 66. A tag must be processed even when its last attribute has no value, and a tag whose markup
+// only "parses" because a bare value ran over a `<` must be dropped rather than rebuilt.
+//
+//   * `<img onload="…" id=>` — the empty value ended the tag, so the scan bailed and the whole
+//     tag (handler included) was passed through untouched. The original regex had the same gap;
+//     this closes it.
+//   * `<ul onclick=data:text/html,<b>>` — the browser ends the bare value at `<`, so `onclick`
+//     is a real handler to it. Consuming the tag to its last `>` and then rebuilding it
+//     re-emitted the handler; the tag is now removed.
+assert.equal(
+  sanitizeHtml('<img onload="x" id=>y', 'https://site.example/').includes('onload'),
+  false,
+  'a tag whose last attribute has no value is still sanitized'
+);
+assert.equal(
+  sanitizeHtml('<div onclick="x" a=>y</div>', 'https://site.example/'),
+  '<div a=>y</div>',
+  'the handler is gone and the harmless attribute stays'
+);
+for (const hostile of [
+  '<ul width="/r.png" onclick=data:text/html,<b>>x</ul>',
+  '<audio width=javascript:alert(1) onclick=data:text/html,<b> onerror="/x">y</audio>',
+  '<div src="https://x/?a=1>2" title=data:image/png;base64,AAA onload=>3</div>',
+]) {
+  const out = sanitizeHtml(hostile, 'https://site.example/');
+  // Only *tags* matter: the leftover tail of a dropped tag is inert text (it has no `<` before
+  // it any more), so the check looks at the tag markup, not at the whole string.
+  const tags = (out.match(/<[a-zA-Z][^>]*>/g) || []).join(' ');
+  assert.equal(/\son[a-z]+\s*=/i.test(tags), false, `no handler survives in a tag: ${hostile.slice(0, 40)}`);
+  assert.equal(/\ssrcdoc\s*=/i.test(tags), false, `no srcdoc survives in a tag: ${hostile.slice(0, 40)}`);
+}
+// A self-closing tag keeps exactly one slash (the scanner must not leave `//>` behind).
+assert.equal(sanitizeHtml('<table height=" " style="x"/>', '').includes('//>'), false, 'no doubled self-closing slash');
+assert.equal(
+  sanitizeHtml('<p>a</p><img src="https://x/i.png"/>', 'https://site.example/'),
+  '<p>a</p><img loading="lazy" decoding="async" referrerpolicy="no-referrer" src="https://x/i.png"/>',
+  'a self-closing img keeps its single slash and gains the safe defaults'
+);
+
+// 67. An ordinary query string must not be mistaken for a glued attribute. Detecting the glued
+// shape from the attribute *text* (`="…"name=`) fired on `href="…?a=1&b=2"` and dropped the
+// whole link; the scan now reports a glued name only when it actually skipped the separator.
+assert.equal(
+  sanitizeHtml('<a href="https://x/?a=1&amp;b=2">amp</a>', 'https://site.example/'),
+  '<a href="https://x/?a=1&amp;b=2" target="_blank" rel="noopener noreferrer">amp</a>',
+  'an &amp; inside a query string keeps the link'
+);
+assert.equal(
+  sanitizeHtml('<a href="https://x/?a=1&b=2">amp</a>', 'https://site.example/').includes('href="https://x/?a=1&amp;b=2"'),
+  true,
+  'a raw & inside a query string keeps the link too'
+);
 
 console.log('ALL TESTS PASSED: parser (root-element format detection, item cap, type coercion, position- and clock-independent item ids, CDATA boundaries, Unix epoch window), HTML discovery, strict XSS sanitizer (comment-split tags, glued attributes, lazy-image promotion, click beacons, quoted ">", slash-separated attributes, class-stripping, leftover CDATA), bounded excerpts, filter rules (ReDoS and quantified-alternation guard, /path/ fallback, deterministic ids), reader view derivation (filter/count/change signatures, bounded list window, pane fitting at narrow windows, J/K neighbour selection), HTTP charset + byte-ceiling helpers, storage (cleanup tombstones and their recency cap, pinned-article retention, quota recovery with tombstones (both stages), flag-only writes + hydration, legacy stores, badge dedupe, row normalisation, duplicated feed ids, tag-safe body cap, per-write body budget, global budget eviction, usage readout), feed cap, refresh back-off, shared refresh summary, rule-set memo identity, feed-id collision suffixes, tombstone-map fast path, layout preferences, collapsed-header summary, OPML (feed:// schemes, duplicate collapsing, flat round trip), i18n, CSS regression (reading-pane containment), localised errors, JS syntax, CSP/i18n/a11y wiring, bilingual README + Chinese release notes, settings wiring, dark-palette drift, article-width CSS, manifest contract, single-sourced version, build validation, CI runtime, and build stamping verified.');

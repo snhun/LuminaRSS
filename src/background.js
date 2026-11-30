@@ -213,8 +213,6 @@ function compactParsedItems(parsed, bodyLimit) {
     author: item.author,
     publishedAt: item.publishedAt,
     summary: item.summary,
-    // Kept (it is a short string) so the compacted shape still matches the parser's output.
-    image: item.image,
     excerpt: makeExcerpt(item.summary || item.content),
     content: index < limit ? item.content : '',
   }));

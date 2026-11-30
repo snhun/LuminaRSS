@@ -29,8 +29,10 @@ export function parseOpml(xmlText, defaultFolder = '') {
 
   // Attribute values are matched with their quotes: exporters do emit unescaped `>` in a
   // title ("A > B"), and a bare `[^>]*?` would stop there and silently drop every outline
-  // that follows it.
-  const tokenRe = /<(\/?)outline\b((?:[^>"']|"[^"]*"|'[^']*')*?)\s*(\/?)>/gi;
+  // that follows it. `<` is excluded from the unquoted run because a tag body never contains
+  // one: without that, a malformed file full of unclosed `<outline ` elements rescanned the
+  // whole remainder per occurrence (4.2 s for 20k of them) — a hang on an import.
+  const tokenRe = /<(\/?)outline\b((?:[^>"'<]|"[^"]*"|'[^']*')*)\s*(\/?)>/gi;
   const folderStack = [];
   let m;
   while ((m = tokenRe.exec(cleaned)) !== null) {

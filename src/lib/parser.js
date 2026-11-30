@@ -133,8 +133,12 @@ function getTagRegex(tagName) {
     // attributes that follow it. `/` is deliberately *not* accepted as a separator here:
     // feed XML is well-formed, and letting it through makes `<empty/>` swallow the next
     // `<empty>…</empty>`.
+    //
+    // `<` is excluded from the unquoted run: a tag body never contains one, and without that
+    // a document full of unclosed `<title ` elements made every occurrence rescan the whole
+    // remainder (1.8 s for 20k of them) — a hang on a malformed feed, inside the parser.
     re = new RegExp(
-      `<${escaped}(?:\\s+((?:[^>"']|"[^"]*"|'[^']*')*?))?(?:\\/>|>([\\s\\S]*?)<\\/${escaped}\\s*>)`,
+      `<${escaped}(?:\\s+((?:[^>"'<]|"[^"]*"|'[^']*')*?))?(?:\\/>|>([\\s\\S]*?)<\\/${escaped}\\s*>)`,
       'gi'
     );
     TAG_REGEX_CACHE.set(tagName, re);
@@ -301,13 +305,6 @@ function maskCdata(xml) {
   return { masked, restore };
 }
 
-function extractImageFromHtml(html) {
-  if (!html) return '';
-  const m = String(html).match(/<img\b[^>]*?(?:^|[\s/])src\s*=\s*["']([^"']+)["']/i)
-    || html.match(/<img\b[^>]*?\bdata-src\s*=\s*["']([^"']+)["']/i);
-  return m ? decodeXmlEntities(m[1]) : '';
-}
-
 /**
  * Discover RSS/Atom/JSON Feed URLs from an HTML page's <link rel="alternate"> tags.
  */
@@ -316,8 +313,11 @@ export function discoverFeedsFromHtml(html, baseUrl) {
   const headMatch = html.match(/<head\b[^>]*>([\s\S]*?)<\/head>/i);
   const scope = headMatch ? headMatch[1] : html.slice(0, 32_768);
   // Quotes are matched as a unit so a `>` inside an attribute value (a title such as
-  // "A > B") cannot truncate the tag and hide the feed behind it.
-  const linkRe = /<link\b((?:[^>"']|"[^"]*"|'[^']*')*?)\s*\/?>/gi;
+  // "A > B") cannot truncate the tag and hide the feed behind it. `<` is excluded from the
+  // unquoted run for the same reason as in `getTagRegex`: a tag body never contains one, and
+  // letting it through made a document full of unclosed `<link ` elements rescan the whole
+  // remainder at every occurrence (4 s for 20k of them, on the subscribe path).
+  const linkRe = /<link\b((?:[^>"'<]|"[^"]*"|'[^']*')*)\s*\/?>/gi;
   const seen = new Set();
   const found = [];
 
@@ -381,7 +381,6 @@ function parseJsonFeed(text, feedUrl, maxItems, idBase) {
         summary,
         author: author.trim(),
         publishedAt,
-        image: resolveUrl(item.image || item.banner_image || extractImageFromHtml(content), link || siteUrl),
       };
     }),
   };
@@ -432,10 +431,6 @@ function parseAtom(xml, feedUrl, maxItems, idBase) {
     const dateInfo = parseDateInfo(firstTagText(block, ['published', 'updated', 'dc:date']));
     const publishedAt = dateInfo.ms;
 
-    const mediaThumb = extractTags(block, 'media:thumbnail')[0]?.attrs?.url
-      || extractTags(block, 'media:content').find((e) => !e.attrs.type || e.attrs.type.startsWith('image/'))?.attrs?.url
-      || '';
-
     items.push({
       id: buildItemId(
         idBase || feedUrl,
@@ -449,7 +444,6 @@ function parseAtom(xml, feedUrl, maxItems, idBase) {
       summary,
       author,
       publishedAt,
-      image: resolveUrl(mediaThumb || extractImageFromHtml(content || summary), link || siteUrl),
     });
   }
 
@@ -484,12 +478,6 @@ function parseRss(xml, feedUrl, maxItems, idBase) {
     const dateInfo = parseDateInfo(firstTagText(block, ['pubDate', 'dc:date', 'published', 'updated']));
     const publishedAt = dateInfo.ms;
 
-    const enclosure = extractTags(block, 'enclosure').find((e) => (e.attrs.type || '').startsWith('image/'));
-    const mediaThumb = extractTags(block, 'media:thumbnail')[0]?.attrs?.url
-      || extractTags(block, 'media:content').find((e) => !e.attrs.type || e.attrs.type.startsWith('image/'))?.attrs?.url
-      || enclosure?.attrs?.url
-      || '';
-
     items.push({
       id: buildItemId(
         idBase || feedUrl,
@@ -503,7 +491,6 @@ function parseRss(xml, feedUrl, maxItems, idBase) {
       summary: desc,
       author,
       publishedAt,
-      image: resolveUrl(mediaThumb || extractImageFromHtml(content), link || siteUrl),
     });
   }
 
