@@ -173,6 +173,17 @@ assert.equal(
 );
 assert.ok(firstCard.querySelector('.card-excerpt'), 'a card with an excerpt renders it');
 assert.equal(byId('listCount').textContent, '2', 'the header shows how many articles match');
+
+// Cards are operable without a mouse. Every other interactive row (feed rows, rule rows, popup
+// items) already sets `tabIndex = 0`; cards were the exception, so a keyboard-only user could
+// only reach an article by knowing the J/K shortcuts — Tab never landed on one.
+const allCards = [...byId('articleList').querySelectorAll('.article-card[data-article-id]')];
+for (const card of allCards) {
+  assert.equal(card.tabIndex, 0, 'a card is in the tab order');
+  assert.equal(card.getAttribute('role'), 'button', 'and announces itself as a button');
+  assert.ok(card.getAttribute('aria-label'), 'and has a name that is more than concatenated text');
+}
+assert.match(allCards[0].getAttribute('aria-label'), /·/, 'the name separates title, source and state');
 for (const id of ['feedModal', 'filterModal', 'settingsModal']) {
   assert.equal(byId(id).hidden, true, `${id} must start closed`);
 }

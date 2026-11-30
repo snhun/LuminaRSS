@@ -92,7 +92,10 @@
         <div class="list-title-row">
           <div class="list-title-main">
             <h2 id="currentViewTitle" class="list-title">全部文章</h2>
-            <span id="listCount" class="list-count"></span>
+            <!-- The list header count is the only thing that changes when a filter, a search or
+                 a view switch changes what is listed. As a polite live region it tells a screen
+                 reader "3 / 12" without interrupting whatever is being read. -->
+            <span id="listCount" class="list-count" role="status" aria-live="polite"></span>
           </div>
           <div class="list-title-actions">
             <button id="markAllReadBtn" class="btn btn-ghost btn-xs" data-i18n="markAllRead">全部已读</button>

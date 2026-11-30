@@ -82,7 +82,9 @@ function isInScope(article, ui, feedId) {
  * @param {number} [now] injectable clock, for deterministic tests
  */
 export function selectArticles(articles, ui, compiledRules, now = Date.now()) {
-  const query = (ui.search || '').trim().toLowerCase();
+  // Collapsed the same way as the haystack (`getArticleSearchText`): what the user sees in the
+  // list is single-spaced, so typing it that way has to match.
+  const query = (ui.search || '').replace(/\s+/g, ' ').trim().toLowerCase();
   const feedId = viewFeedId(ui.view);
   const cutoff = getTimeRangeCutoff(ui.timeRange, now);
   // The hidden view inverts the visibility test instead of adding a parallel code path.

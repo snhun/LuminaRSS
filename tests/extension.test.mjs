@@ -1084,6 +1084,13 @@ for (const rel of ['src/reader.js', 'src/popup.js', 'src/background.js']) {
 // 27. Accessibility hooks that are easy to regress
 const readerHtml = fs.readFileSync(path.join(ROOT, 'src/reader.html'), 'utf8');
 assert.match(readerHtml, /id="toast"[^>]*role="status"[^>]*aria-live="polite"/);
+// A filter, a search or a view switch changes nothing but the list; the header count is the
+// only element that reflects it, so it has to be a live region or the change is silent.
+assert.match(
+  readerHtml,
+  /id="listCount"[^>]*aria-live="polite"/,
+  'the list count announces itself when the query changes what is listed'
+);
 assert.equal((readerHtml.match(/role="dialog"/g) || []).length, 3, 'each modal needs dialog semantics');
 assert.equal((readerHtml.match(/aria-modal="true"/g) || []).length, 3);
 for (const id of ['feedModalTitle', 'filterModalTitle', 'settingsModalTitle']) {
@@ -2325,8 +2332,31 @@ setLanguage('zh_CN');
 const lazyArticle = {
   id: 'lz', feedId: 'f1', title: 'Alpha', excerpt: 'beta gamma', author: 'Delta', read: false, starred: false,
 };
-assert.equal(getArticleSearchText(lazyArticle), 'alpha\nbeta gamma\ndelta');
-assert.equal(getArticleSearchText(lazyArticle), 'alpha\nbeta gamma\ndelta', 'the haystack is memoised, not lost');
+// The *search* haystack is whitespace-folded: the list renders a wrapped title as one line, so
+// typing what you see has to match. Regex rules keep the untouched text (`rawAll`), which is
+// why `^…$` with the `m` flag still works on real line boundaries.
+assert.equal(getArticleSearchText(lazyArticle), 'alpha beta gamma delta');
+assert.equal(getArticleSearchText(lazyArticle), 'alpha beta gamma delta', 'the haystack is memoised, not lost');
+// A title wrapped across lines is found by typing it with a space, and a regex still sees the
+// newline.
+const wrappedArticle = {
+  id: 'wr', feedId: 'f1', title: 'First line\nsecond line', excerpt: '', author: '', read: false, starred: false,
+};
+assert.equal(getArticleSearchText(wrappedArticle), 'first line second line ');
+assert.equal(
+  isArticleHidden(wrappedArticle, compileFilterRules([
+    { id: 'fold', pattern: 'first line second line', field: 'all', action: 'hide', enabled: true },
+  ])),
+  true,
+  'a keyword spanning the folded newline matches'
+);
+assert.equal(
+  isArticleHidden(wrappedArticle, compileFilterRules([
+    { id: 'ml', pattern: '/^second line/m', field: 'all', action: 'hide', enabled: true },
+  ])),
+  true,
+  'and a multiline regex still sees the real line break'
+);
 assert.equal(
   isArticleHidden(lazyArticle, compileFilterRules([
     { id: 'all-rule', pattern: 'gamma', field: 'all', action: 'hide', enabled: true },

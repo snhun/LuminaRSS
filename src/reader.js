@@ -806,6 +806,25 @@ function feedRowLabel(feed, unreadCount) {
   return parts.filter(Boolean).join(' · ');
 }
 
+/**
+ * Accessible name of an article card: title, its source, and its state.
+ *
+ * Without it the row's name is just the concatenated text ("标题 订阅源 3 分钟前"), which does
+ * not say which part is the title or whether the article is unread — the same problem
+ * `feedRowLabel` solves for the sidebar.
+ */
+function articleCardLabel(art) {
+  if (!art) return '';
+  const parts = [art.title || ''];
+  const feed = feedById.get(art.feedId);
+  if (feed?.title) parts.push(feed.title);
+  else parts.push(t('unknownFeed'));
+  if (!art.read) parts.push(t('filterUnread'));
+  if (art.starred) parts.push(t('starredArticles'));
+  if (art.filterExempt) parts.push(t('cardExempt'));
+  return parts.filter(Boolean).join(' · ');
+}
+
 function createFeedFavicon(feed) {
   const img = document.createElement('img');
   img.className = 'feed-favicon';
@@ -969,6 +988,14 @@ function buildArticleCard(art, highlighted) {
   // The list also holds the "load more" button and the "hidden by rules" notice, so the
   // container cannot be a `role="list"`; the selected row is still announced by itself.
   card.setAttribute('aria-current', selected ? 'true' : 'false');
+  // Reachable and operable without a mouse. A card is a button-like control (click selects it),
+  // and every other interactive row in the app — feed rows, rule rows, popup items — already
+  // sets `tabIndex = 0`. Cards were the one exception: they could only be reached by clicking,
+  // or by knowing the J/K shortcuts, so a keyboard-only user could not get into an article at
+  // all. `aria-label` gives the row a name (its text is title + feed + time run together).
+  card.tabIndex = 0;
+  card.setAttribute('role', 'button');
+  card.setAttribute('aria-label', articleCardLabel(art));
 
   const top = document.createElement('div');
   top.className = 'card-top';
@@ -2222,6 +2249,23 @@ on(els.feedTree, 'keydown', (e) => {
   if (!row) return;
   e.preventDefault();
   openFeedView(row.dataset.feedId);
+});
+
+/**
+ * Enter / Space on a focused card opens it, exactly like a click.
+ *
+ * The card is a `role="button"`, so it has to answer the two keys a button answers. Arrow keys
+ * are deliberately left alone: the document-level handler already moves the selection with
+ * J/K and the arrows, and stopping them here would fight it.
+ */
+on(els.articleList, 'keydown', async (e) => {
+  if (e.key !== 'Enter' && e.key !== ' ') return;
+  const card = e.target && e.target.closest ? e.target.closest('.article-card[data-article-id]') : null;
+  if (!card) return;
+  // A star / keep / refilter button inside the card handles its own activation.
+  if (e.target.closest('button')) return;
+  e.preventDefault();
+  await selectArticle(card.dataset.articleId);
 });
 
 // Event delegation for article list

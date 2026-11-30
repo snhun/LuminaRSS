@@ -139,6 +139,11 @@ function getCachedFields(article) {
       // materialised on demand instead of for every stored row up front.
       rawAll: '',
       all: '',
+      // `rawAll`/`all` keep the text exactly as stored (a regex rule relies on real newlines
+      // for `^`/`$` with the `m` flag). This second pair folds every whitespace run to one
+      // space, which is what the list *renders*: a title wrapped across lines shows as one
+      // line, so a user typing what they see has to find it. Substring search uses these.
+      foldedAll: '',
       combined: false,
     };
     lowerFieldCache.set(article, cached);
@@ -149,12 +154,19 @@ function getCachedFields(article) {
 /**
  * Build the title+excerpt+author haystack the first time a rule or the search box needs it.
  * Memoised on the same cache entry, so repeated rules cost one lowercase pass per article.
+ *
+ * Whitespace runs collapse to a single space. A feed title wrapped across lines
+ * (`A title that\nwraps`) is *rendered* as one line — the browser folds the newline — so a
+ * user who types what they see (`A title that wraps`) found nothing. The same applies to the
+ * double spaces feeds leave in after stripping markup. Collapsing both sides makes the
+ * haystack match what the reader shows.
  */
 function combinedFields(fields) {
   if (!fields.combined) {
     const rawAll = `${fields.rawTitle}\n${fields.excerpt}\n${fields.rawAuthor}`;
     fields.rawAll = rawAll;
     fields.all = rawAll.toLowerCase();
+    fields.foldedAll = rawAll.replace(/\s+/g, ' ').toLowerCase();
     fields.combined = true;
   }
   return fields;
@@ -162,9 +174,12 @@ function combinedFields(fields) {
 
 /**
  * Return cached lowercased searchable text for an article (reused by Reader search).
+ *
+ * Whitespace-folded on purpose: the list renders a wrapped title as one line, so the search
+ * box has to match what the user sees. Regex rules keep the untouched text (`rawAll`).
  */
 export function getArticleSearchText(article) {
-  return combinedFields(getCachedFields(article)).all;
+  return combinedFields(getCachedFields(article)).foldedAll;
 }
 
 /** FNV-1a over the rule's own content, so a repaired id survives a page reload. */
@@ -506,11 +521,14 @@ function matchesRule(rule, article) {
   const { matcher } = rule;
 
   if (matcher.type === 'substring') {
+    // The `all` field is searched folded, so a keyword rule also matches a title that wraps
+    // across lines (which the list shows as one line). A *regex* rule still sees `all` raw,
+    // so `^…$` with the `m` flag keeps working on real line boundaries.
     const target = rule.field === 'title'
       ? fields.title
       : rule.field === 'author'
         ? fields.author
-        : combinedFields(fields).all;
+        : combinedFields(fields).foldedAll;
     return target.includes(matcher.needle);
   }
 
