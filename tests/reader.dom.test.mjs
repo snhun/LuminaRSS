@@ -151,6 +151,17 @@ assert.ok(
 );
 assert.equal(byId('countAll').textContent, '2');
 assert.equal(byId('countUnread').textContent, '1');
+// The row badge is an unread count while the list header counts the whole section, so the row
+// says which one it is — in its accessible name and in the tooltip.
+const f1Row = byId('feedTree').querySelector('[data-feed-id="f1"]');
+const f2Row = byId('feedTree').querySelector('[data-feed-id="f2"]');
+assert.equal(f1Row.getAttribute('aria-label'), 'A 订阅源 · 1 篇未读', 'the row name explains its badge');
+assert.match(f1Row.querySelector('.feed-name').title, /1 篇未读/, 'and so does the tooltip');
+assert.equal(
+  f2Row.getAttribute('aria-label'),
+  'B 订阅源 · 服务器返回 404',
+  'a failing feed says so in the same name'
+);
 assert.equal(byId('articleList').querySelectorAll('.article-card[data-article-id]').length, 2, 'list should render both cards');
 // Card anatomy: meta row (feed + time), star, title, excerpt — the "·" separator is CSS only.
 const firstCard = byId('articleList').querySelector('.article-card[data-article-id]');
@@ -726,6 +737,15 @@ assert.equal(feedMenu.hidden, true, 'choosing an action closes the menu');
 for (const listener of storageListeners) listener({ articleFlags: { newValue: {} } }, 'local');
 await tick(200);
 assert.equal(byId('countUnread').textContent, '2', 'the fixtures are unread again');
+// The rows were not rebuilt (only the badge was), so this is the sync path: whatever the badge
+// now says, the row's own name has to agree with it.
+const restoredBadge = byId('feedTree').querySelector('[data-feed-id="f1"] .badge');
+assert.ok(restoredBadge, 'the badge came back after the overlay');
+assert.equal(
+  byId('feedTree').querySelector('[data-feed-id="f1"]').getAttribute('aria-label'),
+  `A 订阅源 · ${restoredBadge.textContent} 篇未读`,
+  'a badge that comes back also updates the row name'
+);
 byId('feedTree').dispatchEvent({ type: 'contextmenu', target: feedRow, clientX: 40, clientY: 60 });
 await tick(10);
 menuItem('markRead').dispatchEvent({ type: 'click', target: menuItem('markRead') });
@@ -932,4 +952,4 @@ await tick(10);
 assert.equal(toast.textContent, '扩展已更新，请刷新此页面');
 
 console.error = originalError;
-console.log(`READER DOM SMOKE PASSED: initial render, collapse toggle, language switch, article selection, mark-all-read, feed menu actions, live rule recompilation, rule-badge breakdown, filtered-article reading, dialog focus/backdrop, resizer keys, optimistic flag writes (kept and rolled back), settings and filter modals, search (${sent.length} background messages).`);
+console.log(`READER DOM SMOKE PASSED: initial render, collapse toggle, language switch, article selection, mark-all-read, feed menu actions, live rule recompilation, rule-badge breakdown, feed-row labels, filtered-article reading, dialog focus/backdrop, resizer keys, optimistic flag writes (kept and rolled back), settings and filter modals, search (${sent.length} background messages).`);

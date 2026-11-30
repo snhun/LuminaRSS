@@ -718,6 +718,14 @@ function applyFeedBadges(unreadByFeed) {
       badge.remove();
       entry.badge = null;
     }
+    // The badge is part of the row's accessible name, so an O(1) count update also refreshes
+    // the label (and the tooltip that explains the number).
+    const feed = feedById.get(feedId);
+    if (feed) {
+      entry.row.setAttribute('aria-label', feedRowLabel(feed, fUnread));
+      const nameEl = entry.row.querySelector('.feed-name');
+      if (nameEl) nameEl.title = feedTooltip(feed, fUnread);
+    }
   }
 }
 
@@ -770,20 +778,40 @@ function updateActiveNavSelection() {
  * Row tooltip: address, last successful refresh and the last failure. Kept as a function of
  * the feed record so the hover handler can rebuild it without repainting the sidebar.
  */
-function feedTooltip(feed) {
+function feedTooltip(feed, unreadCount = 0) {
   if (!feed) return '';
+  const count = Number(unreadCount) || 0;
   return [
     feed.title,
     feed.url,
+    // The row's badge is the unread count while the list header counts the whole section, so
+    // the tooltip spells the badge out instead of leaving two different numbers unexplained.
+    count > 0 ? t('feedRowUnread', { n: count }) : '',
     feed.lastFetched ? t('feedLastFetched', { time: formatRelativeTime(feed.lastFetched) }) : '',
     feed.lastError ? describeFeedError(feed.lastError) : '',
   ].filter(Boolean).join('\n');
 }
 
+/**
+ * Accessible name of a sidebar row: the feed, how much of it is unread, and any standing error.
+ * Without it the row's name is just the concatenated texts ("A 订阅源 3"), which does not say
+ * what the 3 counts.
+ */
+function feedRowLabel(feed, unreadCount) {
+  if (!feed) return '';
+  const count = Number(unreadCount) || 0;
+  const parts = [feed.title || ''];
+  if (count > 0) parts.push(t('feedRowUnread', { n: count }));
+  if (feed.lastError) parts.push(describeFeedError(feed.lastError));
+  return parts.filter(Boolean).join(' · ');
+}
+
 function createFeedFavicon(feed) {
   const img = document.createElement('img');
   img.className = 'feed-favicon';
-  img.src = feed.icon || 'icons/icon16.png';
+  // `getFaviconUrl()` only ever stores http(s), but the record comes from storage: a corrupt or
+  // hand-edited icon must not become an arbitrary URL in the chrome.
+  img.src = isSafeHttpUrl(feed.icon) ? feed.icon : 'icons/icon16.png';
   img.alt = '';
   img.loading = 'lazy';
   img.decoding = 'async';
@@ -810,7 +838,7 @@ function buildFeedRow(feed, unreadCount) {
   const name = document.createElement('span');
   name.className = 'feed-name';
   name.textContent = feed.title;
-  name.title = feedTooltip(feed);
+  name.title = feedTooltip(feed, unreadCount);
 
   // The icon is the "refresh this feed" affordance (the per-row buttons moved to a
   // right-click menu, so nothing in the row competes with selecting the feed any more).
@@ -857,6 +885,7 @@ function buildFeedRow(feed, unreadCount) {
   // Activation opens the feed; the menu is a secondary path, so this is a shortcut hint
   // rather than aria-haspopup (which would claim Enter opens a menu).
   row.setAttribute('aria-keyshortcuts', 'Shift+F10');
+  row.setAttribute('aria-label', feedRowLabel(feed, unreadCount));
   feedRowEls.set(feed.id, { row, right, badge: badgeEl });
   return row;
 }
@@ -1982,7 +2011,8 @@ on(els.feedTree, 'mouseover', (e) => {
   if (!feedId || feedId === hoveredFeedId) return;
   hoveredFeedId = feedId;
   const name = row.querySelector('.feed-name');
-  if (name) name.title = feedTooltip(feedById.get(feedId));
+  const badge = feedRowEls.get(feedId)?.badge;
+  if (name) name.title = feedTooltip(feedById.get(feedId), badge ? Number(badge.textContent) || 0 : 0);
 });
 on(els.feedTree, 'mouseleave', () => { hoveredFeedId = null; });
 

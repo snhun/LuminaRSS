@@ -1207,6 +1207,14 @@ extApi.alarms.onAlarm.addListener((alarm) => {
 });
 
 extApi.notifications?.onClicked?.addListener(() => {
+  // The banner is a one-shot: a browser that parks it in the notification centre would
+  // otherwise keep a stale "3 new articles" entry around after the user acted on it.
+  try {
+    const cleared = extApi.notifications.clear?.(NOTIFICATION_ID);
+    if (cleared && typeof cleared.catch === 'function') cleared.catch(() => {});
+  } catch (_) {
+    // Nothing to clear on a runtime without `clear`.
+  }
   openReaderPage().catch(() => {});
 });
 

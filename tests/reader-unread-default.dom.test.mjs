@@ -21,7 +21,9 @@ const store = new Map(Object.entries({
     lang: 'zh_CN', theme: 'system', refreshInterval: 30, maxArticlesPerFeed: 50,
     openUnread: true, autoMarkRead: false,
   },
-  feeds: [{ id: 'f1', url: 'https://a.test/rss', title: 'A', folder: '', icon: '', lastFetched: 0 }],
+  // A corrupt/hand-edited record must not become an arbitrary URL in the chrome: only http(s)
+  // icons are rendered, everything else falls back to the bundled glyph.
+  feeds: [{ id: 'f1', url: 'https://a.test/rss', title: 'A', folder: '', icon: 'javascript:alert(1)', lastFetched: 0 }],
   articles: [
     { id: 'u1', feedId: 'f1', title: '未读一', link: 'https://a.test/1', excerpt: '', author: '', publishedAt: now - 1000, read: false, starred: false },
     { id: 'u2', feedId: 'f1', title: '未读二', link: 'https://a.test/2', excerpt: '', author: '', publishedAt: now - 2000, read: false, starred: false },
@@ -104,6 +106,11 @@ assert.equal(navItem('unread').classList.contains('active'), true, 'the Unread r
 assert.equal(navItem('unread').getAttribute('aria-current'), 'true');
 assert.equal(navItem('all').getAttribute('aria-current'), 'false');
 assert.equal(byId('countUnread').textContent, '2', 'the sidebar badge counts unread');
+assert.equal(
+  byId('feedTree').querySelector('.feed-favicon').src,
+  'icons/icon16.png',
+  'a non-http(s) stored icon falls back to the bundled glyph'
+);
 
 // ---------------------------------------------------------------- the two counters
 // Header: the section holds 2 articles and the query shows all of them -> one number, the

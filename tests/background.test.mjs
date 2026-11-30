@@ -13,6 +13,7 @@ const store = new Map();
 let storageWrites = 0;
 const alarms = new Map();
 const notifications = [];
+const clearedNotifications = [];
 const badge = { text: '' };
 const listeners = { message: [], installed: [], startup: [], alarm: [], clicked: [] };
 
@@ -65,6 +66,7 @@ globalThis.chrome = {
   },
   notifications: {
     async create(id, options) { notifications.push({ id, options }); },
+    async clear(id) { clearedNotifications.push(id); return true; },
     onClicked: { addListener: (fn) => listeners.clicked.push(fn) },
   },
   tabs: { async query() { return []; } },
@@ -339,6 +341,10 @@ const notified = await waitFor(() => notifications.length > 0);
 assert.equal(notified, true, 'a background refresh with new articles raises one notification');
 assert.equal(notifications[0].id, 'lumina_new_articles', 'the notification reuses a stable id');
 assert.match(notifications[0].options.message, /\d+/);
+// Clicking the banner opens the reader and clears the one-shot notification.
+for (const fn of listeners.clicked) fn('lumina_new_articles');
+await new Promise((r) => setTimeout(r, 20));
+assert.deepEqual(clearedNotifications, ['lumina_new_articles'], 'clicking the banner clears it');
 
 // ---------------------------------------------------------------- 13. an edited item refreshes its cached body
 const aItem = { ...twoItems[0], title: 'A one', guid: 'a1', link: 'https://a.example/1' };
