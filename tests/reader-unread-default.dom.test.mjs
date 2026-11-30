@@ -119,6 +119,11 @@ byId('searchInput').dispatchEvent({ type: 'input', target: byId('searchInput') }
 await tick(180);
 assert.deepEqual(titles(), ['未读一']);
 assert.equal(byId('listCount').textContent, '1 / 2', 'the header shows matched / section total');
+assert.equal(
+  byId('markAllReadBtn').textContent,
+  '本列表标为已读',
+  'and the bulk action stops claiming "all" once a query narrows the list'
+);
 assert.equal(byId('listCount').title, '筛选命中 1 篇，本栏共 2 篇');
 assert.equal(byId('listCount').getAttribute('aria-label'), '筛选命中 1 篇，本栏共 2 篇');
 assert.equal(byId('countUnread').textContent, '2', 'searching never changes the sidebar counter');
@@ -131,12 +136,14 @@ assert.equal(byId('listCount').textContent, '1 / 3', 'the denominator is the new
 assert.equal(navItem('all').getAttribute('aria-current'), 'true');
 assert.equal(navItem('unread').getAttribute('aria-current'), 'false');
 
-// Clearing the search collapses the pair back to a single number.
+// Clearing the search collapses the pair back to a single number, and the bulk action is
+// called "all" again because it now really is all of this section.
 byId('searchInput').value = '';
 byId('searchInput').dispatchEvent({ type: 'input', target: byId('searchInput') });
 await tick(180);
 assert.equal(byId('listCount').textContent, '3');
 assert.equal(byId('listCount').title, '本栏共 3 篇');
+assert.equal(byId('markAllReadBtn').textContent, '全部已读');
 
 // ---------------------------------------------------------------- refused bulk write
 // Mark-all-read paints first and writes after. A refused write must put the rows back:

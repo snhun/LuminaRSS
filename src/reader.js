@@ -669,13 +669,17 @@ async function flushPendingReads() {
   }
 }
 
+/** Is a filter pill, a time range or a search narrowing the list right now? */
+function queryNarrowsList() {
+  return ui.filter !== 'all'
+    || ui.timeRange !== 'all'
+    || String(ui.search || '').trim() !== '';
+}
+
 /** What the second pane says when the current query produced no rows. */
 function emptyListMessage() {
   if (ui.view === 'hidden') return t('hiddenEmptyList');
-  const queryActive = ui.filter !== 'all'
-    || ui.timeRange !== 'all'
-    || String(ui.search || '').trim() !== '';
-  if (ui.view === 'unread' && !queryActive) return t('emptyUnreadList');
+  if (ui.view === 'unread' && !queryNarrowsList()) return t('emptyUnreadList');
   return t('emptyArticleList');
 }
 
@@ -1021,6 +1025,12 @@ function renderArticleList() {
     const f = feedById.get(ui.view.slice(5));
     els.currentViewTitle.textContent = f ? f.title : t('allArticles');
   }
+
+  // "Mark all read" only touches the rows that are listed. Saying "全部" while a search shows
+  // 3 of 120 is the same kind of over-claim as a counter that does not add up.
+  els.markAllReadBtn.textContent = queryNarrowsList()
+    ? t('markAllReadFiltered')
+    : t('markAllRead');
 
   for (const pill of filterPills) {
     const active = pill.dataset.filter === ui.filter;
