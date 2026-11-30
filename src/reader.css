@@ -842,6 +842,13 @@ html, body {
   color: var(--accent);
 }
 
+.list-capped {
+  text-align: center;
+  padding: 14px 12px 4px;
+  color: var(--text-muted);
+  font-size: 11.5px;
+}
+
 .list-empty {
   text-align: center;
   padding: 40px 16px;

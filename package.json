@@ -8,7 +8,7 @@
     "node": ">=20.0.0"
   },
   "scripts": {
-    "test": "node tests/extension.test.mjs && node tests/background.test.mjs && node tests/reader.dom.test.mjs && node tests/reader-unread-default.dom.test.mjs && node tests/reader-deeplink.dom.test.mjs && node tests/popup.dom.test.mjs && node tests/detect.dom.test.mjs",
+    "test": "node tests/extension.test.mjs && node tests/background.test.mjs && node tests/reader.dom.test.mjs && node tests/reader-unread-default.dom.test.mjs && node tests/reader-deeplink.dom.test.mjs && node tests/reader-list-cap.dom.test.mjs && node tests/popup.dom.test.mjs && node tests/detect.dom.test.mjs",
     "build": "node scripts/build.mjs"
   },
   "license": "MIT"

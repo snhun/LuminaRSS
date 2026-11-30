@@ -273,6 +273,8 @@ assert.equal(getTimeRangeCutoff('30d', now), now - 30 * 24 * 60 * 60 * 1000);
 const memStore = new Map();
 let badgeText = '';
 let failFirstQuota = false;
+// Consecutive `set()` calls that should throw, to reach the *second* recovery stage.
+let quotaFailures = 0;
 let mockBytesInUse = 0;
 // Bytes the browser would stop counting when a cached body is removed (0 = no change).
 let mockBytesPerBody = 0;
@@ -294,6 +296,10 @@ globalThis.chrome = {
       async set(obj) {
         if (failFirstQuota) {
           failFirstQuota = false;
+          throw new Error('QuotaExceededError: storage quota exceeded');
+        }
+        if (quotaFailures > 0) {
+          quotaFailures -= 1;
           throw new Error('QuotaExceededError: storage quota exceeded');
         }
         for (const [k, v] of Object.entries(obj)) memStore.set(k, v);
@@ -349,6 +355,52 @@ assert.equal(
 assert.equal(badgeText, '1'); // Only 'Normal Unread' counted; 'Sponsored Post' hidden by rule
 assert.equal(await storageMod.getArticleBody('a1'), '<p>Body 1</p>');
 assert.equal(await storageMod.getArticleBody('a3'), '');
+
+// 8b. Second recovery stage: when even the read-dropping retry does not fit, everything unpinned
+// goes except the newest half. That is the most destructive path in the store, so its contract is
+// pinned here: pinned articles survive, every dropped row is tombstoned, and no body is written.
+const stage2Articles = [];
+for (let i = 0; i < 30; i += 1) {
+  stage2Articles.push({
+    id: `q${i}`,
+    feedId: 'f1',
+    title: `Q${i}`,
+    read: i % 5 === 0,
+    starred: i === 3,
+    filterExempt: i === 21,
+    publishedAt: 10_000 - i,
+  });
+}
+quotaFailures = 2; // stage 1 and stage 2 both hit the quota; the third write lands
+badgeText = '';
+const stage2Kept = await storageMod.saveFeedsAndArticles(
+  [{ id: 'f1', url: 'https://example.com/rss', title: 'Ex' }],
+  stage2Articles,
+  Object.fromEntries(stage2Articles.map((a) => [a.id, `<p>${a.id}</p>`])),
+  true,
+  []
+);
+const stage2Graves = memStore.get('articleGraves') || {};
+const stage2KeptIds = new Set(stage2Kept.map((a) => a.id));
+const stage2Dropped = stage2Articles.filter((a) => !stage2KeptIds.has(a.id));
+assert.ok(stage2Kept.length > 0 && stage2Kept.length < stage2Articles.length, 'the library is trimmed, not emptied');
+assert.ok(stage2KeptIds.has('q3') && stage2KeptIds.has('q21'), 'starred and kept articles survive every stage');
+assert.ok(stage2Kept.length <= 22, 'the second stage keeps at most pinned + 20 unpinned');
+assert.ok(stage2Dropped.length > 0, 'this stage really did drop articles');
+assert.equal(
+  stage2Dropped.filter((a) => stage2Graves[a.id] === 'f1').length,
+  stage2Dropped.length,
+  'every article dropped by the second stage is tombstoned'
+);
+assert.equal([...memStore.keys()].filter((key) => key.startsWith('body:')).length, 0, 'no body is written under pressure');
+assert.equal(badgeText, String(stage2Kept.filter((a) => !a.read).length), 'the badge matches what was stored');
+const stage2State = await storageMod.getStorageState();
+assert.deepEqual(
+  stage2State.articles.filter((a) => a.starred || a.filterExempt).map((a) => a.id).sort(),
+  ['q21', 'q3'],
+  'the flags of the survivors hydrate back exactly'
+);
+quotaFailures = 0;
 
 // 9. i18n parity & default Chinese check
 assert.equal(DEFAULT_LANG, 'zh_CN');
@@ -593,6 +645,8 @@ const {
   sectionTotal,
   describeListCount,
   fitColumnsToViewport,
+  listWindow,
+  MAX_RENDERED_ARTICLES,
   MIN_CONTENT_WIDTH,
   RESIZER_TOTAL,
   PANE_DISPLAY_FLOOR,
@@ -713,6 +767,29 @@ assert.equal(
 );
 assert.deepEqual(fitColumnsToViewport(stored, 0, paneLimits), stored, 'a missing viewport falls back to the default');
 assert.equal(RESIZER_TOTAL, 20, 'two 10px drag tracks, matching reader.css');
+
+// The rendered list is bounded: "load more" used to page the whole library into live cards.
+assert.equal(MAX_RENDERED_ARTICLES, 1000);
+assert.deepEqual(listWindow(PAGE_SIZE, 50), { shown: 50, hidden: 0, capped: false });
+assert.deepEqual(listWindow(PAGE_SIZE, 100), { shown: 100, hidden: 0, capped: false });
+assert.deepEqual(listWindow(300, 250), { shown: 250, hidden: 0, capped: false });
+assert.deepEqual(listWindow(300, 900), { shown: 300, hidden: 600, capped: false });
+assert.deepEqual(
+  listWindow(PAGE_SIZE, 1500),
+  { shown: PAGE_SIZE, hidden: 1400, capped: false },
+  'a big library still pages up to the cap first'
+);
+assert.deepEqual(listWindow(900, 1500), { shown: 900, hidden: 600, capped: false }, 'the last page before the cap');
+assert.deepEqual(
+  listWindow(5000, 20000),
+  { shown: MAX_RENDERED_ARTICLES, hidden: 19000, capped: true },
+  'at the cap the list stops growing and says so'
+);
+assert.deepEqual(listWindow(MAX_RENDERED_ARTICLES, 1500), { shown: 1000, hidden: 500, capped: true });
+assert.deepEqual(listWindow(2000, 900), { shown: 900, hidden: 0, capped: false }, 'a window past the cap on a small library');
+assert.deepEqual(listWindow(0, 10), { shown: 0, hidden: 10, capped: false });
+assert.deepEqual(listWindow(NaN, 10), { shown: 0, hidden: 10, capped: false }, 'a missing window renders nothing');
+assert.deepEqual(listWindow(100, NaN), { shown: 0, hidden: 0, capped: false });
 
 assert.equal(listContextKey(uiBase), listContextKey({ ...uiBase }));
 assert.notEqual(listContextKey(uiBase), listContextKey({ ...uiBase, view: 'unread' }));
@@ -2440,4 +2517,4 @@ const cappedGraves = storageMod.sanitizeArticleGraves(oversizedGraves);
 assert.equal(Object.keys(cappedGraves).length, storageMod.MAX_ARTICLE_GRAVES, 'an oversized map keeps the newest');
 assert.ok(cappedGraves[`g${storageMod.MAX_ARTICLE_GRAVES + 4}`], 'the newest tombstone is the one kept');
 
-console.log('ALL TESTS PASSED: parser (root-element format detection, item cap, type coercion, position- and clock-independent item ids, CDATA boundaries, Unix epoch window), HTML discovery, strict XSS sanitizer (comment-split tags, glued attributes, lazy-image promotion, click beacons, quoted ">", slash-separated attributes, class-stripping, leftover CDATA), bounded excerpts, filter rules (ReDoS and quantified-alternation guard, /path/ fallback, deterministic ids), reader view derivation (filter/count/change signatures, pane fitting at narrow windows, J/K neighbour selection), HTTP charset + byte-ceiling helpers, storage (cleanup tombstones and their recency cap, pinned-article retention, quota recovery with tombstones, flag-only writes + hydration, legacy stores, badge dedupe, row normalisation, duplicated feed ids, tag-safe body cap, per-write body budget, global budget eviction, usage readout), feed cap, refresh back-off, shared refresh summary, rule-set memo identity, feed-id collision suffixes, tombstone-map fast path, layout preferences, collapsed-header summary, OPML (feed:// schemes, duplicate collapsing, flat round trip), i18n, CSS regression (reading-pane containment), localised errors, JS syntax, CSP/i18n/a11y wiring, bilingual README + Chinese release notes, settings wiring, dark-palette drift, article-width CSS, manifest contract, single-sourced version, build validation, CI runtime, and build stamping verified.');
+console.log('ALL TESTS PASSED: parser (root-element format detection, item cap, type coercion, position- and clock-independent item ids, CDATA boundaries, Unix epoch window), HTML discovery, strict XSS sanitizer (comment-split tags, glued attributes, lazy-image promotion, click beacons, quoted ">", slash-separated attributes, class-stripping, leftover CDATA), bounded excerpts, filter rules (ReDoS and quantified-alternation guard, /path/ fallback, deterministic ids), reader view derivation (filter/count/change signatures, bounded list window, pane fitting at narrow windows, J/K neighbour selection), HTTP charset + byte-ceiling helpers, storage (cleanup tombstones and their recency cap, pinned-article retention, quota recovery with tombstones (both stages), flag-only writes + hydration, legacy stores, badge dedupe, row normalisation, duplicated feed ids, tag-safe body cap, per-write body budget, global budget eviction, usage readout), feed cap, refresh back-off, shared refresh summary, rule-set memo identity, feed-id collision suffixes, tombstone-map fast path, layout preferences, collapsed-header summary, OPML (feed:// schemes, duplicate collapsing, flat round trip), i18n, CSS regression (reading-pane containment), localised errors, JS syntax, CSP/i18n/a11y wiring, bilingual README + Chinese release notes, settings wiring, dark-palette drift, article-width CSS, manifest contract, single-sourced version, build validation, CI runtime, and build stamping verified.');

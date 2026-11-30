@@ -16,6 +16,35 @@ import { t } from './i18n.js';
 
 /** Articles rendered per page before the "load more" button appears. */
 export const PAGE_SIZE = 100;
+/**
+ * Hard ceiling on cards in the list.
+ *
+ * "Load more" had no upper bound: a 20 000-article library could be paged all the way into
+ * 20 000 live cards (~200k DOM nodes), which janks the page long before the user gets there.
+ * The cap keeps the list responsive and points at search/filters instead — which is how a
+ * library that large is meant to be navigated.
+ */
+export const MAX_RENDERED_ARTICLES = 1000;
+
+/**
+ * The slice of a filtered list the renderer should draw.
+ *
+ * @param {number} visibleLimit user-visible page window (`ui.visibleLimit`)
+ * @param {number} matched rows the current query matched
+ * @returns {{shown: number, hidden: number, capped: boolean}} `hidden` rows are past the window;
+ *   `capped` is true only once the window itself has reached the ceiling, i.e. when "load more"
+ *   can no longer add anything (a large library still pages up to the cap first)
+ */
+export function listWindow(visibleLimit, matched) {
+  const total = Math.max(0, Number(matched) || 0);
+  const window = Math.max(0, Number(visibleLimit) || 0);
+  const shown = Math.min(window, MAX_RENDERED_ARTICLES, total);
+  return {
+    shown,
+    hidden: total - shown,
+    capped: window >= MAX_RENDERED_ARTICLES && total > MAX_RENDERED_ARTICLES,
+  };
+}
 
 /** The reading pane never gets narrower than this, whatever the window or the stored split. */
 export const MIN_CONTENT_WIDTH = 360;

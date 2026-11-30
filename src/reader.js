@@ -45,6 +45,7 @@ import {
   sectionTotal,
   describeListCount,
   fitColumnsToViewport,
+  listWindow,
 } from './lib/view.js';
 import {
   setLanguage,
@@ -1049,7 +1050,9 @@ function renderArticleList() {
   els.listCount.title = listCount.hint;
   if (listCount.hint) els.listCount.setAttribute('aria-label', listCount.hint);
   else els.listCount.removeAttribute('aria-label');
-  const visible = filtered.slice(0, ui.visibleLimit);
+  // Bounded: "load more" used to page the whole library into live cards.
+  const window = listWindow(ui.visibleLimit, filtered.length);
+  const visible = filtered.slice(0, window.shown);
   // Evaluate highlight rules once per visible article and reuse the result for both
   // the change signature and the cards themselves.
   const highlightIds = highlightIdsFor(visible, compiledRules);
@@ -1101,13 +1104,20 @@ function renderArticleList() {
       }
     }
 
-    const remaining = filtered.length - visible.length;
-    if (remaining > 0) {
-      const moreBtn = document.createElement('button');
-      moreBtn.className = 'btn btn-sm load-more-btn';
-      moreBtn.dataset.listAction = 'load-more';
-      moreBtn.textContent = t('loadMore', { n: remaining });
-      frag.appendChild(moreBtn);
+    if (window.hidden > 0) {
+      if (window.capped) {
+        // Past the cap the button would be a lie: it cannot load more. Say what to do instead.
+        const capped = document.createElement('div');
+        capped.className = 'list-capped';
+        capped.textContent = t('listCapped', { shown: window.shown, total: filtered.length });
+        frag.appendChild(capped);
+      } else {
+        const moreBtn = document.createElement('button');
+        moreBtn.className = 'btn btn-sm load-more-btn';
+        moreBtn.dataset.listAction = 'load-more';
+        moreBtn.textContent = t('loadMore', { n: window.hidden });
+        frag.appendChild(moreBtn);
+      }
     }
   }
 
