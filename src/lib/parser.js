@@ -48,6 +48,28 @@ const FEED_MIME_TYPES = new Set([
 // `maxArticlesPerFeed` never exceeds 200 in the UI, so 1000 is always enough.
 export const MAX_ITEMS_PER_FEED = 1000;
 
+// Ceilings on the short text fields an article row keeps.
+//
+// These are stored once per article, for every feed, forever — so an unbounded field is not
+// just a rendering problem. A feed that pads its titles to 5 000 characters turns one
+// subscription into 1 MB of rows, and the per-feed retention ceiling (200) multiplies that by
+// 100 feeds: 98 MB of the 200 MB budget spent on padding, before a single body is cached.
+// Real titles are well under 300 characters; the cap is generous enough to never bite a
+// legitimate post and small enough that a hostile feed cannot own the store.
+export const MAX_TITLE_CHARS = 512;
+export const MAX_AUTHOR_CHARS = 256;
+/** A URL longer than this is a data-URL or an attack, not an article address. */
+export const MAX_URL_CHARS = 4096;
+
+/** Trim a field to `limit`, cutting on a character boundary and marking the cut. */
+function clampText(value, limit) {
+  const str = typeof value === 'string' ? value : '';
+  if (str.length <= limit) return str;
+  // Cut on a code-point boundary so a surrogate pair is never split in half.
+  const cut = str.slice(0, limit - 1);
+  return `${cut.replace(/[\uD800-\uDBFF]$/, '')}…`;
+}
+
 /**
  * Coerce an arbitrary feed field to text. JSON Feed producers do emit numbers,
  * nulls and even nested objects where the spec says string; a single bad field
@@ -178,6 +200,9 @@ function firstTagText(xml, tagNames) {
 function resolveUrl(href, baseUrl) {
   if (!href) return '';
   const cleaned = asText(href).trim();
+  // Checked before the parse: a multi-megabyte data-URL would otherwise be run through the
+  // URL parser (and stored) just to be thrown away by the caller's http(s) check.
+  if (cleaned.length > MAX_URL_CHARS) return '';
   try {
     return new URL(cleaned, baseUrl || undefined).href;
   } catch (_) {
@@ -346,7 +371,7 @@ function parseJsonFeed(text, feedUrl, maxItems, idBase) {
     throw new Error('Invalid JSON Feed');
   }
   const siteUrl = resolveUrl(data.home_page_url || '', feedUrl);
-  const feedTitle = asText(data.title || siteUrl || feedUrl).trim();
+  const feedTitle = clampText(asText(data.title || siteUrl || feedUrl).trim(), MAX_TITLE_CHARS);
   const items = Array.isArray(data.items) ? data.items.filter((it) => it && typeof it === 'object') : [];
   const fallbackKey = makeFallbackKeyer();
 
@@ -357,7 +382,7 @@ function parseJsonFeed(text, feedUrl, maxItems, idBase) {
     icon: resolveUrl(data.icon || data.favicon || '', siteUrl || feedUrl),
     items: items.slice(0, maxItems).map((item) => {
       const link = resolveUrl(item.url || item.external_url || '', siteUrl || feedUrl);
-      const title = asText(item.title || link || 'Untitled').trim();
+      const title = clampText(asText(item.title || link || 'Untitled').trim(), MAX_TITLE_CHARS);
       const summary = asText(item.summary).trim();
       const content = asText(item.content_html)
         || (item.content_text ? `<p>${escapePlainText(asText(item.content_text))}</p>` : '')
@@ -379,7 +404,7 @@ function parseJsonFeed(text, feedUrl, maxItems, idBase) {
         link,
         content,
         summary,
-        author: author.trim(),
+        author: clampText(author.trim(), MAX_AUTHOR_CHARS),
         publishedAt,
       };
     }),
@@ -402,7 +427,7 @@ function parseAtom(xml, feedUrl, maxItems, idBase) {
   const { masked, restore } = maskCdata(stripXmlComments(xml));
   const firstEntryIdx = masked.search(/<entry\b/i);
   const headerXml = restore(firstEntryIdx >= 0 ? masked.slice(0, firstEntryIdx) : masked);
-  const feedTitle = firstTagText(headerXml, ['title']) || feedUrl;
+  const feedTitle = clampText(firstTagText(headerXml, ['title']) || feedUrl, MAX_TITLE_CHARS);
   const description = firstTagText(headerXml, ['subtitle', 'tagline']);
 
   const feedLinks = extractTags(headerXml, 'link');
@@ -416,7 +441,7 @@ function parseAtom(xml, feedUrl, maxItems, idBase) {
   let m;
   while (items.length < maxItems && (m = entryRe.exec(masked)) !== null) {
     const block = restore(m[1]);
-    const title = firstTagText(block, ['title']) || 'Untitled';
+    const title = clampText(firstTagText(block, ['title']) || 'Untitled', MAX_TITLE_CHARS);
     const guid = firstTagText(block, ['id']);
     const links = extractTags(block, 'link');
     const chosenLink = links.find((l) => !l.attrs.rel || l.attrs.rel === 'alternate') || links[0];
@@ -427,7 +452,10 @@ function parseAtom(xml, feedUrl, maxItems, idBase) {
     const content = formatAtomContent(contentTag);
     const summary = summaryTag?.text.trim() || '';
     const authorBlock = extractTags(block, 'author')[0]?.inner || '';
-    const author = firstTagText(authorBlock, ['name']) || firstTagText(block, ['dc:creator', 'author']);
+    const author = clampText(
+      firstTagText(authorBlock, ['name']) || firstTagText(block, ['dc:creator', 'author']),
+      MAX_AUTHOR_CHARS
+    );
     const dateInfo = parseDateInfo(firstTagText(block, ['published', 'updated', 'dc:date']));
     const publishedAt = dateInfo.ms;
 
@@ -454,7 +482,7 @@ function parseRss(xml, feedUrl, maxItems, idBase) {
   const { masked, restore } = maskCdata(stripXmlComments(xml));
   const firstItemIdx = masked.search(/<item\b/i);
   const headerXml = restore(firstItemIdx >= 0 ? masked.slice(0, firstItemIdx) : masked);
-  const feedTitle = firstTagText(headerXml, ['title']) || feedUrl;
+  const feedTitle = clampText(firstTagText(headerXml, ['title']) || feedUrl, MAX_TITLE_CHARS);
   const siteUrl = resolveUrl(firstTagText(headerXml, ['link']), feedUrl);
   const description = firstTagText(headerXml, ['description']);
 
@@ -467,14 +495,14 @@ function parseRss(xml, feedUrl, maxItems, idBase) {
   let m;
   while (items.length < maxItems && (m = itemRe.exec(masked)) !== null) {
     const block = restore(m[1]);
-    const title = firstTagText(block, ['title']) || 'Untitled';
+    const title = clampText(firstTagText(block, ['title']) || 'Untitled', MAX_TITLE_CHARS);
     const guid = firstTagText(block, ['guid']);
     const rawLink = firstTagText(block, ['link']) || (/^https?:\/\//i.test(guid) ? guid : '');
     const link = resolveUrl(rawLink, siteUrl || feedUrl);
     const encoded = firstTagText(block, ['content:encoded']);
     const desc = firstTagText(block, ['description', 'summary', 'itunes:summary', 'media:description']);
     const content = encoded || desc;
-    const author = firstTagText(block, ['dc:creator', 'author', 'itunes:author']);
+    const author = clampText(firstTagText(block, ['dc:creator', 'author', 'itunes:author']), MAX_AUTHOR_CHARS);
     const dateInfo = parseDateInfo(firstTagText(block, ['pubDate', 'dc:date', 'published', 'updated']));
     const publishedAt = dateInfo.ms;
 

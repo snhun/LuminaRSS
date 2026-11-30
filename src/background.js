@@ -25,6 +25,7 @@ import {
 import {
   MAX_FEEDS,
   DEFAULT_MAX_ARTICLES_PER_FEED,
+  REFRESH_INTERVAL_LIMITS,
   partitionExpiredArticles,
   trimToRetentionLimit,
   addArticleGraves,
@@ -106,7 +107,11 @@ let appliedAlarmMinutes = null;
 
 async function configureAlarm(intervalMinutes) {
   const mins = Number(intervalMinutes);
-  const valid = Number.isFinite(mins) && mins >= 5;
+  // Same range `sanitizeSettings` enforces: a period the alarm could never reach is treated as
+  // "manual" rather than created, so the two cannot disagree about whether refreshing is on.
+  const valid = Number.isFinite(mins)
+    && mins >= REFRESH_INTERVAL_LIMITS.min
+    && mins <= REFRESH_INTERVAL_LIMITS.max;
   const desired = valid ? Math.round(mins) : 0;
   if (desired === appliedAlarmMinutes) return;
   const existing = await extApi.alarms.get?.(ALARM_NAME);
@@ -1257,7 +1262,11 @@ extApi.runtime.onMessage.addListener((message, sender, sendResponse) => {
           break;
         }
         case 'UPDATE_SETTINGS': {
-          const patch = message.settings || {};
+          // A non-object payload used to reach `'builtinFilters' in patch` and throw
+          // "Cannot use 'in' operator…", which the catch-all then handed to the UI as the
+          // error text — an internal JS message on screen. Only an object is a settings patch;
+          // anything else means "nothing to change", which `saveSettings` already handles.
+          const patch = message.settings && typeof message.settings === 'object' ? message.settings : {};
           const next = await saveSettings(patch);
           await configureAlarm(next.refreshInterval);
           await applyClickAction(next.clickAction);

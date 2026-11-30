@@ -578,6 +578,21 @@ assert.equal(
   'a message without a folder keeps the stored one'
 );
 
+// A settings payload that is not an object used to reach `'builtinFilters' in patch` and throw;
+// the catch-all then handed the raw JS message ("Cannot use 'in' operator…") to the UI as the
+// error text. It has to be treated as "nothing to change" instead.
+const settingsBeforeJunk = snapshot().settings;
+for (const junk of ['dark', 42, null, undefined, []]) {
+  res = await send({ type: 'UPDATE_SETTINGS', settings: junk });
+  assert.equal(res.ok, true, `a ${JSON.stringify(junk)} settings payload is accepted as a no-op`);
+  assert.equal(
+    /Cannot use|is not a function|undefined/.test(String(res.error || '')),
+    false,
+    'and never surfaces an internal JS error'
+  );
+}
+assert.deepEqual(snapshot().settings, settingsBeforeJunk, 'a junk settings payload changes nothing');
+
 // ---------------------------------------------------------------- 22. one feed, one fetch
 const dedupeTarget = snapshot().feeds.find((f) => f.id !== hardenedFeed.id) || snapshot().feeds[0];
 const fetchesBeforeDedupe = fetchCount;

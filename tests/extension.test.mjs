@@ -9,6 +9,9 @@ import {
   discoverFeedsFromHtml,
   decodeXmlEntities,
   MAX_ITEMS_PER_FEED,
+  MAX_TITLE_CHARS,
+  MAX_AUTHOR_CHARS,
+  MAX_URL_CHARS,
 } from '../src/lib/parser.js';
 import {
   sanitizeHtml,
@@ -330,6 +333,21 @@ const clamped = await storageMod.saveSettings({ maxArticlesPerFeed: 9999, refres
 assert.equal(clamped.maxArticlesPerFeed, 200);
 assert.equal(clamped.refreshInterval, 0);
 assert.equal(clamped.theme, 'system');
+
+// The refresh interval has an upper bound too. `chrome.alarms` accepts any positive period, so a
+// stored `1e12` minutes created an alarm that could never fire: the setting read as "on" while
+// the reader silently stopped refreshing. Out of range means manual, not "whatever was stored".
+assert.equal(storageMod.REFRESH_INTERVAL_LIMITS.min, 5);
+assert.equal(storageMod.REFRESH_INTERVAL_LIMITS.max, 20160);
+assert.equal(
+  storageMod.sanitizeSettings({ refreshInterval: 1e12 }).refreshInterval,
+  0,
+  'an interval the alarm could never reach is reported as manual'
+);
+assert.equal(storageMod.sanitizeSettings({ refreshInterval: 20160 }).refreshInterval, 20160, 'the cap itself is allowed');
+assert.equal(storageMod.sanitizeSettings({ refreshInterval: 20161 }).refreshInterval, 0, 'one minute past the cap is not');
+assert.equal(storageMod.sanitizeSettings({ refreshInterval: Infinity }).refreshInterval, 0);
+assert.equal(storageMod.sanitizeSettings({ refreshInterval: 30 }).refreshInterval, 30, 'a normal interval is untouched');
 
 const savedRules = await storageMod.saveFilterRules([
   { id: 'h1', pattern: 'sponsored', field: 'title', feedId: '', action: 'hide', enabled: true },
@@ -2097,6 +2115,26 @@ const flatRoundTrip = parseOpml(generateOpml([
 assert.equal(flatRoundTrip.length, 1);
 assert.equal(flatRoundTrip[0].folder, '', 'an ungrouped feed stays ungrouped');
 
+// …and it stays ungrouped when it is *not* the only entry. The single-feed case above passed
+// even while the folder stack was broken: the tokenizer's greedy attribute run also swallowed
+// the self-closing slash, so `isSelfClosing` was always false and every `<outline … />` pushed
+// its folder again. With one flat feed there is nothing after it to inherit the folder; with a
+// grouped feed in front, the ungrouped one silently moved into that folder and the round trip
+// stopped being lossless.
+const mixedRoundTrip = parseOpml(generateOpml([
+  { title: 'Grouped', url: 'https://grouped.example/rss', siteUrl: '', folder: '科技' },
+  { title: 'Ungrouped', url: 'https://ungrouped.example/rss', siteUrl: '', folder: '' },
+  { title: 'Grouped too', url: 'https://grouped2.example/rss', siteUrl: '', folder: '资讯' },
+  { title: 'Ungrouped too', url: 'https://ungrouped2.example/rss', siteUrl: '', folder: '' },
+]));
+// Compared as a title -> folder map: the exporter groups by folder, so the entry order is
+// not the input order.
+assert.deepEqual(
+  Object.fromEntries(mixedRoundTrip.map((e) => [e.title, e.folder])),
+  { Grouped: '科技', Ungrouped: '', 'Grouped too': '资讯', 'Ungrouped too': '' },
+  'a self-closing outline does not leak its folder onto the entries after it'
+);
+
 // 46h. Cleanup tombstones: a deleted article must not be re-ingested from its feed.
 const expiredSplit = storageMod.partitionExpiredArticles([
   { id: 'keep-new', publishedAt: Date.now() - 1000 },
@@ -2665,5 +2703,43 @@ assert.equal(
   true,
   'a raw & inside a query string keeps the link too'
 );
+
+// 68. The short text fields are capped. These are stored per article, for every feed, forever:
+// a feed padding its titles to 5 000 characters turned one subscription into 1 MB of rows, and
+// 100 feeds spent 98 MB of the 200 MB budget on padding before a single body was cached. The
+// caps must never touch legitimate text, must cut on a code-point boundary, and must drop a
+// URL that is really a payload.
+assert.equal(MAX_TITLE_CHARS, 512);
+assert.equal(MAX_AUTHOR_CHARS, 256);
+const normalFeed = `<rss version="2.0"><channel><title>我的博客</title>
+<item><title>一篇正常的中文标题，带标点、emoji 🎉 和 English</title>
+<link>https://example.com/post/1</link><dc:creator>张三</dc:creator></item></channel></rss>`;
+const normalParsed = parseFeed(normalFeed, 'https://example.com/rss');
+assert.equal(normalParsed.title, '我的博客', 'a normal feed title is untouched');
+assert.equal(normalParsed.items[0].title, '一篇正常的中文标题，带标点、emoji 🎉 和 English');
+assert.equal(normalParsed.items[0].author, '张三');
+
+const atLimit = 'X'.repeat(MAX_TITLE_CHARS);
+const justOver = `${atLimit}X`;
+const rssWithTitle = (title) => `<rss version="2.0"><channel><title>T</title><item><title>${title}</title><link>https://x/1</link></item></channel></rss>`;
+assert.equal(parseFeed(rssWithTitle(atLimit), 'https://x/').items[0].title, atLimit, 'a title exactly at the cap is kept verbatim');
+const cutTitle = parseFeed(rssWithTitle(justOver), 'https://x/').items[0].title;
+assert.equal(cutTitle.length, MAX_TITLE_CHARS, 'one character over the cap is cut to it');
+assert.ok(cutTitle.endsWith('…'), 'and marked as cut');
+
+// A cut must never leave half of a surrogate pair (which renders as a replacement glyph).
+const emojiTitle = '🎉'.repeat(400);
+const emojiCut = parseFeed(rssWithTitle(emojiTitle), 'https://x/').items[0].title;
+assert.equal(
+  /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/.test(emojiCut),
+  false,
+  'the cut lands on a code-point boundary'
+);
+
+// A URL long enough to be a payload is dropped rather than parsed and stored.
+const hugeUrl = `https://x/${'p'.repeat(MAX_URL_CHARS)}`;
+assert.equal(parseFeed(rssWithTitle('a').replace('https://x/1', hugeUrl), 'https://x/').items[0].link, '', 'an over-long link is dropped');
+const dataUrl = `data:text/html,${'x'.repeat(MAX_URL_CHARS)}`;
+assert.equal(parseFeed(rssWithTitle('a').replace('https://x/1', dataUrl), 'https://x/').items[0].link, '', 'a data-URL "link" is dropped');
 
 console.log('ALL TESTS PASSED: parser (root-element format detection, item cap, type coercion, position- and clock-independent item ids, CDATA boundaries, Unix epoch window), HTML discovery, strict XSS sanitizer (comment-split tags, glued attributes, lazy-image promotion, click beacons, quoted ">", slash-separated attributes, class-stripping, leftover CDATA), bounded excerpts, filter rules (ReDoS and quantified-alternation guard, /path/ fallback, deterministic ids), reader view derivation (filter/count/change signatures, bounded list window, pane fitting at narrow windows, J/K neighbour selection), HTTP charset + byte-ceiling helpers, storage (cleanup tombstones and their recency cap, pinned-article retention, quota recovery with tombstones (both stages), flag-only writes + hydration, legacy stores, badge dedupe, row normalisation, duplicated feed ids, tag-safe body cap, per-write body budget, global budget eviction, usage readout), feed cap, refresh back-off, shared refresh summary, rule-set memo identity, feed-id collision suffixes, tombstone-map fast path, layout preferences, collapsed-header summary, OPML (feed:// schemes, duplicate collapsing, flat round trip), i18n, CSS regression (reading-pane containment), localised errors, JS syntax, CSP/i18n/a11y wiring, bilingual README + Chinese release notes, settings wiring, dark-palette drift, article-width CSS, manifest contract, single-sourced version, build validation, CI runtime, and build stamping verified.');

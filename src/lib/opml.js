@@ -32,13 +32,19 @@ export function parseOpml(xmlText, defaultFolder = '') {
   // that follows it. `<` is excluded from the unquoted run because a tag body never contains
   // one: without that, a malformed file full of unclosed `<outline ` elements rescanned the
   // whole remainder per occurrence (4.2 s for 20k of them) — a hang on an import.
-  const tokenRe = /<(\/?)outline\b((?:[^>"'<]|"[^"]*"|'[^']*')*)\s*(\/?)>/gi;
+  const tokenRe = /<(\/?)outline\b((?:[^>"'<]|"[^"]*"|'[^']*')*)>/gi;
   const folderStack = [];
   let m;
   while ((m = tokenRe.exec(cleaned)) !== null) {
     const isClose = m[1] === '/';
-    const attrStr = m[2] || '';
-    const isSelfClosing = m[3] === '/';
+    // The attribute run is greedy, so it also swallows the self-closing slash. Reading it from
+    // the captured text (instead of a trailing `(\/?)` group, which then always matched empty)
+    // is what keeps `<outline … />` from being taken for an *opening* tag: a self-closing feed
+    // outline used to push its folder again, so every outline after it — including the ones
+    // outside that group — inherited the folder and the export/import round trip was lossy.
+    const rawAttrs = m[2] || '';
+    const isSelfClosing = rawAttrs.trimEnd().endsWith('/');
+    const attrStr = isSelfClosing ? rawAttrs.trimEnd().slice(0, -1) : rawAttrs;
 
     if (isClose) {
       if (folderStack.length > 0) folderStack.pop();

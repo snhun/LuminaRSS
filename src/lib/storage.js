@@ -237,6 +237,15 @@ export function trimToRetentionLimit(articles, maxPerFeed) {
 /** Default and allowed range for the per-feed article retention setting. */
 export const DEFAULT_MAX_ARTICLES_PER_FEED = 50;
 export const ARTICLE_RETENTION_LIMITS = Object.freeze({ min: 20, max: 200 });
+/**
+ * Allowed range for the auto-refresh interval, in minutes. `0` means manual only.
+ *
+ * The upper bound is not cosmetic: `chrome.alarms` takes any positive number, so a stored
+ * `1e12` minutes creates an alarm that will never fire again — the setting looks on, the
+ * reader stops refreshing, and nothing reports it. Two weeks is the longest interval the UI
+ * offers, so the cap is a week past that and can never bite a legitimate choice.
+ */
+export const REFRESH_INTERVAL_LIMITS = Object.freeze({ min: 5, max: 20160 });
 // Stamped into the settings on every write. Kept for future one-time migrations; the value
 // itself is not retro-fitted: `80` is a normal choice in the range the UI offers, so a stored
 // 80 cannot be told apart from "the old default", and silently lowering it to 50 would trim
@@ -337,7 +346,13 @@ export function sanitizeSettings(raw) {
     builtinRulesExpanded: merged.builtinRulesExpanded === true,
     rightClickOriginal: merged.rightClickOriginal !== false,
     columnWidths: sanitizeColumnWidths(merged.columnWidths),
-    refreshInterval: Number.isFinite(interval) && interval >= 5 ? Math.round(interval) : 0,
+    // Out of range (including a value too large for the alarm to ever fire) means "manual":
+    // reporting it as enabled while nothing refreshes is worse than saying it is off.
+    refreshInterval: Number.isFinite(interval)
+      && interval >= REFRESH_INTERVAL_LIMITS.min
+      && interval <= REFRESH_INTERVAL_LIMITS.max
+      ? Math.round(interval)
+      : 0,
     notifyNew: Boolean(merged.notifyNew),
     openUnread: merged.openUnread === true,
     autoMarkRead: Boolean(merged.autoMarkRead),
@@ -401,9 +416,55 @@ function normalizeFeeds(raw) {
       continue;
     }
     seenIds.add(feed.id);
-    out.push(feed);
+    // Coerce the fields the UI calls string methods on. `(feed.folder || '').trim()` threw on a
+    // stored number and the whole sidebar render aborted, leaving an empty feed list and every
+    // click erroring — one corrupt field took the page down. The row is repaired, not dropped:
+    // its id, url and articles are still perfectly good.
+    const repaired = repairFeedRow(feed);
+    if (repaired !== feed) changed = true;
+    out.push(repaired);
   }
   return changed ? out : raw;
+}
+
+/**
+ * Return `feed` itself when every field already has the right type, or a repaired copy.
+ *
+ * Returning the original object keeps the common case allocation-free — `getStorageState()` runs
+ * on every reload, and the reader compares array identity to decide whether cached derivations
+ * are still valid.
+ */
+function repairFeedRow(feed) {
+  const title = typeof feed.title === 'string' ? feed.title : String(feed.title ?? feed.url);
+  const folder = typeof feed.folder === 'string' ? feed.folder : '';
+  const icon = typeof feed.icon === 'string' ? feed.icon : '';
+  const siteUrl = typeof feed.siteUrl === 'string' ? feed.siteUrl : '';
+  const lastError = typeof feed.lastError === 'string' ? feed.lastError : '';
+  const failCount = Number(feed.failCount);
+  const lastFetched = Number(feed.lastFetched);
+  const nextFailCount = Number.isFinite(failCount) ? failCount : 0;
+  const nextLastFetched = Number.isFinite(lastFetched) ? lastFetched : 0;
+  if (
+    title === feed.title
+    && folder === feed.folder
+    && icon === feed.icon
+    && siteUrl === feed.siteUrl
+    && lastError === feed.lastError
+    && nextFailCount === feed.failCount
+    && nextLastFetched === feed.lastFetched
+  ) {
+    return feed;
+  }
+  return {
+    ...feed,
+    title,
+    folder,
+    icon,
+    siteUrl,
+    lastError,
+    failCount: nextFailCount,
+    lastFetched: nextLastFetched,
+  };
 }
 
 /*
