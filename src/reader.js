@@ -416,7 +416,7 @@ function setListCollapsed(collapsed) {
   const next = collapsed !== false;
   state.settings.listCollapsed = next;
   applyListCollapsed(next); // synchronous, so callers can focus right after
-  return sendMessage({ type: 'UPDATE_SETTINGS', settings: { listCollapsed: next } });
+  return persistPreference({ listCollapsed: next });
 }
 
 function clampNumber(value, min, max) {
@@ -1269,6 +1269,19 @@ async function selectArticle(articleId) {
   await renderReaderPane();
 
   if (mutated) queueAutoRead(articleId);
+}
+
+/**
+ * Write a preference the UI has already applied.
+ *
+ * Nothing is rolled back — reverting a theme or a pane width under the cursor is worse than
+ * the stale value — but a refused write is reported instead of leaving the user with a
+ * setting that will silently revert on the next reload.
+ */
+async function persistPreference(patch) {
+  const res = await sendMessage({ type: 'UPDATE_SETTINGS', settings: patch });
+  if (!res?.ok) showToast(isExtensionAlive() ? t('genericError') : t('contextInvalidated'));
+  return res;
 }
 
 /** "Kept" is presence, not a boolean, so the shape matches what the store hydrates. */
@@ -2573,7 +2586,7 @@ on(els.fontCycleBtn, 'click', async () => {
   const nextSize = order[(idx + 1) % order.length];
   state.settings.fontSize = nextSize;
   applyFontSize(nextSize);
-  await sendMessage({ type: 'UPDATE_SETTINGS', settings: { fontSize: nextSize } });
+  await persistPreference({ fontSize: nextSize });
 });
 
 on(els.themeQuickBtn, 'click', async () => {
@@ -2582,7 +2595,7 @@ on(els.themeQuickBtn, 'click', async () => {
   applyTheme(next);
   updateThemeButton();
   showToast(t('themeSwitched', { mode: t(getThemeI18nKey(next)) }));
-  await sendMessage({ type: 'UPDATE_SETTINGS', settings: { theme: next } });
+  await persistPreference({ theme: next });
 });
 
 on(els.langQuickBtn, 'click', async () => {
@@ -2590,7 +2603,7 @@ on(els.langQuickBtn, 'click', async () => {
   setLanguage(nextLang);
   state.settings.lang = nextLang;
   renderAll(false);
-  await sendMessage({ type: 'UPDATE_SETTINGS', settings: { lang: nextLang } });
+  await persistPreference({ lang: nextLang });
 });
 
 on(els.settingsBtn, 'click', openSettingsModal);
@@ -2653,12 +2666,13 @@ on(els.feedForm, 'submit', async (e) => {
       renderSidebar();
       renderArticleList();
       renderReaderPane(false).catch(() => {});
-      await sendMessage({
+      const res = await sendMessage({
         type: 'UPDATE_FEED',
         feedId: editId,
         title: nextTitle,
         folder: nextFolder,
       });
+      if (!res?.ok) await reportWriteFailure();
     }
     return;
   }

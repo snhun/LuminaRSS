@@ -121,7 +121,7 @@ assert.deepEqual(titles(), ['未读一']);
 assert.equal(byId('listCount').textContent, '1 / 2', 'the header shows matched / section total');
 assert.equal(
   byId('markAllReadBtn').textContent,
-  '本列表标为已读',
+  '本列表已读',
   'and the bulk action stops claiming "all" once a query narrows the list'
 );
 assert.equal(byId('listCount').title, '筛选命中 1 篇，本栏共 2 篇');

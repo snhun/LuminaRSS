@@ -386,11 +386,21 @@ function normalizeFeeds(raw) {
   if (!Array.isArray(raw)) return [];
   let changed = false;
   const out = [];
+  // The feed id is the primary key for articles, filter scopes and sidebar rows, so a stored
+  // duplicate would make every one of those ambiguous (two rows for one feed, one badge that
+  // silently belongs to the last of them). A store can only get one through corruption, and
+  // the first row is the one every other record already points at.
+  const seenIds = new Set();
   for (const feed of raw) {
     if (!feed || typeof feed !== 'object' || !isNonEmptyString(feed.id) || !isNonEmptyString(feed.url)) {
       changed = true;
       continue;
     }
+    if (seenIds.has(feed.id)) {
+      changed = true;
+      continue;
+    }
+    seenIds.add(feed.id);
     out.push(feed);
   }
   return changed ? out : raw;

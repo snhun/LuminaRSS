@@ -533,6 +533,17 @@ assert.equal(normalized.feeds.length, 1);
 const onlyArticlesRead = await storageMod.getArticlesOnly();
 assert.equal(onlyArticlesRead.articles.length, 1);
 
+// A duplicated feed id (reachable only through a corrupt or hand-edited store) is collapsed:
+// the id is the primary key for articles, filter scopes and sidebar rows, so two records
+// sharing one would give the sidebar two rows for one feed and one badge owned by the last.
+memStore.set('feeds', [
+  { id: 'f9', url: 'https://nine.example.com/rss', title: 'Nine' },
+  { id: 'f9', url: 'https://nine.example.com/impostor', title: 'Impostor' },
+]);
+const dedupedFeeds = await storageMod.getStorageState();
+assert.deepEqual(dedupedFeeds.feeds.map((feed) => feed.title), ['Nine'], 'the first row of a duplicated id wins');
+memStore.set('feeds', [{ id: 'f9', url: 'https://nine.example.com/rss', title: 'Nine' }]);
+
 // 17. Manifest contracts (permissions are additive, background keys stay browser-correct)
 const chromiumManifest = JSON.parse(fs.readFileSync(path.join(ROOT, 'manifests/chromium.json'), 'utf8'));
 const firefoxManifest = JSON.parse(fs.readFileSync(path.join(ROOT, 'manifests/firefox.json'), 'utf8'));
@@ -2365,4 +2376,4 @@ const cappedGraves = storageMod.sanitizeArticleGraves(oversizedGraves);
 assert.equal(Object.keys(cappedGraves).length, storageMod.MAX_ARTICLE_GRAVES, 'an oversized map keeps the newest');
 assert.ok(cappedGraves[`g${storageMod.MAX_ARTICLE_GRAVES + 4}`], 'the newest tombstone is the one kept');
 
-console.log('ALL TESTS PASSED: parser (root-element format detection, item cap, type coercion, position- and clock-independent item ids, CDATA boundaries, Unix epoch window), HTML discovery, strict XSS sanitizer (comment-split tags, glued attributes, lazy-image promotion, click beacons, quoted ">", slash-separated attributes, class-stripping, leftover CDATA), bounded excerpts, filter rules (ReDoS and quantified-alternation guard, /path/ fallback, deterministic ids), reader view derivation (filter/count/change signatures, J/K neighbour selection), HTTP charset + byte-ceiling helpers, storage (cleanup tombstones and their recency cap, pinned-article retention, quota recovery with tombstones, flag-only writes + hydration, legacy stores, badge dedupe, row normalisation, tag-safe body cap, per-write body budget, global budget eviction, usage readout), feed cap, refresh back-off, shared refresh summary, rule-set memo identity, feed-id collision suffixes, tombstone-map fast path, layout preferences, collapsed-header summary, OPML (feed:// schemes, duplicate collapsing, flat round trip), i18n, CSS regression (reading-pane containment), localised errors, JS syntax, CSP/i18n/a11y wiring, bilingual README + Chinese release notes, settings wiring, article-width CSS, manifest contract, single-sourced version, build validation, CI runtime, and build stamping verified.');
+console.log('ALL TESTS PASSED: parser (root-element format detection, item cap, type coercion, position- and clock-independent item ids, CDATA boundaries, Unix epoch window), HTML discovery, strict XSS sanitizer (comment-split tags, glued attributes, lazy-image promotion, click beacons, quoted ">", slash-separated attributes, class-stripping, leftover CDATA), bounded excerpts, filter rules (ReDoS and quantified-alternation guard, /path/ fallback, deterministic ids), reader view derivation (filter/count/change signatures, J/K neighbour selection), HTTP charset + byte-ceiling helpers, storage (cleanup tombstones and their recency cap, pinned-article retention, quota recovery with tombstones, flag-only writes + hydration, legacy stores, badge dedupe, row normalisation, duplicated feed ids, tag-safe body cap, per-write body budget, global budget eviction, usage readout), feed cap, refresh back-off, shared refresh summary, rule-set memo identity, feed-id collision suffixes, tombstone-map fast path, layout preferences, collapsed-header summary, OPML (feed:// schemes, duplicate collapsing, flat round trip), i18n, CSS regression (reading-pane containment), localised errors, JS syntax, CSP/i18n/a11y wiring, bilingual README + Chinese release notes, settings wiring, article-width CSS, manifest contract, single-sourced version, build validation, CI runtime, and build stamping verified.');
