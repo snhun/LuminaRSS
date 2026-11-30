@@ -8,7 +8,11 @@ html, body {
   --sidebar-w: 260px;
   --list-w: 340px;
   display: grid;
-  grid-template-columns: var(--sidebar-w) 6px var(--list-w) 6px minmax(0, 1fr);
+  /* 10px drag tracks, not 6px: the divider is a pointer target, and 6px was fiddly to grab with
+     a mouse and far below the 24px guideline. The whole track is grabbable; the 1px line stays
+     centred, so the visual gutter only grows by 2px per side. `RESIZER_TOTAL` in lib/view.js
+     must match (2 × this width). */
+  grid-template-columns: var(--sidebar-w) 10px var(--list-w) 10px minmax(0, 1fr);
   height: 100vh;
   width: 100vw;
   overflow: hidden;
@@ -843,6 +847,13 @@ html, body {
   padding: 40px 16px;
   color: var(--text-muted);
   font-size: 13px;
+}
+
+/* The "caught up" state offers the way back to everything; it sits under the message rather
+   than inside it, so the message stays plain text for the tests and for copy/paste. */
+.list-empty + .list-empty-action {
+  align-self: center;
+  margin-top: -24px;
 }
 
 /* Column 3: Reader Pane */

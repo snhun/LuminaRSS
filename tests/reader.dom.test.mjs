@@ -485,17 +485,33 @@ await tick(40);
 assert.equal(store.get('settings').rightClickOriginal, true, 'and it can be switched back on');
 assertNoToast('right-click toggle');
 
-// A narrow window clamps the sidebar to its 200px floor; the layout must keep the
-// user's stored widths untouched and switch the header into compact mode.
+// A narrow window shrinks the split so the reading column keeps its documented floor — the side
+// panes may go below their *drag* floors, which exist to keep a stored choice usable — while the
+// stored widths stay untouched and the header switches into compact mode.
+const widthVar = (name) => parseInt(byId('appShell').style.getPropertyValue(name), 10);
+const readingWidth = () => 820 - widthVar('--sidebar-w') - widthVar('--list-w') - 20;
 globalThis.window.innerWidth = 820;
 doc.dispatchEvent({ type: 'resize' });
 await tick(30);
-assert.equal(byId('appShell').style.getPropertyValue('--sidebar-w'), '200px', 'narrow viewport clamps the sidebar');
-assert.equal(byId('appShell').classList.contains('narrow-sidebar'), true, 'narrow sidebar hides the wordmark');
+assert.equal(readingWidth(), 360, 'the article column keeps its 360px floor');
+assert.ok(widthVar('--sidebar-w') >= 120 && widthVar('--list-w') >= 120, 'neither pane collapses to nothing');
+assert.deepEqual(store.get('settings').columnWidths, { sidebar: 260, list: 340 }, 'the stored split is never rewritten');
+assert.equal(byId('appShell').classList.contains('narrow-sidebar'), true, 'narrow sidebar switches the header to compact');
+// Far below the floor the panes stop shrinking; the article column simply gets the remainder.
+globalThis.window.innerWidth = 600;
+doc.dispatchEvent({ type: 'resize' });
+await tick(30);
+assert.equal(widthVar('--sidebar-w'), 120, 'a side pane stops at the hard display floor');
+assert.equal(widthVar('--list-w'), 120);
 globalThis.window.innerWidth = 1440;
 doc.dispatchEvent({ type: 'resize' });
 await tick(30);
 assert.equal(byId('appShell').classList.contains('narrow-sidebar'), false, 'widening restores the wordmark');
+assert.deepEqual(
+  [widthVar('--sidebar-w'), widthVar('--list-w')],
+  [260, 340],
+  'and the stored split comes back unchanged'
+);
 
 // Repeated arrow presses on a divider have to accumulate: they used to restart from the last
 // *persisted* width, so holding the key moved the pane exactly one step.

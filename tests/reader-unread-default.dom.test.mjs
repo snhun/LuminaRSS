@@ -171,12 +171,27 @@ byId('markAllReadBtn').dispatchEvent({ type: 'click', target: byId('markAllReadB
 await tick(40);
 assert.deepEqual(titles(), [], 'mark-all-read empties the unread view');
 assert.equal(
-  byId('articleList').textContent,
+  byId('articleList').querySelector('.list-empty').textContent,
   '没有未读文章，全部读完了',
   'an empty section says so instead of blaming a filter'
 );
 assert.equal(byId('listCount').textContent, '', 'and an empty section shows no count at all');
 assert.equal(byId('countUnread').textContent, '0', 'the sidebar badge follows');
+
+// …and it offers the way out: the whole library is one click away, not a dead end.
+const showAllBtn = byId('articleList').querySelector('[data-list-action="show-all"]');
+assert.ok(showAllBtn, 'a caught-up unread view offers "show all"');
+assert.equal(showAllBtn.textContent, '查看全部文章');
+showAllBtn.dispatchEvent({ type: 'click', target: showAllBtn });
+await tick(30);
+assert.equal(byId('currentViewTitle').textContent, '全部文章', 'and clicking it switches section');
+assert.equal(byId('articleList').querySelectorAll('.article-card').length, 3, 'where every article is listed');
+assert.equal(
+  byId('articleList').querySelector('[data-list-action="show-all"]'),
+  null,
+  'the escape button only exists in the empty unread view'
+);
+assert.equal(byId('listCount').textContent, '3', 'the all-sections count is back');
 
 // ---------------------------------------------------------------- the setting itself
 byId('settingsBtn').dispatchEvent({ type: 'click', target: byId('settingsBtn') });
@@ -227,4 +242,4 @@ assert.deepEqual(
 );
 assert.equal(byId('settingInterval').value, '60');
 
-console.log('UNREAD-BY-DEFAULT SMOKE PASSED: opening view, section counters, matched/total pair, refused bulk writes, settings round trip, custom interval.');
+console.log('UNREAD-BY-DEFAULT SMOKE PASSED: opening view, section counters, matched/total pair, refused bulk writes, caught-up escape button, settings round trip, custom interval.');

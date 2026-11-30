@@ -44,6 +44,7 @@ import {
   nextArticleId,
   sectionTotal,
   describeListCount,
+  fitColumnsToViewport,
 } from './lib/view.js';
 import {
   setLanguage,
@@ -75,9 +76,6 @@ const AUTO_READ_FLUSH_MS = 800;
 // Bounded retry for a read-flush that hit a restarting worker (never spins on a dead context).
 const READ_FLUSH_MAX_RETRIES = 2;
 const RELOAD_DEBOUNCE_MS = 100;
-// The reading pane never gets narrower than this, no matter what was stored/dragged.
-const MIN_CONTENT_WIDTH = 360;
-const RESIZER_TOTAL = 12; // two 6px drag handles
 
 /** Second sanitising stage: strip what the regex pass cannot see once the HTML is a tree. */
 function scrubElement(element) {
@@ -437,22 +435,9 @@ function clampNumber(value, min, max) {
   return Math.max(min, Math.min(max, value));
 }
 
-/**
- * Shrink a split that does not fit the current window, so the reading pane always keeps
- * MIN_CONTENT_WIDTH. This is a *display* adjustment only: the stored layout is never
- * rewritten by it, otherwise a briefly narrow window would permanently squash the panes.
- */
+/** Fit the stored split to the current window (display only; see `fitColumnsToViewport`). */
 function fitToViewport(widths) {
-  const fitted = { ...widths };
-  const viewport = window.innerWidth || 1280;
-  const overflow = fitted.sidebar + fitted.list + MIN_CONTENT_WIDTH + RESIZER_TOTAL - viewport;
-  if (overflow <= 0) return fitted;
-  // Give up list width first (it is the most elastic), then sidebar width.
-  const listShrink = Math.min(overflow, fitted.list - COLUMN_LIMITS.list.min);
-  fitted.list -= listShrink;
-  const remaining = overflow - listShrink;
-  if (remaining > 0) fitted.sidebar -= Math.min(remaining, fitted.sidebar - COLUMN_LIMITS.sidebar.min);
-  return fitted;
+  return fitColumnsToViewport(widths, window.innerWidth || 1280, COLUMN_LIMITS);
 }
 
 /** Paint the split (view only). */
@@ -464,6 +449,10 @@ function applyColumnWidths(raw) {
   // setupResizers() from the same limits the drag and keyboard paths clamp to.
   els.resizeSidebar?.setAttribute('aria-valuenow', String(widths.sidebar));
   els.resizeList?.setAttribute('aria-valuenow', String(widths.list));
+  // A window too narrow for the drag floors squeezes a pane below its minimum, and `aria-valuenow`
+  // must stay inside `[aria-valuemin, aria-valuemax]`: report the floor that is actually in force.
+  els.resizeSidebar?.setAttribute('aria-valuemin', String(Math.min(COLUMN_LIMITS.sidebar.min, widths.sidebar)));
+  els.resizeList?.setAttribute('aria-valuemin', String(Math.min(COLUMN_LIMITS.list.min, widths.list)));
   // Below this the wordmark would be a few pixels wide in English; drop it so the header
   // actions keep their full width on one line.
   els.appShell.classList.toggle('narrow-sidebar', widths.sidebar < 240);
@@ -1093,6 +1082,16 @@ function renderArticleList() {
     // the opening default, that is the first thing a caught-up reader would see.
     empty.textContent = emptyListMessage();
     frag.appendChild(empty);
+    // …and a caught-up reader would otherwise be looking at a dead end: the whole library is
+    // one click away, so offer it instead of making them find the sidebar.
+    if (ui.view === 'unread' && !queryNarrowsList()) {
+      const showAll = document.createElement('button');
+      showAll.type = 'button';
+      showAll.className = 'btn btn-sm list-empty-action';
+      showAll.dataset.listAction = 'show-all';
+      showAll.textContent = t('emptyUnreadAction');
+      frag.appendChild(showAll);
+    }
   } else {
     for (const art of visible) {
       try {
@@ -2194,6 +2193,10 @@ on(els.articleList, 'click', async (e) => {
   }
   if (e.target.closest('[data-list-action="show-hidden"]')) {
     setView('hidden');
+    return;
+  }
+  if (e.target.closest('[data-list-action="show-all"]')) {
+    setView('all');
     return;
   }
   const card = e.target.closest('.article-card[data-article-id]');

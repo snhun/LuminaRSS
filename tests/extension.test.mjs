@@ -592,6 +592,10 @@ const {
   nextArticleId,
   sectionTotal,
   describeListCount,
+  fitColumnsToViewport,
+  MIN_CONTENT_WIDTH,
+  RESIZER_TOTAL,
+  PANE_DISPLAY_FLOOR,
   PAGE_SIZE,
 } = await import('../src/lib/view.js');
 
@@ -679,6 +683,36 @@ assert.equal(describeListCount(1, 3).text, '1 / 3');
 assert.equal(describeListCount(1, 3).hint, '1 of 3 match the current filter');
 assert.equal(describeListCount(3, 3).hint, '3 in this view');
 setLanguage('zh_CN');
+
+// The pane fitter is display-only: it may shrink past the drag floors, but only when the window
+// is too narrow for them, and it never touches the stored split.
+const paneLimits = { sidebar: { min: 200 }, list: { min: 260 } };
+const stored = { sidebar: 260, list: 340 };
+assert.deepEqual(fitColumnsToViewport(stored, 1440, paneLimits), stored, 'a wide window leaves the split alone');
+assert.deepEqual(fitColumnsToViewport(stored, 1000, paneLimits), stored, '1020px still fits both panes at their floors');
+const squeezed = fitColumnsToViewport(stored, 820, paneLimits);
+assert.equal(squeezed.sidebar + squeezed.list + MIN_CONTENT_WIDTH + RESIZER_TOTAL, 820, 'the article column keeps its floor');
+assert.ok(squeezed.sidebar < 200 && squeezed.list < 260, 'the side panes give way below their drag floors');
+assert.ok(squeezed.sidebar >= PANE_DISPLAY_FLOOR && squeezed.list >= PANE_DISPLAY_FLOOR, 'but never to nothing');
+const tiny = fitColumnsToViewport(stored, 600, paneLimits);
+assert.deepEqual(
+  [tiny.sidebar, tiny.list],
+  [PANE_DISPLAY_FLOOR, PANE_DISPLAY_FLOOR],
+  'far below the floor both panes stop at the hard display minimum'
+);
+assert.deepEqual(
+  fitColumnsToViewport({ sidebar: 200, list: 260 }, 200 + 260 + MIN_CONTENT_WIDTH + RESIZER_TOTAL, paneLimits),
+  { sidebar: 200, list: 260 },
+  'exactly at the limit nothing moves'
+);
+const oneShort = fitColumnsToViewport({ sidebar: 200, list: 260 }, 839, paneLimits);
+assert.equal(
+  oneShort.sidebar + oneShort.list + MIN_CONTENT_WIDTH + RESIZER_TOTAL,
+  839,
+  'one pixel narrower and the panes absorb it, never the article column'
+);
+assert.deepEqual(fitColumnsToViewport(stored, 0, paneLimits), stored, 'a missing viewport falls back to the default');
+assert.equal(RESIZER_TOTAL, 20, 'two 10px drag tracks, matching reader.css');
 
 assert.equal(listContextKey(uiBase), listContextKey({ ...uiBase }));
 assert.notEqual(listContextKey(uiBase), listContextKey({ ...uiBase, view: 'unread' }));
@@ -1323,6 +1357,36 @@ for (const id of settingsControlIds) {
     `${id} is never written back when the user saves`
   );
 }
+
+// 36b. The dark palette is written twice (explicit `data-theme="dark"` and the
+// `prefers-color-scheme` fallback) because `light-dark()` would leave an older Chromium with no
+// colours at all. Two copies drift, so they are compared token by token here instead.
+const darkPaletteCss = fs.readFileSync(path.join(ROOT, 'src/styles/theme.css'), 'utf8');
+const darkTokens = (source, label) => {
+  const map = new Map();
+  for (const decl of source.split(';')) {
+    const match = decl.match(/^\s*(--[\w-]+)\s*:\s*([\s\S]+)$/);
+    if (match) map.set(match[1], match[2].trim());
+  }
+  assert.ok(map.size > 10, `${label} should declare the whole palette`);
+  return map;
+};
+const explicitDark = darkPaletteCss.match(/:root\[data-theme="dark"\]\s*\{([\s\S]*?)\n\}/);
+const mediaDark = darkPaletteCss.match(/@media\s*\(prefers-color-scheme:\s*dark\)\s*\{\s*\n\s*:root:not\(\[data-theme="light"\]\)\s*\{([\s\S]*?)\n\s*\}/);
+assert.ok(explicitDark, 'theme.css declares an explicit dark palette');
+assert.ok(mediaDark, 'theme.css declares the system-dark fallback');
+const explicitMap = darkTokens(explicitDark[1], 'explicit dark');
+const mediaMap = darkTokens(mediaDark[1], 'system dark');
+assert.deepEqual(
+  [...mediaMap.keys()].sort(),
+  [...explicitMap.keys()].sort(),
+  'both dark blocks must declare the same tokens'
+);
+for (const [name, value] of explicitMap) {
+  assert.equal(mediaMap.get(name), value, `${name} differs between explicit dark and system dark`);
+}
+assert.match(explicitDark[1], /color-scheme:\s*dark/, 'explicit dark sets color-scheme');
+assert.match(mediaDark[1], /color-scheme:\s*dark/, 'system dark sets color-scheme too');
 
 // 37. Refresh back-off: repeatedly failing feeds rest for a few cycles, then retry
 const {
@@ -2376,4 +2440,4 @@ const cappedGraves = storageMod.sanitizeArticleGraves(oversizedGraves);
 assert.equal(Object.keys(cappedGraves).length, storageMod.MAX_ARTICLE_GRAVES, 'an oversized map keeps the newest');
 assert.ok(cappedGraves[`g${storageMod.MAX_ARTICLE_GRAVES + 4}`], 'the newest tombstone is the one kept');
 
-console.log('ALL TESTS PASSED: parser (root-element format detection, item cap, type coercion, position- and clock-independent item ids, CDATA boundaries, Unix epoch window), HTML discovery, strict XSS sanitizer (comment-split tags, glued attributes, lazy-image promotion, click beacons, quoted ">", slash-separated attributes, class-stripping, leftover CDATA), bounded excerpts, filter rules (ReDoS and quantified-alternation guard, /path/ fallback, deterministic ids), reader view derivation (filter/count/change signatures, J/K neighbour selection), HTTP charset + byte-ceiling helpers, storage (cleanup tombstones and their recency cap, pinned-article retention, quota recovery with tombstones, flag-only writes + hydration, legacy stores, badge dedupe, row normalisation, duplicated feed ids, tag-safe body cap, per-write body budget, global budget eviction, usage readout), feed cap, refresh back-off, shared refresh summary, rule-set memo identity, feed-id collision suffixes, tombstone-map fast path, layout preferences, collapsed-header summary, OPML (feed:// schemes, duplicate collapsing, flat round trip), i18n, CSS regression (reading-pane containment), localised errors, JS syntax, CSP/i18n/a11y wiring, bilingual README + Chinese release notes, settings wiring, article-width CSS, manifest contract, single-sourced version, build validation, CI runtime, and build stamping verified.');
+console.log('ALL TESTS PASSED: parser (root-element format detection, item cap, type coercion, position- and clock-independent item ids, CDATA boundaries, Unix epoch window), HTML discovery, strict XSS sanitizer (comment-split tags, glued attributes, lazy-image promotion, click beacons, quoted ">", slash-separated attributes, class-stripping, leftover CDATA), bounded excerpts, filter rules (ReDoS and quantified-alternation guard, /path/ fallback, deterministic ids), reader view derivation (filter/count/change signatures, pane fitting at narrow windows, J/K neighbour selection), HTTP charset + byte-ceiling helpers, storage (cleanup tombstones and their recency cap, pinned-article retention, quota recovery with tombstones, flag-only writes + hydration, legacy stores, badge dedupe, row normalisation, duplicated feed ids, tag-safe body cap, per-write body budget, global budget eviction, usage readout), feed cap, refresh back-off, shared refresh summary, rule-set memo identity, feed-id collision suffixes, tombstone-map fast path, layout preferences, collapsed-header summary, OPML (feed:// schemes, duplicate collapsing, flat round trip), i18n, CSS regression (reading-pane containment), localised errors, JS syntax, CSP/i18n/a11y wiring, bilingual README + Chinese release notes, settings wiring, dark-palette drift, article-width CSS, manifest contract, single-sourced version, build validation, CI runtime, and build stamping verified.');

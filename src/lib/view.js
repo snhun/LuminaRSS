@@ -17,6 +17,14 @@ import { t } from './i18n.js';
 /** Articles rendered per page before the "load more" button appears. */
 export const PAGE_SIZE = 100;
 
+/** The reading pane never gets narrower than this, whatever the window or the stored split. */
+export const MIN_CONTENT_WIDTH = 360;
+/** Width of the two draggable dividers together (2 × the 10px grid track in reader.css). */
+export const RESIZER_TOTAL = 20;
+/** Below this a side pane stops being usable; only a window too narrow for the reading column
+ *  pushes a pane this far, and never as a stored value. */
+export const PANE_DISPLAY_FLOOR = 120;
+
 // Signatures are compared by string equality; a control character keeps field
 // boundaries unambiguous (titles legitimately contain spaces, pipes and newlines).
 const SIGNATURE_SEP = '\u0001';
@@ -253,6 +261,45 @@ export function nextArticleId(renderedIds, currentId, forward, publishedAtOf = (
   }
   // Nothing older/newer on screen: stay at the edge instead of jumping across the list.
   return best ?? renderedIds[forward ? last : 0];
+}
+
+/**
+ * Shrink a pane split that does not fit the window.
+ *
+ * Display only: the stored layout is never rewritten by this, otherwise a briefly narrow window
+ * would permanently squash the panes. The list gives width up first (it is the most elastic),
+ * then the sidebar, and both may go below their *drag* floors (which exist to keep a stored
+ * choice usable) so that the reading column keeps `MIN_CONTENT_WIDTH`. Without that last step a
+ * 700px window left the article column at ~230px, and below ~470px it collapsed to nothing.
+ *
+ * @param {{sidebar: number, list: number}} widths already sanitised split
+ * @param {number} viewport window.innerWidth
+ * @param {{sidebar: {min: number}, list: {min: number}}} limits drag limits, `COLUMN_LIMITS`
+ * @returns {{sidebar: number, list: number}}
+ */
+export function fitColumnsToViewport(widths, viewport, limits) {
+  const fitted = { ...widths };
+  const width = Number(viewport) || 1280;
+  const overflow = fitted.sidebar + fitted.list + MIN_CONTENT_WIDTH + RESIZER_TOTAL - width;
+  if (overflow <= 0) return fitted;
+  // Give up list width first (it is the most elastic), then sidebar width — down to their drag
+  // floors, which is as far as a stored choice is allowed to be squeezed.
+  const listShrink = Math.min(overflow, fitted.list - limits.list.min);
+  fitted.list -= listShrink;
+  const remaining = overflow - listShrink;
+  if (remaining > 0) fitted.sidebar -= Math.min(remaining, fitted.sidebar - limits.sidebar.min);
+  const stillOver = fitted.sidebar + fitted.list + MIN_CONTENT_WIDTH + RESIZER_TOTAL - width;
+  if (stillOver <= 0) return fitted;
+  // The window is narrower than two side panes at their floors plus a readable column: take the
+  // rest from both panes proportionally, never going below the hard display floor.
+  const flexible = (fitted.sidebar - PANE_DISPLAY_FLOOR) + (fitted.list - PANE_DISPLAY_FLOOR);
+  if (flexible <= 0) return fitted;
+  const take = Math.min(stillOver, flexible);
+  const sidebarShare = (fitted.sidebar - PANE_DISPLAY_FLOOR) / flexible;
+  const sidebarTake = Math.round(take * sidebarShare);
+  fitted.sidebar = Math.max(PANE_DISPLAY_FLOOR, fitted.sidebar - sidebarTake);
+  fitted.list = Math.max(PANE_DISPLAY_FLOOR, fitted.list - (take - sidebarTake));
+  return fitted;
 }
 
 /**
