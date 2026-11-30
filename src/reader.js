@@ -372,10 +372,24 @@ function updateSortButton() {
   setLabel(els.sortOrderBtn, label);
 }
 
+/**
+ * Badge on the rules button: how many rules are in force right now.
+ *
+ * The built-in pack is on out of the box, so a brand-new install already shows a number here.
+ * The tooltip spells out the split — a bare "3" next to a button labelled "filter rules" reads
+ * like three rules the user made, and there are none.
+ */
 function updateFilterRuleBadge() {
   const activeCount = compiledRules.all.length;
+  const builtinCount = compiledRules.all.filter((rule) => rule.builtin).length;
   els.filterRuleCount.textContent = String(activeCount);
   els.filterRuleCount.hidden = activeCount === 0;
+  setLabel(
+    els.filterRulesBtn,
+    activeCount === 0
+      ? t('filterRules')
+      : t('filterRuleCountHint', { total: activeCount, builtin: builtinCount })
+  );
 }
 
 function applyFontSize(size) {
@@ -2920,7 +2934,10 @@ on(document, 'keydown', (e) => {
  */
 async function jumpToArticle(articleId) {
   if (!articleId || !articleById.has(articleId)) return false;
-  ui.view = 'all';
+  // An article the rules hide has no card in the normal list, so the reader would open it with
+  // nothing selected and no hint why. Its section is the one that shows it — and says which
+  // rule hid it.
+  ui.view = isArticleHidden(articleById.get(articleId), compiledRules) ? 'hidden' : 'all';
   ui.filter = 'all';
   ui.timeRange = 'all';
   ui.sortOrder = 'newest';

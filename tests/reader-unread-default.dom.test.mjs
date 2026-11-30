@@ -193,4 +193,38 @@ assert.equal(saved.settings.openUnread, false, 'the switch is written back');
 assert.equal(store.get('settings').openUnread, false, 'and the store has it');
 assert.equal(byId('settingsModal').hidden, true, 'the dialog closes after a successful save');
 
-console.log('UNREAD-BY-DEFAULT SMOKE PASSED: opening view, section counters, matched/total pair, settings round trip.');
+// ---------------------------------------------------------------- custom refresh interval
+// A stored interval the dropdown does not offer (an older build, a hand-edited store) must
+// stay visible and re-savable instead of silently snapping back to the first option.
+store.set('settings', { ...store.get('settings'), refreshInterval: 45 });
+for (const listener of storageListeners) listener({ settings: {} }, 'local');
+await tick(160);
+byId('settingsBtn').dispatchEvent({ type: 'click', target: byId('settingsBtn') });
+await tick(20);
+const intervalOption = byId('settingInterval').options.find((opt) => opt.value === '45');
+assert.ok(intervalOption, 'the stored interval is offered as an option');
+assert.equal(intervalOption.dataset.custom, '1', 'and it is marked as the injected one');
+assert.equal(intervalOption.textContent, '每 45 分钟');
+assert.equal(byId('settingInterval').value, '45', 'and selected');
+byId('saveSettingsBtn').dispatchEvent({ type: 'click', target: byId('saveSettingsBtn') });
+await tick(30);
+const intervalSaved = sent.filter((m) => m.type === 'UPDATE_SETTINGS').pop();
+assert.equal(intervalSaved.settings.refreshInterval, 45, 'saving keeps the custom interval instead of resetting it');
+assert.equal(store.get('settings').refreshInterval, 45);
+
+// Picking a standard value again drops the injected entry, so the list cannot grow.
+byId('settingsBtn').dispatchEvent({ type: 'click', target: byId('settingsBtn') });
+await tick(20);
+byId('settingInterval').value = '60';
+byId('saveSettingsBtn').dispatchEvent({ type: 'click', target: byId('saveSettingsBtn') });
+await tick(30);
+byId('settingsBtn').dispatchEvent({ type: 'click', target: byId('settingsBtn') });
+await tick(20);
+assert.deepEqual(
+  byId('settingInterval').options.map((opt) => opt.value),
+  ['0', '15', '30', '60', '120'],
+  'the custom option is gone once a standard interval is chosen'
+);
+assert.equal(byId('settingInterval').value, '60');
+
+console.log('UNREAD-BY-DEFAULT SMOKE PASSED: opening view, section counters, matched/total pair, refused bulk writes, settings round trip, custom interval.');

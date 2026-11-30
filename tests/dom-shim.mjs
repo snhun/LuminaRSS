@@ -61,7 +61,7 @@ export class Element {
     this.style = new Style();
     this.classList = new ClassList(this);
     this._text = '';
-    this.value = '';
+    this._value = undefined;
     this.checked = false;
     this.disabled = false;
     this.files = undefined;
@@ -72,6 +72,16 @@ export class Element {
       deleteProperty: (_t, key) => { this.attributes.delete(`data-${camelToKebab(String(key))}`); return true; },
     });
   }
+
+  // Form-control value: an explicit assignment wins, otherwise the `value` attribute is what a
+  // browser reports. The attribute fallback matters for `<option value="30">`, which the HTML
+  // parser only records as an attribute — without it every option read back as '' and
+  // `syncIntervalOptions()` kept appending a "custom" duplicate of the value it was looking at.
+  get value() {
+    return this._value !== undefined ? this._value : (this.getAttribute('value') ?? '');
+  }
+
+  set value(next) { this._value = String(next ?? ''); }
 
   get id() { return this.getAttribute('id') || ''; }
   set id(v) { this.setAttribute('id', v); }

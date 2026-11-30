@@ -366,6 +366,11 @@ assert.equal(
   'built-in rules carry no delete button'
 );
 assert.ok(Number(byId('filterRuleCount').textContent) >= 3, 'the rule badge counts the active built-ins');
+assert.match(
+  byId('filterRulesBtn').getAttribute('aria-label') || '',
+  /过滤规则：共 \d+ 条生效（内置 \d+ 条）/,
+  'the badge spells out how much of it is the shipped pack: a bare number on a fresh install reads like rules the user made'
+);
 const adRow = byId('filterBuiltinList').querySelector('[data-rule-id="builtinAd"]');
 assert.ok(adRow, 'the ads rule is rendered');
 assert.ok(adRow.classList.contains('is-builtin'), 'built-in rows are marked for styling');
@@ -911,4 +916,4 @@ await tick(10);
 assert.equal(toast.textContent, '扩展已更新，请刷新此页面');
 
 console.error = originalError;
-console.log(`READER DOM SMOKE PASSED: initial render, collapse toggle, language switch, article selection, mark-all-read, feed menu actions, live rule recompilation, filtered-article reading, dialog focus/backdrop, resizer keys, optimistic flag writes (kept and rolled back), settings and filter modals, search (${sent.length} background messages).`);
+console.log(`READER DOM SMOKE PASSED: initial render, collapse toggle, language switch, article selection, mark-all-read, feed menu actions, live rule recompilation, rule-badge breakdown, filtered-article reading, dialog focus/backdrop, resizer keys, optimistic flag writes (kept and rolled back), settings and filter modals, search (${sent.length} background messages).`);
