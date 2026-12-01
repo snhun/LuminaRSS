@@ -934,10 +934,11 @@ export async function updateUnreadBadge(articlesArg = null, filterRulesArg = nul
  * @returns {Promise<number>} number of body entries removed
  */
 export async function trimBodyStorage(articles) {
-  // Keep the method bound to its namespace: a detached `getBytesInUse` throws in Firefox
-  // and the budget sweep would then silently never run.
+  // No capability check on `getBytesInUse` here any more: it only exists from Firefox 144, so
+  // gating the whole sweep on it meant the 200 MB budget never ran on the 140–143 range the
+  // manifest still allows. `getStorageUsage` falls back to an estimate, which is all this needs.
   const area = extApi.storage ? extApi.storage.local : null;
-  if (!area || typeof area.getBytesInUse !== 'function' || !Array.isArray(articles) || articles.length === 0) {
+  if (!area || !Array.isArray(articles) || articles.length === 0) {
     return 0;
   }
   // Read articles first (cheapest to lose), then the oldest unread ones: a library nobody
@@ -967,12 +968,7 @@ export async function trimBodyStorage(articles) {
   const evictedRows = [];
 
   for (let pass = 0; pass < TRIM_MAX_PASSES && batches.length > 0; pass += 1) {
-    let used = 0;
-    try {
-      used = await area.getBytesInUse(null);
-    } catch (_) {
-      break;
-    }
+    const used = await getStorageUsage();
     if (!Number.isFinite(used) || used <= target) break;
     const batch = batches.shift();
     try {
@@ -1101,13 +1097,52 @@ export async function getStorageUsage() {
   // Bound call on purpose: the storage namespace must stay `this` (Firefox injects the
   // API through a proxy that rejects detached calls).
   const area = extApi.storage ? extApi.storage.local : null;
-  if (!area || typeof area.getBytesInUse !== 'function') return 0;
+  if (!area) return 0;
+  if (typeof area.getBytesInUse === 'function') {
+    try {
+      const bytes = await area.getBytesInUse(null);
+      if (Number.isFinite(bytes) && bytes > 0) return bytes;
+      // A genuine 0 means an empty store; fall through so an engine that stubs the method
+      // out does not silently disable the budget.
+      if (bytes === 0) return 0;
+    } catch (_) {
+      // Fall through to the estimate below.
+    }
+  }
+  // `storage.local.getBytesInUse` only reached Firefox in 144, and the manifest floor is 140.
+  // Without it the 200 MB body budget never fired at all on those versions: the cache grew
+  // until the quota broke, and the settings panel claimed "0 KB" used. Estimate from the
+  // serialised size instead — same number to within the JSON overhead the store already pays.
   try {
-    const bytes = await area.getBytesInUse(null);
-    return Number.isFinite(bytes) && bytes > 0 ? bytes : 0;
+    const all = await area.get(null);
+    if (!all || typeof all !== 'object') return 0;
+    return estimateBytes(all);
   } catch (_) {
     return 0;
   }
+}
+
+/**
+ * Rough byte size of a stored object graph, counting UTF-16 as 2 bytes per code unit.
+ *
+ * `JSON.stringify().length` would materialise the whole store as one more string (megabytes of
+ * HTML) just to measure it. This walks the structure instead, measuring the same strings the
+ * payload already holds.
+ */
+function estimateBytes(value) {
+  if (typeof value === 'string') return value.length * 2;
+  if (typeof value === 'number') return 8;
+  if (typeof value === 'boolean') return 4;
+  if (!value || typeof value !== 'object') return 0;
+  let total = 0;
+  if (Array.isArray(value)) {
+    for (const item of value) total += estimateBytes(item);
+    return total;
+  }
+  for (const [key, item] of Object.entries(value)) {
+    total += key.length * 2 + estimateBytes(item);
+  }
+  return total;
 }
 
 /** Canonical feed addresses live in `url.js`; re-exported so callers keep one import site. */

@@ -179,7 +179,11 @@
         </div>
       </div>
 
-      <article id="articleReader" class="article-reader font-medium" hidden>
+      <!-- `aria-live` on the reading pane: selecting a card (click, Enter, J/K) replaces this
+           whole subtree and moves no focus, so without it a screen reader user hears nothing
+           at all and has to go hunting for what they just opened. Polite, and on the article
+           element rather than the title so the announcement includes the byline. -->
+      <article id="articleReader" class="article-reader font-medium" aria-live="polite" hidden>
         <header class="article-header">
           <div class="article-source-row">
             <button type="button" id="readerFeedName" class="source-pill" data-i18n-title="filterByFeed"></button>

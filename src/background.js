@@ -10,7 +10,7 @@
  * - Automatic article filter rules on ingestion (auto-read, auto-star, hide-aware notifications/badge)
  * - Selective per-article body writes & automatic orphan pruning
  */
-import { extApi, openReaderPage } from './lib/browser-api.js';
+import { extApi, openReaderPage, hasFeedAccess } from './lib/browser-api.js';
 import { parseFeed, discoverFeedsFromHtml } from './lib/parser.js';
 import { decodeResponseBytes, readResponseWithLimit, MAX_FEED_BYTES } from './lib/http.js';
 import { cooldownMsFor, selectFeedsForRefresh, FAIL_COOLDOWN_THRESHOLD } from './lib/schedule.js';
@@ -870,6 +870,20 @@ function mergeFeedResults(fetchResults, { final = true } = {}) {
 async function refreshFeedsJob(targetFeedId = null, isBackground = false, options = {}) {
   const initialState = await getStorageState();
   setLanguage(initialState.settings.lang);
+
+  // A revoked host permission makes every fetch reject with the same wording a network outage
+  // produces, so the whole list would read "网络连接失败" with no hint that the fix is to
+  // re-grant access. Report it as its own condition instead.
+  if (!(await hasFeedAccess())) {
+    return {
+      newCount: 0,
+      visibleNewCount: 0,
+      errors: [{ feedId: '', title: '', error: 'NO_HOST_ACCESS' }],
+      skipped: 0,
+      cooling: 0,
+      notifyEnabled: false,
+    };
+  }
 
   // An OPML import adds up to `MAX_FEEDS` subscriptions at once. Refreshing them one at a time
   // bypassed every bound the batch pipeline exists for: 30 imported feeds opened 30 sockets,

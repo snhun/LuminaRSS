@@ -1869,6 +1869,10 @@ function renderBuiltinRulesList() {
     toggle.checked = rule.enabled;
     toggle.disabled = !masterOn;
     toggle.dataset.builtinAction = 'toggle';
+    // The row is a `role="button"` edit affordance, so the checkbox has no <label> of its own:
+    // without a name a screen reader announces "checkbox, checked" with no way to tell which
+    // rule it belongs to.
+    toggle.setAttribute('aria-label', t('ruleToggleLabel', { pattern: rule.pattern }));
 
     const info = document.createElement('div');
     info.className = 'filter-rule-info';
@@ -2019,6 +2023,8 @@ function renderFilterRulesList() {
     toggle.type = 'checkbox';
     toggle.checked = rule.enabled !== false;
     toggle.dataset.ruleAction = 'toggle';
+    // Same reason as the built-in rows above: the checkbox needs its own accessible name.
+    toggle.setAttribute('aria-label', t('ruleToggleLabel', { pattern: rule.pattern }));
 
     const info = document.createElement('div');
     info.className = 'filter-rule-info';
@@ -2877,6 +2883,10 @@ on(els.markAllReadBtn, 'click', async () => {
     updateSidebarCounts();
     renderArticleList();
     renderReaderPane(false).catch(() => {});
+    // Say it out loud. In the unread view this empties the list, and `#listCount` is written as
+    // an empty string in an empty section — so the only live region goes silent and a screen
+    // reader user gets no confirmation that the action happened at all.
+    showToast(t('markAllReadDone', { n: unreadIds.length }));
     const res = await sendMessage({ type: 'MARK_ARTICLES_READ', articleIds: unreadIds });
     // `changed: 0` means none of those ids exist in the store any more, so the optimistic
     // repaint above is showing a state the store does not have — reload instead of leaving it.

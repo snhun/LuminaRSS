@@ -36,6 +36,28 @@ export async function sendMessage(payload) {
 }
 
 /**
+ * Whether the extension still holds the host permission it needs to fetch feeds.
+ *
+ * `<all_urls>` is granted at install time, but both browsers let the user revoke it (Firefox's
+ * per-site add-on controls, Chromium's "site access"). Without it every fetch rejects with the
+ * same "Failed to fetch" a broken network produces, so the reader reports "网络连接失败" for
+ * every subscription and the popup claims the page advertises no feed — a diagnosable
+ * configuration problem presented as a network outage.
+ *
+ * Resolves `true` when the API is unavailable, so an older engine never blocks a refresh on a
+ * check it cannot perform.
+ */
+export async function hasFeedAccess() {
+  const contains = extApi.permissions?.contains;
+  if (typeof contains !== 'function') return true;
+  try {
+    return await contains({ origins: ['<all_urls>'] });
+  } catch (_) {
+    return true;
+  }
+}
+
+/**
  * Apply 'system' | 'light' | 'dark' theme to the document root.
  * When set to 'system', removes explicit data-theme override so CSS
  * `@media (prefers-color-scheme: dark)` tracks Browser & OS appearance automatically.

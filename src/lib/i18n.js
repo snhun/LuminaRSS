@@ -105,6 +105,7 @@ export const MESSAGES = {
     ruleProblemUnsafe: '规则含灾难性回溯写法，已按普通关键词匹配',
     ruleProblemSyntax: '正则语法无效，已按普通关键词匹配',
     ruleProblemFlags: '不支持的正则标志（v/y），该规则未生效',
+    ruleToggleLabel: '启用规则：{pattern}',
     ruleClickToEdit: '点击修改',
     ruleUpdated: '已更新规则',
     builtinRuleSaved: '已更新内置规则',
@@ -115,6 +116,7 @@ export const MESSAGES = {
     ruleSampleHint: '示例：{list}',
     filterHiddenNotice: '已按规则隐藏 {n} 篇 · 点此查看',
     markAllRead: '全部已读',
+    markAllReadDone: '已把 {n} 篇标为已读',
     markAllReadFiltered: '本列表已读',
     markRead: '标为已读',
     markUnread: '标为未读',
@@ -215,6 +217,7 @@ export const MESSAGES = {
     errorTooLarge: '订阅源内容过大',
     errorUnsupported: '无法识别订阅源格式',
     errorNetwork: '网络连接失败',
+    errorNoHostAccess: '扩展没有访问网站的权限，请在扩展设置里重新授权',
     refreshComplete: '刷新完成，新增 {count} 篇文章',
     refreshPartialError: '刷新完成，新增 {count} 篇（{failed} 个源失败）',
     refreshNoNew: '已是最新，暂无新文章',
@@ -336,6 +339,7 @@ export const MESSAGES = {
     ruleProblemUnsafe: 'This rule could backtrack catastrophically, so it matches as a plain keyword',
     ruleProblemSyntax: 'Invalid regular expression, so it matches as a plain keyword',
     ruleProblemFlags: 'Unsupported regex flags (v/y) — this rule is not applied',
+    ruleToggleLabel: 'Enable rule: {pattern}',
     ruleClickToEdit: 'Click to edit',
     ruleUpdated: 'Rule updated',
     builtinRuleSaved: 'Built-in rule updated',
@@ -346,6 +350,7 @@ export const MESSAGES = {
     ruleSampleHint: 'Examples: {list}',
     filterHiddenNotice: '{n} hidden by rules · view',
     markAllRead: 'Mark All Read',
+    markAllReadDone: 'Marked {n} article(s) as read',
     markAllReadFiltered: 'Mark listed read',
     markRead: 'Mark Read',
     markUnread: 'Mark Unread',
@@ -446,6 +451,7 @@ export const MESSAGES = {
     errorTooLarge: 'feed is too large',
     errorUnsupported: 'unrecognised feed format',
     errorNetwork: 'network request failed',
+    errorNoHostAccess: 'This extension lost permission to access websites — re-grant it in the extension settings',
     refreshComplete: 'Refreshed: {count} new article(s)',
     refreshPartialError: 'Refreshed: {count} new ({failed} feed(s) failed)',
     refreshNoNew: 'Up to date — no new articles',
@@ -516,6 +522,9 @@ export function describeFeedError(error) {
   if (http) return t('errorHttp', { status: http[1] });
   if (/^timeout$/i.test(raw)) return t('errorTimeout');
   if (/^feed too large/i.test(raw)) return t('errorTooLarge');
+  // A revoked host permission, reported by the refresh gate. It is not a network failure and
+  // must not be described as one: the fix is a permission grant, not a connection.
+  if (/^no_host_access$/i.test(raw)) return t('errorNoHostAccess');
   // "Failed to fetch" (Chromium), "NetworkError when attempting to fetch resource"
   // (Firefox), and our own transport errors are all network failures — none of them should
   // reach the UI as raw English.

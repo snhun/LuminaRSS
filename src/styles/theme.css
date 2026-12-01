@@ -145,12 +145,17 @@ button, input, select {
 }
 
 a {
-  color: var(--accent);
-  text-decoration: none;
+  /* `--accent` on white is 3.56:1 — below AA for body text — and with no underline the colour
+     was the *only* thing marking a link (WCAG 1.4.1). `--accent-text` is the darker accent
+     (7.31:1 light, 10.52:1 on the dark surface) and the underline stays, so the link is
+     identifiable without relying on colour perception. */
+  color: var(--accent-text);
+  text-decoration: underline;
+  text-underline-offset: 2px;
 }
 
 a:hover {
-  text-decoration: underline;
+  text-decoration-thickness: 2px;
 }
 
 .brand {

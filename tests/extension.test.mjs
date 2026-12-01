@@ -2053,19 +2053,41 @@ assert.equal(formatFileSize(3 * 1024 * 1024 * 1024), '3.0 GB');
   assert.equal(formatRelativeTime(Infinity), '');
 }
 
+// A revoked host permission is a configuration problem, not a network outage: every fetch
+// rejects with the same wording, so without its own branch the whole list read "网络连接失败"
+// and nothing pointed at the fix.
+assert.equal(describeFeedError('NO_HOST_ACCESS'), MESSAGES.zh_CN.errorNoHostAccess);
+assert.notEqual(
+  describeFeedError('NO_HOST_ACCESS'),
+  MESSAGES.zh_CN.errorNetwork,
+  'a permission problem is not reported as a network failure'
+);
+
 setLanguage('zh_CN');
 assert.equal(describeFeedError('NetworkError when attempting to fetch resource.'), MESSAGES.zh_CN.errorNetwork);
 assert.equal(describeFeedError('Network error'), MESSAGES.zh_CN.errorNetwork);
 assert.equal(describeFeedError('Load failed'), MESSAGES.zh_CN.errorNetwork);
 
-// 46. Storage readout reports what the browser says, and degrades to 0 when it cannot
+// 46. Storage readout reports what the browser says, and still answers without the API.
 mockBytesInUse = 4096;
 assert.equal(await storageMod.getStorageUsage(), 4096);
 mockBytesInUse = 0;
 assert.equal(await storageMod.getStorageUsage(), 0);
+// `storage.local.getBytesInUse` only reached Firefox in 144 while the manifest floor is 140.
+// Gating on it meant the 200 MB body budget never ran on 140-143 (the cache grew until the
+// quota broke) and the settings panel claimed "0 KB". The readout now estimates from the
+// stored data instead of giving up.
 const savedGetBytes = globalThis.chrome.storage.local.getBytesInUse;
 delete globalThis.chrome.storage.local.getBytesInUse;
-assert.equal(await storageMod.getStorageUsage(), 0, 'a browser without getBytesInUse reports 0');
+const estimated = await storageMod.getStorageUsage();
+assert.ok(
+  estimated > 0,
+  `without getBytesInUse the usage is estimated, not reported as 0 (got ${estimated})`
+);
+assert.ok(
+  estimated >= (memStore.get('body:bulk0') || '').length * 2,
+  'the estimate accounts for the cached bodies'
+);
 globalThis.chrome.storage.local.getBytesInUse = savedGetBytes;
 
 // 46b. Item identity must not depend on the item's position or on the parse clock. Both used
@@ -3065,4 +3087,4 @@ assert.equal(
   'a relative URL with slashes is resolved, not truncated'
 );
 
-console.log('ALL TESTS PASSED: parser (root-element format detection, item cap, type coercion, position- and clock-independent item ids, CDATA boundaries, Unix epoch window), HTML discovery, strict XSS sanitizer (comment-split tags, glued attributes, lazy-image promotion, click beacons, quoted ">", slash-separated attributes, class-stripping, leftover CDATA), bounded excerpts, filter rules (ReDoS and quantified-alternation guard, /path/ fallback, deterministic ids), reader view derivation (filter/count/change signatures, bounded list window, pane fitting at narrow windows, J/K neighbour selection), HTTP charset + byte-ceiling helpers, storage (cleanup tombstones and their recency cap, pinned-article retention, quota recovery with tombstones (both stages), flag-only writes + hydration, legacy stores, badge dedupe, row normalisation, duplicated feed and article ids, tag-safe body cap, per-write body budget, global budget eviction with body-key invalidation, usage readout), feed cap, refresh back-off, shared refresh summary, rule-set memo identity, feed-id collision suffixes, tombstone-map fast path, layout preferences, collapsed-header summary, OPML (feed:// schemes, duplicate collapsing, flat round trip), i18n, CSS regression (reading-pane containment), localised errors, JS syntax, CSP/i18n/a11y wiring, bilingual README + Chinese release notes, settings wiring, dark-palette drift, article-width CSS, manifest contract, single-sourced version, build validation, CI runtime, and build stamping verified.');
+console.log('ALL TESTS PASSED: parser (root-element format detection, item cap, type coercion, position- and clock-independent item ids, CDATA boundaries, Unix epoch window), HTML discovery, strict XSS sanitizer (comment-split tags, glued attributes, lazy-image promotion, click beacons, quoted ">", slash-separated attributes, class-stripping, leftover CDATA), bounded excerpts, filter rules (ReDoS and quantified-alternation guard, /path/ fallback, deterministic ids), reader view derivation (filter/count/change signatures, bounded list window, pane fitting at narrow windows, J/K neighbour selection), HTTP charset + byte-ceiling helpers, storage (cleanup tombstones and their recency cap, pinned-article retention, quota recovery with tombstones (both stages), flag-only writes + hydration, legacy stores, badge dedupe, row normalisation, duplicated feed and article ids, tag-safe body cap, per-write body budget, global budget eviction with body-key invalidation, usage readout with a no-API estimate), feed cap, refresh back-off, shared refresh summary, rule-set memo identity, feed-id collision suffixes, tombstone-map fast path, layout preferences, collapsed-header summary, OPML (feed:// schemes, duplicate collapsing, flat round trip), i18n, CSS regression (reading-pane containment), localised errors, JS syntax, CSP/i18n/a11y wiring, bilingual README + Chinese release notes, settings wiring, dark-palette drift, article-width CSS, manifest contract, single-sourced version, build validation, CI runtime, and build stamping verified.');

@@ -10,7 +10,8 @@
 ## 中文
 
 流光 RSS 是一款浏览器扩展阅读器，支持 **Chrome / Edge / Brave / Arc** 与 **Firefox 140+**
-（Firefox for Android 需 142+：`data_collection_permissions` 从 142 才被识别）。
+（Firefox for Android 需 142+：`data_collection_permissions` 从 142 才被识别；
+Chromium 需 110+：更早的版本不会因扩展 API 调用而续命 service worker，长刷新会被中途杀掉）。
 它为订阅而设计：没有账号、没有服务器、没有推荐算法，所有数据都留在你自己的浏览器里。
 
 ### 主要功能
