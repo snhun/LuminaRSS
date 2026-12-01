@@ -6,6 +6,9 @@
  * Usage:
  *   node scripts/build.mjs                  # builds v1.0.0
  *   node scripts/build.mjs --version 1.2.3  # builds v1.2.3
+ *
+ * Tests import buildAll(version, outDir) and build into a temp dir, so a test run never
+ * deletes or races the <repo>/dist an unrelated build is writing.
  */
 import fs from 'node:fs';
 import path from 'node:path';
@@ -158,73 +161,206 @@ function collectManifestRefs(manifest) {
   return [...refs];
 }
 
+// ---------------------------------------------------------------- manifest / i18n checks
+
+const MSG_PLACEHOLDER = /__MSG_([A-Za-z0-9_]+)__/g;
+
+function collectPlaceholders(value, found) {
+  if (typeof value === 'string') {
+    for (const match of value.matchAll(MSG_PLACEHOLDER)) found.add(match[1]);
+  } else if (Array.isArray(value)) {
+    for (const item of value) collectPlaceholders(item, found);
+  } else if (value && typeof value === 'object') {
+    for (const item of Object.values(value)) collectPlaceholders(item, found);
+  }
+  return found;
+}
+
+/** A key only resolves when the dictionary entry carries a string `message`. */
+function hasMessage(messages, key) {
+  const entry = messages[key];
+  return Boolean(entry) && typeof entry.message === 'string';
+}
+
 /**
- * Fail the build when a manifest points at a file that is not in the package.
- * Shipping a bundle with a missing icon or background entry is silently broken
- * in the browser, so this is cheaper to catch here than after publishing.
+ * Parse every packaged `_locales/<locale>/messages.json`. Chrome aborts loading the whole
+ * package when one of them is not valid JSON (it does not quietly fall back), and a
+ * malformed file is invisible to `fs.existsSync` checks elsewhere, so it gets parsed here.
+ */
+function readLocaleDictionaries(outDir) {
+  const localesDir = path.join(outDir, '_locales');
+  const dictionaries = new Map();
+  if (!fs.existsSync(localesDir)) return dictionaries;
+  for (const locale of fs.readdirSync(localesDir).sort()) {
+    const messagesPath = path.join(localesDir, locale, 'messages.json');
+    if (!fs.statSync(path.join(localesDir, locale)).isDirectory() || !fs.existsSync(messagesPath)) continue;
+    let parsed;
+    try {
+      parsed = JSON.parse(fs.readFileSync(messagesPath, 'utf8'));
+    } catch (err) {
+      throw new Error(`_locales/${locale}/messages.json is not valid JSON: ${err.message}`);
+    }
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      throw new Error(`_locales/${locale}/messages.json must be a JSON object of message keys`);
+    }
+    dictionaries.set(locale, parsed);
+  }
+  return dictionaries;
+}
+
+/**
+ * Fail the build when a manifest points at a file that is not in the package, or when one of
+ * its `__MSG_key__` placeholders cannot be resolved. Shipping a bundle with a missing icon,
+ * background entry or message key is silently broken in the browser (Chrome refuses to load
+ * such a package at all), so this is cheaper to catch here than after publishing.
  */
 export function validateManifest(manifest, outDir) {
   const missing = collectManifestRefs(manifest).filter((rel) => !fs.existsSync(path.join(outDir, rel)));
   if (missing.length > 0) {
     throw new Error(`manifest references missing file(s): ${missing.join(', ')}`);
   }
+
+  const placeholders = collectPlaceholders(manifest, new Set());
+  if (placeholders.size === 0) return true;
+  if (!manifest.default_locale) {
+    // Placeholders are only expanded through default_locale, so without one every key is dead.
+    throw new Error(
+      `manifest uses __MSG_ placeholder(s) ${[...placeholders].join(', ')} but declares no default_locale`
+    );
+  }
+
+  const dictionaries = readLocaleDictionaries(outDir);
+  const defaultMessages = dictionaries.get(manifest.default_locale);
+  if (!defaultMessages) {
+    // collectManifestRefs() already requires the file to exist, so this is a locale dir
+    // without a messages.json: nothing can resolve, which is the same failure.
+    throw new Error(
+      `_locales/${manifest.default_locale}/messages.json is missing, so __MSG_ placeholders cannot resolve`
+    );
+  }
+  const unresolved = [...placeholders].filter((key) => !hasMessage(defaultMessages, key));
+  if (unresolved.length > 0) {
+    throw new Error(
+      `manifest uses __MSG_ key(s) missing from _locales/${manifest.default_locale}/messages.json: ${unresolved.join(', ')}`
+    );
+  }
+
+  // A key that exists in one locale but not another only costs a fallback for the locales
+  // that lack it — Chrome still loads the package, so this stays a warning, not a failure.
+  const allKeys = new Set();
+  for (const messages of dictionaries.values()) for (const key of Object.keys(messages)) allKeys.add(key);
+  const drift = [];
+  for (const key of allKeys) {
+    const missingIn = [...dictionaries.keys()].filter((locale) => !hasMessage(dictionaries.get(locale), key));
+    if (missingIn.length > 0) drift.push(`"${key}" missing in ${missingIn.join(', ')}`);
+  }
+  if (drift.length > 0) {
+    console.warn(`warn: locale drift in _locales (fallback is ${manifest.default_locale}): ${drift.join('; ')}`);
+  }
   return true;
 }
 
+// ---------------------------------------------------------------- asset reference checks
+
+// Both quote styles: hand-written HTML mixes them and a single-quoted typo used to slip past.
+const HTML_ASSET_ATTR = /\b(?:src|href)\s*=\s*(?:"([^"]*)"|'([^']*)')/g;
+// `url(...)` in all three CSS forms, plus the bare `@import "…"` form that has no url().
+const CSS_URL_REF = /\burl\(\s*(?:"([^"]*)"|'([^']*)'|([^)\s"']*))\s*\)/g;
+const CSS_IMPORT_REF = /@import\s+(?:url\(\s*)?(?:"([^"]*)"|'([^']*)')/g;
+
 /**
- * Fail the build when an HTML page references a local asset that is not packaged.
+ * Point a reference at the file the browser would load. Returning null means "not a local
+ * path" and is skipped: anchors, data:/http(s):/moz-extension: URLs, and CSS functions such
+ * as `url(var(--x))` that only resolve at paint time.
+ */
+function resolveLocalRef(rootDir, baseDir, ref) {
+  const clean = ref.trim().split(/[?#]/)[0];
+  if (!clean) return null;
+  if (/^(?:[a-z][a-z0-9+.-]*:|\/\/)/i.test(clean)) return null;
+  if (/[(){}]/.test(clean)) return null;
+  // A leading `/` is the package root in an extension page, not the filesystem root.
+  return clean.startsWith('/') ? path.join(rootDir, clean) : path.resolve(baseDir, clean);
+}
+
+/**
+ * Fail the build when a packaged page or stylesheet references a local asset that is not in
+ * the package. Only top-level, double-quoted `src`/`href` were checked before, so a page in
+ * a subdirectory (or `src='…'`, or a CSS `url()`) could reference a file that never shipped.
  */
 export function validateHtmlAssets(dir) {
   const problems = [];
-  for (const page of fs.readdirSync(dir).filter((name) => name.endsWith('.html'))) {
-    const html = fs.readFileSync(path.join(dir, page), 'utf8');
-    const refs = [...html.matchAll(/\b(?:src|href)="([^"]+)"/g)].map((m) => m[1]);
-    for (const ref of refs) {
-      if (/^(?:[a-z]+:|#|\/\/)/i.test(ref)) continue;
-      const clean = ref.split(/[?#]/)[0];
-      if (!clean) continue;
-      if (!fs.existsSync(path.join(dir, clean))) problems.push(`${page} -> ${ref}`);
+  const reported = new Set();
+
+  const check = (relFile, baseDir, rawRef) => {
+    const ref = (rawRef || '').trim();
+    if (!ref || ref.startsWith('#')) return;
+    const target = resolveLocalRef(dir, baseDir, ref);
+    if (!target || fs.existsSync(target)) return;
+    const problem = `${relFile} -> ${ref}`;
+    if (reported.has(problem)) return;
+    reported.add(problem);
+    problems.push(problem);
+  };
+
+  for (const { full, rel } of collectFiles(dir)) {
+    if (rel.endsWith('.html')) {
+      const html = fs.readFileSync(full, 'utf8');
+      for (const match of html.matchAll(HTML_ASSET_ATTR)) check(rel, path.dirname(full), match[1] ?? match[2]);
+    } else if (rel.endsWith('.css')) {
+      const css = fs.readFileSync(full, 'utf8');
+      for (const match of css.matchAll(CSS_URL_REF)) check(rel, path.dirname(full), match[1] ?? match[2] ?? match[3]);
+      for (const match of css.matchAll(CSS_IMPORT_REF)) check(rel, path.dirname(full), match[1] ?? match[2]);
     }
   }
   if (problems.length > 0) {
-    throw new Error(`HTML references missing asset(s): ${problems.join(', ')}`);
+    throw new Error(`HTML/CSS references missing asset(s): ${problems.join(', ')}`);
   }
   return true;
 }
 
 /**
- * Fail the build when a packaged module imports a relative file that is not in the
- * package (a renamed/removed module otherwise only shows up as a blank extension page).
+ * Every shape of module reference: `import x from '…'`, `export … from '…'`, the side-effect
+ * `import '…'` and the dynamic `import('…')`. All of them fail identically at runtime when
+ * the target is not in the package (a blank page, or a rejected promise nobody handles), and
+ * matching only `… from '…'` let the last two through.
+ */
+const MODULE_IMPORT_PATTERNS = [
+  /(?:\bimport|\bexport)\b[^'"]*\bfrom\s*['"](\.{1,2}\/[^'"]+)['"]/g,
+  /\bimport\s*['"](\.{1,2}\/[^'"]+)['"]/g,
+  /\bimport\s*\(\s*['"](\.{1,2}\/[^'"]+)['"]\s*\)/g,
+];
+
+/**
+ * Fail the build when a packaged module imports a relative file that is not in the package.
  */
 export function validateModuleImports(dir) {
-  const problems = [];
-  const walk = (current) => {
-    for (const name of fs.readdirSync(current).sort()) {
-      const full = path.join(current, name);
-      if (fs.statSync(full).isDirectory()) {
-        walk(full);
-        continue;
-      }
-      if (!name.endsWith('.js') && !name.endsWith('.mjs')) continue;
-      const code = fs.readFileSync(full, 'utf8');
-      for (const match of code.matchAll(/(?:\bimport|\bexport)\b[^'"]*\bfrom\s*['"](\.[^'"]+)['"]/g)) {
-        if (!fs.existsSync(path.resolve(path.dirname(full), match[1]))) {
-          problems.push(`${path.relative(dir, full)} -> ${match[1]}`);
-        }
+  const problems = new Set();
+  for (const { full, rel } of collectFiles(dir)) {
+    if (!rel.endsWith('.js') && !rel.endsWith('.mjs')) continue;
+    const code = fs.readFileSync(full, 'utf8');
+    for (const pattern of MODULE_IMPORT_PATTERNS) {
+      for (const match of code.matchAll(pattern)) {
+        if (!fs.existsSync(path.resolve(path.dirname(full), match[1]))) problems.add(`${rel} -> ${match[1]}`);
       }
     }
-  };
-  walk(dir);
-  if (problems.length > 0) {
-    throw new Error(`module imports missing file(s): ${problems.join(', ')}`);
+  }
+  if (problems.size > 0) {
+    throw new Error(`module imports missing file(s): ${[...problems].join(', ')}`);
   }
   return true;
 }
 
-function parseVersionArg(argv) {
+/**
+ * Chrome requires each dotted part of the extension version to be a plain decimal 0-65535
+ * with no leading zeros. `70000.0.0` and `01.2.3` used to be accepted here and only failed
+ * at install time, after the ZIP had already been published.
+ */
+export function parseVersionArg(argv) {
   let version = '1.0.0';
   for (let i = 0; i < argv.length; i++) {
-    if (argv[i] === '--version' && argv[i + 1]) {
+    // `--version ''` is a value the user did pass, so it goes through validation (and fails);
+    // a bare trailing `--version` has no value at all and keeps the default.
+    if (argv[i] === '--version' && i + 1 < argv.length) {
       version = argv[i + 1].trim().replace(/^v/i, '');
       break;
     }
@@ -233,15 +369,38 @@ function parseVersionArg(argv) {
       break;
     }
   }
-  if (!/^\d+\.\d+\.\d+(?:\.\d+)?$/.test(version)) {
-    throw new Error(`Invalid extension version "${version}". Expected numeric SemVer like 1.0.0`);
+  const parts = version.split('.');
+  if (parts.length < 3 || parts.length > 4) {
+    throw new Error(`Invalid extension version "${version}". Expected 3 or 4 dot-separated numbers like 1.0.0`);
+  }
+  for (const part of parts) {
+    if (!/^\d+$/.test(part)) {
+      throw new Error(
+        `Invalid extension version "${version}": part "${part}" is not a number. Expected 3 or 4 dot-separated numbers like 1.1.0`
+      );
+    }
+    if (part.length > 1 && part.startsWith('0')) {
+      throw new Error(
+        `Invalid extension version "${version}": part "${part}" has a leading zero, which Chrome rejects (write ${Number(part)})`
+      );
+    }
+    if (Number(part) > 65535) {
+      throw new Error(
+        `Invalid extension version "${version}": part "${part}" is above 65535, the largest number Chrome accepts in a version part`
+      );
+    }
   }
   return version;
 }
 
-export function buildAll(version = '1.0.0') {
-  fs.rmSync(DIST_DIR, { recursive: true, force: true });
-  fs.mkdirSync(DIST_DIR, { recursive: true });
+export function buildAll(version = '1.0.0', outDir = DIST_DIR) {
+  const outRoot = path.resolve(outDir);
+  // The target dir is wiped before every build, and it is now caller-supplied.
+  if (outRoot === ROOT) throw new Error('refusing to build into the repository root: pass a dedicated output directory');
+  // Rebuild from scratch: a stale target dir would keep modules deleted from src/ and hide
+  // exactly the dangling reference the validators below exist to catch.
+  fs.rmSync(outRoot, { recursive: true, force: true });
+  fs.mkdirSync(outRoot, { recursive: true });
 
   const targets = [
     { name: 'chromium', manifest: 'chromium.json' },
@@ -250,26 +409,26 @@ export function buildAll(version = '1.0.0') {
 
   const artifacts = [];
   for (const target of targets) {
-    const outDir = path.join(DIST_DIR, target.name);
-    fs.cpSync(SRC_DIR, outDir, { recursive: true });
+    const targetDir = path.join(outRoot, target.name);
+    fs.cpSync(SRC_DIR, targetDir, { recursive: true });
 
     const manifestPath = path.join(MANIFESTS_DIR, target.manifest);
     const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
     manifest.version = version;
-    fs.writeFileSync(path.join(outDir, 'manifest.json'), `${JSON.stringify(manifest, null, 2)}\n`, 'utf8');
+    fs.writeFileSync(path.join(targetDir, 'manifest.json'), `${JSON.stringify(manifest, null, 2)}\n`, 'utf8');
 
     // Fail fast on dangling references instead of shipping a broken package.
-    validateManifest(manifest, outDir);
-    validateHtmlAssets(outDir);
-    validateModuleImports(outDir);
+    validateManifest(manifest, targetDir);
+    validateHtmlAssets(targetDir);
+    validateModuleImports(targetDir);
 
     const zipName = `lumina-rss-reader-${target.name}-v${version}.zip`;
-    const zipPath = path.join(DIST_DIR, zipName);
-    zipDirectory(outDir, zipPath);
-    artifacts.push({ target: target.name, dir: outDir, zipPath, zipName });
+    const zipPath = path.join(outRoot, zipName);
+    zipDirectory(targetDir, zipPath);
+    artifacts.push({ target: target.name, dir: targetDir, zipPath, zipName });
   }
 
-  return { version, artifacts };
+  return { version, outDir: outRoot, artifacts };
 }
 
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {

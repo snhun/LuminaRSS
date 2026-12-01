@@ -2,5 +2,7 @@ dist/
 node_modules/
 *.zip
 *.xpi
+# web-ext drops its own bundles here (lint --artifacts-dir, build, sign)
+web-ext-artifacts/
 .DS_Store
 Thumbs.db

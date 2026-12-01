@@ -54,6 +54,18 @@ import { decodeResponseBytes, readResponseWithLimit, MAX_FEED_BYTES } from '../s
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 
+/**
+ * Build into a throwaway directory.
+ *
+ * `buildAll()` used to hard-code `<repo>/dist`, so running the suite deleted whatever a
+ * developer had built there (and left a stray `dist/` behind when an assertion threw between
+ * the build and its cleanup). A build is a pure function of `src/` + `manifests/`, so it does
+ * not need to touch the repository at all.
+ */
+function buildIntoTemp(version) {
+  return buildAll(version, fs.mkdtempSync(path.join(os.tmpdir(), 'lumina-build-')));
+}
+
 // 1. RSS 2.0 parsing (BOM, XML comments, empty tag fallback, CDATA, mixed CDATA+entities, non-URL guid)
 const rssXml = `\uFEFF<?xml version="1.0" encoding="UTF-8"?>
 <rss version="2.0" xmlns:content="http://purl.org/rss/1.0/modules/content/" xmlns:dc="http://purl.org/dc/elements/1.1/">
@@ -463,7 +475,8 @@ for (const rel of jsFiles) {
 }
 
 // 12. Validate build.mjs version stamping & ZIP integrity
-const buildRes = buildAll('2.3.4');
+// Built into a temp dir: a test run must not wipe a developer's real dist/ output.
+const buildRes = buildIntoTemp('2.3.4');
 assert.equal(buildRes.artifacts.length, 2);
 for (const a of buildRes.artifacts) {
   assert.ok(fs.existsSync(a.zipPath));
@@ -471,7 +484,7 @@ for (const a of buildRes.artifacts) {
   assert.equal(builtManifest.version, '2.3.4');
   assert.equal(builtManifest.default_locale, 'zh_CN');
 }
-fs.rmSync(path.join(ROOT, 'dist'), { recursive: true, force: true });
+fs.rmSync(buildRes.outDir, { recursive: true, force: true });
 
 // 13. Item cap keeps a hostile feed from materialising unbounded objects
 const manyItems = `<rss version="2.0"><channel><title>Big</title>
@@ -643,14 +656,14 @@ assert.deepEqual(
 );
 
 // 18. Built packages inherit the manifest contract and the shared runtime modules
-const rebuilt = buildAll('3.0.0');
+const rebuilt = buildIntoTemp('3.0.0');
 for (const artifact of rebuilt.artifacts) {
   const builtManifest = JSON.parse(fs.readFileSync(path.join(artifact.dir, 'manifest.json'), 'utf8'));
   assert.ok(builtManifest.permissions.includes('unlimitedStorage'));
   assert.ok(fs.existsSync(path.join(artifact.dir, 'lib/sanitizer.js')));
   assert.ok(fs.existsSync(path.join(artifact.dir, 'lib/filters.js')));
 }
-fs.rmSync(path.join(ROOT, 'dist'), { recursive: true, force: true });
+fs.rmSync(rebuilt.outDir, { recursive: true, force: true });
 
 // 19. Reader view derivation: filtering semantics, counts, and change signatures
 const {
@@ -941,11 +954,13 @@ assert.throws(
   () => validateManifest({ default_locale: 'tlh' }, ROOT),
   /_locales\/tlh\/messages\.json/
 );
-for (const artifact of buildAll('4.5.6').artifacts) {
+const validatedBuild = buildIntoTemp('4.5.6');
+for (const artifact of validatedBuild.artifacts) {
   assert.equal(validateManifest(JSON.parse(fs.readFileSync(path.join(artifact.dir, 'manifest.json'), 'utf8')), artifact.dir), true);
   assert.equal(validateHtmlAssets(artifact.dir), true);
   assert.equal(validateModuleImports(artifact.dir), true);
 }
+fs.rmSync(validatedBuild.outDir, { recursive: true, force: true });
 
 const brokenDir = fs.mkdtempSync(path.join(os.tmpdir(), 'lumina-imports-'));
 try {
@@ -954,7 +969,6 @@ try {
 } finally {
   fs.rmSync(brokenDir, { recursive: true, force: true });
 }
-fs.rmSync(path.join(ROOT, 'dist'), { recursive: true, force: true });
 
 // 23. Charset detection order: BOM -> Content-Type -> XML prolog -> <meta> -> UTF-8/GB18030
 const utf8Bytes = new TextEncoder().encode('<rss><channel><title>你好</title></channel></rss>');

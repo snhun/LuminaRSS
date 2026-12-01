@@ -17,9 +17,10 @@ on:
 permissions:
   contents: write
 
-# 同一 ref 的构建串行，避免两次手动运行抢同一个 tag。
+# 按版本号串行：不同 ref 上的同版本运行会抢同一个 v<version> tag，必须排队，
+# 而不是各建一个（tag 是仓库级唯一的，第二个运行只会失败或推错提交）。
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  group: ${{ github.workflow }}-v${{ inputs.version }}
   cancel-in-progress: false
 
 jobs:
@@ -42,12 +43,50 @@ jobs:
           if [[ ! "$VER" =~ ^[0-9]+\.[0-9]+\.[0-9]+(\.[0-9]+)?$ ]]; then
             echo "::error::Invalid version '$RAW_VERSION' (expected 1.0.0)"; exit 1
           fi
+          # Chrome 要求每段都是 0-65535 的十进制且无前导零；越界的版本号装不上，
+          # 但 ZIP 照样能发布出去，所以在打 tag 之前就拦住。
+          IFS='.' read -ra PARTS <<< "$VER"
+          for PART in "${PARTS[@]}"; do
+            if [[ ! "$PART" =~ ^(0|[1-9][0-9]*)$ ]]; then
+              echo "::error::Version part '$PART' must be a number without leading zeros"; exit 1
+            fi
+            if (( 10#$PART > 65535 )); then
+              echo "::error::Version part '$PART' is above 65535"; exit 1
+            fi
+          done
           echo "version=$VER" >> "$GITHUB_OUTPUT"
           echo "### Lumina RSS v$VER" >> "$GITHUB_STEP_SUMMARY"
 
       - run: npm test
 
-      - run: node scripts/build.mjs --version "${{ steps.meta.outputs.version }}"
+      # 打包/清单验证单列一步：它自己建到临时目录（不碰 dist），也就不依赖 npm test 的
+      # 脚本清单，避免打包测试只在本地跑到、CI 却漏跑。
+      - run: node tests/build.test.mjs
+
+      # 版本号已被 Resolve 步收紧成「纯数字 + 点」，没有 shell 元字符可注入，直接内插即可；
+      # 若要改成 env 间接传参，请在同一次提交里同步更新 tests/extension.test.mjs 的断言。
+      - name: Build packages
+        run: node scripts/build.mjs --version "${{ steps.meta.outputs.version }}"
+
+      # 清单/权限问题要在这里失败，而不是等 AMO 审核几天后才退回。
+      - name: Lint the Firefox package
+        run: npx --yes web-ext@latest lint -s dist/firefox
+
+      # ZIP 也是产物：解出来的文件必须与 dist/<target> 完全一致（unzip 顺带校验 CRC）。
+      - name: Verify ZIP integrity
+        env:
+          BUILD_VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          set -euo pipefail
+          WORK="$(mktemp -d)"
+          trap 'rm -rf "$WORK"' EXIT
+          for target in chromium firefox; do
+            PKG="dist/lumina-rss-reader-${target}-v${BUILD_VERSION}.zip"
+            mkdir -p "$WORK/$target"
+            unzip -qq "$PKG" -d "$WORK/$target"
+            diff -r -- "$WORK/$target" "dist/${target}"
+          done
+          echo "### ZIP integrity OK: chromium + firefox" >> "$GITHUB_STEP_SUMMARY"
 
       - uses: actions/upload-artifact@v7
         with:
@@ -69,7 +108,9 @@ jobs:
             gh release upload "$TAG" dist/lumina-rss-reader-*-v"${VER}".zip --clobber
             gh release edit "$TAG" --notes-file "$NOTES"
           else
+            # --target：tag 必须打在这次构建的提交上，而不是创建时的默认分支 HEAD。
             gh release create "$TAG" dist/lumina-rss-reader-*-v"${VER}".zip \
+              --target "$GITHUB_SHA" \
               --title "流光 RSS 阅读器 $TAG · Lumina RSS Reader" \
               --notes-file "$NOTES"
           fi
