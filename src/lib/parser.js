@@ -31,12 +31,41 @@ const NAMED_ENTITIES = {
   euro: '€',
   pound: '£',
   yen: '¥',
+  // Latin-1 letters. A feed that writes `Caf&eacute;` and gets the literal text
+  // "Caf&eacute;" on screen looks broken, and this is the most common non-ASCII entity in
+  // practice. The numeric form (`&#233;`) already worked; only the named spelling was missing.
+  aacute: 'á', agrave: 'à', acirc: 'â', atilde: 'ã', auml: 'ä', aring: 'å', aelig: 'æ',
+  ccedil: 'ç', eacute: 'é', egrave: 'è', ecirc: 'ê', euml: 'ë',
+  iacute: 'í', igrave: 'ì', icirc: 'î', iuml: 'ï',
+  ntilde: 'ñ', oacute: 'ó', ograve: 'ò', ocirc: 'ô', otilde: 'õ', ouml: 'ö', oslash: 'ø',
+  uacute: 'ú', ugrave: 'ù', ucirc: 'û', uuml: 'ü', yacute: 'ý', yuml: 'ÿ', szlig: 'ß',
+  Aacute: 'Á', Agrave: 'À', Acirc: 'Â', Atilde: 'Ã', Auml: 'Ä', Aring: 'Å', AElig: 'Æ',
+  Ccedil: 'Ç', Eacute: 'É', Egrave: 'È', Ecirc: 'Ê', Euml: 'Ë',
+  Iacute: 'Í', Igrave: 'Ì', Icirc: 'Î', Iuml: 'Ï',
+  Ntilde: 'Ñ', Oacute: 'Ó', Ograve: 'Ò', Ocirc: 'Ô', Otilde: 'Õ', Ouml: 'Ö', Oslash: 'Ø',
+  Uacute: 'Ú', Ugrave: 'Ù', Ucirc: 'Û', Uuml: 'Ü', Yacute: 'Ý',
+  // Typography and maths.
+  sect: '§', para: '¶', deg: '°', plusmn: '±', frac12: '½', frac14: '¼', frac34: '¾',
+  sup2: '²', sup3: '³', micro: 'µ', iexcl: '¡', iquest: '¿', cent: '¢', curren: '¤',
+  shy: '\u00AD', ensp: ' ', emsp: ' ', thinsp: ' ', zwnj: '\u200C', zwj: '\u200D',
+  dagger: '†', Dagger: '‡', permil: '‰', prime: '′', Prime: '″', lsaquo: '‹', rsaquo: '›',
+  infin: '∞', ne: '≠', le: '≤', ge: '≥', asymp: '≈', minus: '−', radic: '√', sum: '∑',
+  prod: '∏', part: '∂', int: '∫', isin: '∈', notin: '∉', cap: '∩', cup: '∪',
+  alpha: 'α', beta: 'β', gamma: 'γ', delta: 'δ', epsilon: 'ε', zeta: 'ζ', eta: 'η',
+  theta: 'θ', iota: 'ι', kappa: 'κ', lambda: 'λ', mu: 'μ', nu: 'ν', xi: 'ξ', pi: 'π',
+  rho: 'ρ', sigma: 'σ', tau: 'τ', upsilon: 'υ', phi: 'φ', chi: 'χ', psi: 'ψ', omega: 'ω',
+  Alpha: 'Α', Beta: 'Β', Gamma: 'Γ', Delta: 'Δ', Theta: 'Θ', Lambda: 'Λ', Pi: 'Π',
+  Sigma: 'Σ', Phi: 'Φ', Psi: 'Ψ', Omega: 'Ω',
+  larr: '←', uarr: '↑', rarr: '→', darr: '↓', harr: '↔', rArr: '⇒', hArr: '⇔',
+  loz: '◊', spades: '♠', clubs: '♣', hearts: '♥', diams: '♦',
+  check: '✓', cross: '✗', star: '☆', starf: '★',
 };
 
 const TAG_REGEX_CACHE = new Map();
-const ENTITY_RE = /&(#x[0-9a-fA-F]+|#\d+|[a-zA-Z]+);/g;
+// Entity names may carry digits (`&frac12;`, `&sup2;`), so the name branch is `[a-zA-Z][a-zA-Z0-9]*`
+// rather than letters only — the old class silently left those spellings on screen.
+const ENTITY_RE = /&(#x[0-9a-fA-F]+|#\d+|[a-zA-Z][a-zA-Z0-9]*);/g;
 const ATTR_RE = /([a-zA-Z0-9_:-]+)\s*=\s*(?:"([^"]*)"|'([^']*)')/g;
-const CDATA_OR_COMMENT_RE = /<!\[CDATA\[[\s\S]*?\]\]>|<!--[\s\S]*?-->/g;
 const CDATA_SPLIT_RE = /(<!\[CDATA\[[\s\S]*?\]\]>)/g;
 const FEED_MIME_TYPES = new Set([
   'application/rss+xml',
@@ -103,6 +132,13 @@ export function decodeXmlEntities(str) {
   });
 }
 
+/**
+ * Escape a plain-text value for HTML.
+ *
+ * Only the three characters that can change the parse are escaped. The quotes are left alone on
+ * purpose: this output goes into an element's *content*, never into an attribute, so escaping
+ * them would only make `"quoted"` show as `&quot;quoted&quot;` on screen.
+ */
 function escapePlainText(str) {
   return String(str || '')
     .replace(/&/g, '&amp;')
@@ -128,11 +164,45 @@ function stripCdata(raw) {
     .trim();
 }
 
+/**
+ * Comment stripping, as a cursor scan rather than a lazy-star regex.
+ *
+ * `/<!--[\s\S]*?-->/` restarts at every unterminated marker and scans to the end of the
+ * document each time, so a document full of `<!--` is quadratic: 64 KB took 132 ms and the
+ * 5 MB feed ceiling extrapolates to minutes of blocked worker (the browser then kills it
+ * mid-run). `indexOf` from an advancing position never re-reads a byte. CDATA sections are
+ * skipped as units so a `<!--` inside one stays content, not a comment — which is what the
+ * old combined regex was there for.
+ */
 export function stripXmlComments(xml) {
   if (!xml || !xml.includes('<!--')) return xml || '';
-  return xml.replace(CDATA_OR_COMMENT_RE, (m) =>
-    m.startsWith('<![CDATA[') ? m : ''
-  );
+  const parts = [];
+  let i = 0;
+  for (;;) {
+    const comment = xml.indexOf('<!--', i);
+    if (comment === -1) {
+      parts.push(xml.slice(i));
+      return parts.join('');
+    }
+    // A `<!--` that sits inside a CDATA section belongs to that section's text.
+    const cdata = xml.indexOf('<![CDATA[', i);
+    if (cdata !== -1 && cdata < comment) {
+      const cdataEnd = xml.indexOf(']]>', cdata + 9);
+      if (cdataEnd === -1) {
+        parts.push(xml.slice(i));
+        return parts.join('');
+      }
+      parts.push(xml.slice(i, cdataEnd + 3));
+      i = cdataEnd + 3;
+      continue;
+    }
+    parts.push(xml.slice(i, comment));
+    const end = xml.indexOf('-->', comment + 4);
+    // An unterminated comment swallows the rest: the document is malformed there, and keeping
+    // the raw marker would make the tag scanner read the tail as a declaration.
+    if (end === -1) return parts.join('');
+    i = end + 3;
+  }
 }
 
 export function parseAttributes(attrStr) {
@@ -288,6 +358,13 @@ function makeFallbackKeyer() {
  * `idBase` is the feed's *identity* (stored on the feed record), not its current download
  * URL: a feed that starts redirecting must not re-key every article and duplicate the
  * whole list. `fallbackKey` is only consulted for items without a guid or a link.
+ *
+ * `link` must be the link *as the item declared it*, not the resolved absolute form: a
+ * relative `/p/1` resolves against the channel's `<link>`, so keying on the resolved value
+ * re-keyed every article the moment the site moved from `http` to `https` or added `www` —
+ * the exact failure `idBase` exists to prevent, one level down. Absolute links are already
+ * independent of the channel, and using them keeps ids identical to what earlier versions
+ * stored for the feeds that dominate in practice.
  */
 function buildItemId(idBase, guid, link, fallbackKey) {
   const stable = asText(guid || link).trim();
@@ -301,7 +378,16 @@ function buildItemId(idBase, guid, link, fallbackKey) {
   return `art_${(hash >>> 0).toString(36)}`;
 }
 
-const CDATA_SECTION_RE = /<!\[CDATA\[[\s\S]*?\]\]>/g;
+/**
+ * The value an item id should be keyed on: the declared link when it is relative (see
+ * `buildItemId`), the resolved one otherwise.
+ */
+function idLinkFor(rawLink, resolvedLink) {
+  const raw = asText(rawLink).trim();
+  if (!raw) return resolvedLink;
+  return /^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(raw) ? resolvedLink : raw;
+}
+
 // Placeholder wrapper for a masked CDATA section: control characters cannot occur in the
 // markup we scan, so a placeholder can never be confused with feed text.
 const CDATA_PLACEHOLDER_RE = /\u0000(\d+)\u0000/g;
@@ -312,22 +398,48 @@ const CDATA_PLACEHOLDER_RE = /\u0000(\d+)\u0000/g;
  *
  * A post about XML legitimately contains `</item>` inside its CDATA body; the boundary regex
  * stopped there, so the block was truncated and the article arrived with no content at all.
- * Masking keeps the scan blind to markup that lives inside CDATA, and the blocks that are
- * actually extracted are restored before their tags are read.
+ * Masking keeps the scan blind to markup that lives inside CDATA.
+ *
+ * **The caller must keep the masked text masked while it reads tags, and restore only the
+ * values it keeps.** Restoring a whole header or item block and *then* running `extractTags`
+ * over it let markup inside a channel `<description>` or an entry `<summary>` be parsed as
+ * real elements: a CDATA `<link>`/`<title>` there hijacked the feed title and re-pointed every
+ * relative item link (and therefore every item id) at an attacker's host. `restore()` exists
+ * for field values, not for regions.
  *
  * @param {string} xml
  * @returns {{masked: string, restore: (text: string) => string}}
  */
 function maskCdata(xml) {
+  // A section is stored as its *content*, without the `<![CDATA[` / `]]>` markers: a restored
+  // value is what the author wrote inside the section, verbatim (CDATA is not entity-decoded),
+  // and `stripCdata` already reports it that way.
   const sections = [];
-  const masked = xml.replace(CDATA_SECTION_RE, (match) => {
-    sections.push(match);
-    return `\u0000${sections.length - 1}\u0000`;
-  });
+  const parts = [];
+  let i = 0;
+  for (;;) {
+    const start = xml.indexOf('<![CDATA[', i);
+    if (start === -1) {
+      parts.push(xml.slice(i));
+      break;
+    }
+    const end = xml.indexOf(']]>', start + 9);
+    parts.push(xml.slice(i, start));
+    if (end === -1) {
+      // Unterminated: the section never closes, so the tail is its content. Masking it keeps
+      // the tail from being read as markup — the same reason the terminated case is masked.
+      sections.push(xml.slice(start + 9));
+      parts.push(`\u0000${sections.length - 1}\u0000`);
+      break;
+    }
+    sections.push(xml.slice(start + 9, end));
+    parts.push(`\u0000${sections.length - 1}\u0000`);
+    i = end + 3;
+  }
   const restore = (text) => (text.includes('\u0000')
     ? text.replace(CDATA_PLACEHOLDER_RE, (whole, index) => sections[Number(index)] ?? whole)
     : text);
-  return { masked, restore };
+  return { masked: parts.join(''), restore };
 }
 
 /**
@@ -361,7 +473,15 @@ export function discoverFeedsFromHtml(html, baseUrl) {
 }
 
 function parseJsonFeed(text, feedUrl, maxItems, idBase) {
-  const data = JSON.parse(text);
+  // Wrapped: a truncated download used to escape as a raw `SyntaxError`, which the UI then
+  // showed verbatim in English ("Unexpected end of JSON input") because `describeFeedError`
+  // only knows the parser's own messages.
+  let data;
+  try {
+    data = JSON.parse(text);
+  } catch (_) {
+    throw new Error('Invalid JSON Feed');
+  }
   if (
     !data
     || typeof data !== 'object'
@@ -411,59 +531,101 @@ function parseJsonFeed(text, feedUrl, maxItems, idBase) {
   };
 }
 
-function formatAtomContent(tag) {
+/**
+ * Render an Atom `<content>`/`<summary>` tag as the HTML the reader stores.
+ *
+ * RFC 4287 §4.1.3.3 makes the *default* content type `text`, so an untyped `<content>` is
+ * text and has to be escaped. It used to fall through to the raw branch, so a post that wrote
+ * `&lt;script&gt;` in its content arrived as a real `<script>` tag — safe only because a
+ * second sanitiser pass happened to catch it, and wrong on screen either way (`&lt;b&gt;`
+ * rendered as bold instead of a literal `<b>`).
+ *
+ * The three spellings have to stay apart: `text` is entity-decoded and escaped back (so it shows
+ * as text), `html` is entity-decoded and used as markup (XML escaping is how HTML gets into an
+ * Atom document), and `xhtml` is raw inline markup that was never entity-encoded.
+ *
+ * @param {object|null} tag extracted tag with `attrs`, `inner`, `text`
+ * @param {(text: string) => string} restore un-masks CDATA placeholders
+ */
+function formatAtomContent(tag, restore = (text) => text) {
   if (!tag) return '';
-  const type = (tag.attrs.type || '').toLowerCase();
-  if (type === 'text') {
-    return `<p>${escapePlainText(tag.text.trim())}</p>`;
-  }
+  const type = (tag.attrs.type || '').toLowerCase().split(';')[0].trim();
   if (type === 'xhtml') {
-    return tag.inner.trim();
+    return restore(tag.inner).trim();
   }
-  return tag.text.trim();
+  const text = restore(tag.text).trim();
+  // `html`, `text/html` and the XHTML media type carry markup; `tag.text` is already
+  // entity-decoded, which is exactly the HTML the author meant.
+  if (type === 'html' || type === 'text/html' || type === 'application/xhtml+xml') return text;
+  // `text` is the spec default, and `text/plain` (and any other text/*) is text by definition.
+  return `<p>${escapePlainText(text)}</p>`;
+}
+
+/**
+ * Pick the link that points at the *article*.
+ *
+ * `rel` is a space-separated token list and is case-insensitive in Atom, so `rel="Alternate"`
+ * is the alternate link and `rel="alternate self"` contains it. Falling back to `links[0]`
+ * blindly used to hand back the feed's own `<link rel="self">` — every entry then linked to
+ * the feed URL — so the fallback skips the relations that are known not to be the article.
+ */
+function pickAlternateLink(links) {
+  if (!Array.isArray(links) || links.length === 0) return null;
+  const NON_ARTICLE_RELS = new Set(['self', 'enclosure', 'replies', 'edit', 'edit-media', 'hub']);
+  const relsOf = (link) => String(link?.attrs?.rel || '').toLowerCase().split(/\s+/).filter(Boolean);
+  const isAlternate = (link) => {
+    const rels = relsOf(link);
+    return rels.length === 0 || rels.includes('alternate');
+  };
+  const alternate = links.find(isAlternate);
+  if (alternate) return alternate;
+  return links.find((link) => !relsOf(link).some((rel) => NON_ARTICLE_RELS.has(rel))) || null;
 }
 
 function parseAtom(xml, feedUrl, maxItems, idBase) {
   const { masked, restore } = maskCdata(stripXmlComments(xml));
   const firstEntryIdx = masked.search(/<entry\b/i);
-  const headerXml = restore(firstEntryIdx >= 0 ? masked.slice(0, firstEntryIdx) : masked);
-  const feedTitle = clampText(firstTagText(headerXml, ['title']) || feedUrl, MAX_TITLE_CHARS);
-  const description = firstTagText(headerXml, ['subtitle', 'tagline']);
+  // Kept *masked* while tags are read: a `<link>`/`<title>` inside a CDATA subtitle is text,
+  // and restoring the region first made it overwrite the feed's own fields (see `maskCdata`).
+  const headerXml = firstEntryIdx >= 0 ? masked.slice(0, firstEntryIdx) : masked;
+  const feedTitle = clampText(restore(firstTagText(headerXml, ['title'])) || feedUrl, MAX_TITLE_CHARS);
+  const description = restore(firstTagText(headerXml, ['subtitle', 'tagline']));
 
-  const feedLinks = extractTags(headerXml, 'link');
-  const altLink = feedLinks.find((l) => !l.attrs.rel || l.attrs.rel === 'alternate') || feedLinks[0];
-  const siteUrl = resolveUrl(altLink?.attrs?.href || '', feedUrl);
-  const icon = resolveUrl(firstTagText(headerXml, ['icon', 'logo']), siteUrl || feedUrl);
+  const altLink = pickAlternateLink(extractTags(headerXml, 'link'));
+  const siteUrl = resolveUrl(restore(altLink?.attrs?.href || ''), feedUrl);
+  const icon = resolveUrl(restore(firstTagText(headerXml, ['icon', 'logo'])), siteUrl || feedUrl);
 
   const entryRe = /<entry\b[^>]*>([\s\S]*?)<\/entry>/gi;
   const items = [];
   const fallbackKey = makeFallbackKeyer();
   let m;
   while (items.length < maxItems && (m = entryRe.exec(masked)) !== null) {
-    const block = restore(m[1]);
-    const title = clampText(firstTagText(block, ['title']) || 'Untitled', MAX_TITLE_CHARS);
-    const guid = firstTagText(block, ['id']);
+    // Same rule as the header: read tags from the masked block, restore only the values.
+    const block = m[1];
+    const title = clampText(restore(firstTagText(block, ['title'])) || 'Untitled', MAX_TITLE_CHARS);
+    const guid = restore(firstTagText(block, ['id']));
     const links = extractTags(block, 'link');
-    const chosenLink = links.find((l) => !l.attrs.rel || l.attrs.rel === 'alternate') || links[0];
-    const link = resolveUrl(chosenLink?.attrs?.href || chosenLink?.text || '', siteUrl || feedUrl);
+    const chosenLink = pickAlternateLink(links);
+    const rawLink = restore(chosenLink?.attrs?.href || chosenLink?.text || '');
+    const link = resolveUrl(rawLink, siteUrl || feedUrl);
 
     const contentTag = firstTag(block, ['content', 'summary', 'media:description']);
     const summaryTag = firstTag(block, ['summary', 'media:description']);
-    const content = formatAtomContent(contentTag);
-    const summary = summaryTag?.text.trim() || '';
+    const content = formatAtomContent(contentTag, restore);
+    const summary = restore(summaryTag?.text || '').trim();
     const authorBlock = extractTags(block, 'author')[0]?.inner || '';
     const author = clampText(
-      firstTagText(authorBlock, ['name']) || firstTagText(block, ['dc:creator', 'author']),
+      restore(firstTagText(authorBlock, ['name'])) || restore(firstTagText(block, ['dc:creator', 'author'])),
       MAX_AUTHOR_CHARS
     );
-    const dateInfo = parseDateInfo(firstTagText(block, ['published', 'updated', 'dc:date']));
+    const dateInfo = parseDateInfo(restore(firstTagText(block, ['published', 'updated', 'dc:date'])));
     const publishedAt = dateInfo.ms;
 
     items.push({
       id: buildItemId(
         idBase || feedUrl,
         guid,
-        link,
+        idLinkFor(rawLink, link),
         fallbackKey(title, publishedAt, dateInfo.dated)
       ),
       title,
@@ -481,36 +643,42 @@ function parseAtom(xml, feedUrl, maxItems, idBase) {
 function parseRss(xml, feedUrl, maxItems, idBase) {
   const { masked, restore } = maskCdata(stripXmlComments(xml));
   const firstItemIdx = masked.search(/<item\b/i);
-  const headerXml = restore(firstItemIdx >= 0 ? masked.slice(0, firstItemIdx) : masked);
-  const feedTitle = clampText(firstTagText(headerXml, ['title']) || feedUrl, MAX_TITLE_CHARS);
-  const siteUrl = resolveUrl(firstTagText(headerXml, ['link']), feedUrl);
-  const description = firstTagText(headerXml, ['description']);
+  // Masked, not restored: markup inside a CDATA `<description>` is text, and restoring the
+  // region before reading tags let it hijack `<title>`/`<link>` (see `maskCdata`).
+  const headerXml = firstItemIdx >= 0 ? masked.slice(0, firstItemIdx) : masked;
+  const feedTitle = clampText(restore(firstTagText(headerXml, ['title'])) || feedUrl, MAX_TITLE_CHARS);
+  const siteUrl = resolveUrl(restore(firstTagText(headerXml, ['link'])), feedUrl);
+  const description = restore(firstTagText(headerXml, ['description']));
 
   const imageBlock = extractTags(headerXml, 'image')[0]?.inner || '';
-  const icon = resolveUrl(firstTagText(imageBlock, ['url']), siteUrl || feedUrl);
+  const icon = resolveUrl(restore(firstTagText(imageBlock, ['url'])), siteUrl || feedUrl);
 
   const itemRe = /<item\b[^>]*>([\s\S]*?)<\/item>/gi;
   const items = [];
   const fallbackKey = makeFallbackKeyer();
   let m;
   while (items.length < maxItems && (m = itemRe.exec(masked)) !== null) {
-    const block = restore(m[1]);
-    const title = clampText(firstTagText(block, ['title']) || 'Untitled', MAX_TITLE_CHARS);
-    const guid = firstTagText(block, ['guid']);
-    const rawLink = firstTagText(block, ['link']) || (/^https?:\/\//i.test(guid) ? guid : '');
+    // Read tags from the masked block, restore only the values that are kept.
+    const block = m[1];
+    const title = clampText(restore(firstTagText(block, ['title'])) || 'Untitled', MAX_TITLE_CHARS);
+    const guid = restore(firstTagText(block, ['guid']));
+    const rawLink = restore(firstTagText(block, ['link'])) || (/^https?:\/\//i.test(guid) ? guid : '');
     const link = resolveUrl(rawLink, siteUrl || feedUrl);
-    const encoded = firstTagText(block, ['content:encoded']);
-    const desc = firstTagText(block, ['description', 'summary', 'itunes:summary', 'media:description']);
+    const encoded = restore(firstTagText(block, ['content:encoded']));
+    const desc = restore(firstTagText(block, ['description', 'summary', 'itunes:summary', 'media:description']));
     const content = encoded || desc;
-    const author = clampText(firstTagText(block, ['dc:creator', 'author', 'itunes:author']), MAX_AUTHOR_CHARS);
-    const dateInfo = parseDateInfo(firstTagText(block, ['pubDate', 'dc:date', 'published', 'updated']));
+    const author = clampText(
+      restore(firstTagText(block, ['dc:creator', 'author', 'itunes:author'])),
+      MAX_AUTHOR_CHARS
+    );
+    const dateInfo = parseDateInfo(restore(firstTagText(block, ['pubDate', 'dc:date', 'published', 'updated'])));
     const publishedAt = dateInfo.ms;
 
     items.push({
       id: buildItemId(
         idBase || feedUrl,
         guid,
-        link,
+        idLinkFor(rawLink, link),
         fallbackKey(title, publishedAt, dateInfo.dated)
       ),
       title,
@@ -526,16 +694,6 @@ function parseRss(xml, feedUrl, maxItems, idBase) {
 }
 
 /**
- * Parse any supported feed.
- *
- * @param {string} rawText response body
- * @param {string} [feedUrl] base URL used to resolve relative item links
- * @param {number} [maxItems] hard cap on materialised items
- * @param {string} [idBase] stable identity used for item ids; defaults to `feedUrl`.
- *   Pass the feed's stored id base here so a URL change (redirect, http -> https) does
- *   not re-key every article and re-add the whole list as new.
- */
-/**
  * Which parser handles this document?
  *
  * The document's *root element* decides. A whole-string search for `<feed` used to misread an
@@ -547,27 +705,62 @@ function detectFeedFormat(xml) {
   // first so a commented-out `<rss>` cannot win.
   const head = xml.slice(0, 8192).replace(/<!--[\s\S]*?-->/g, '');
   const root = head.match(/<([a-zA-Z_][\w:.-]*)[\s/>]/);
-  if (!root) return '';
-  const name = root[1].toLowerCase();
-  if (name === 'feed') return 'atom';
+  if (!root) return { format: '', prefix: '' };
+  // Compare the *local* name: a namespace prefix is a serialisation detail, not a format
+  // signal, and `<atom:feed xmlns:atom="…Atom">` is a perfectly ordinary Atom document. RSS
+  // 1.0's `rdf:RDF` root was already special-cased; this generalises it.
+  const parts = root[1].toLowerCase().split(':');
+  const name = parts[parts.length - 1];
+  const prefix = parts.length > 1 ? parts[0] : '';
+  if (name === 'feed') return { format: 'atom', prefix };
   // RSS 1.0 spells its root `rdf:RDF`; the channel/item elements inside it are unprefixed.
-  if (name === 'rss' || name === 'rdf:rdf' || name === 'channel') return 'rss';
-  return '';
+  if (name === 'rss' || name === 'rdf' || name === 'channel') return { format: 'rss', prefix: '' };
+  return { format: '', prefix: '' };
 }
 
+/**
+ * Drop one namespace prefix from every tag in the document.
+ *
+ * Only used for Atom, where the *whole* document is in one namespace: `<atom:feed>` carries
+ * `<atom:entry>`, `<atom:title>` and so on, and the tag readers look for unprefixed names. RSS
+ * 1.0 does not need this — its channel and item elements are already unprefixed, and its `dc:`
+ * prefixes are separate namespaces that must keep their prefixes to stay distinct from the
+ * unprefixed equivalents.
+ */
+function stripNamespacePrefix(xml, prefix) {
+  if (!prefix) return xml;
+  const open = new RegExp(`<(/?)${prefix}:`, 'gi');
+  return xml.replace(open, '<$1');
+}
+
+/**
+ * Parse any supported feed.
+ *
+ * @param {string} rawText response body
+ * @param {string} [feedUrl] base URL used to resolve relative item links
+ * @param {number} [maxItems] cap on materialised items; never above `MAX_ITEMS_PER_FEED`
+ * @param {string} [idBase] stable identity used for item ids; defaults to `feedUrl`.
+ *   Pass the feed's stored id base here so a URL change (redirect, http -> https) does
+ *   not re-key every article and re-add the whole list as new.
+ */
 export function parseFeed(rawText, feedUrl = '', maxItems = MAX_ITEMS_PER_FEED, idBase = '') {
   if (!rawText || typeof rawText !== 'string') {
     throw new Error('Empty feed content');
   }
+  // `MAX_ITEMS_PER_FEED` is documented as a hard ceiling, so a caller asking for more gets the
+  // ceiling rather than more: it exists to bound the worker's memory, and a caller-supplied
+  // number must not be able to lift it.
   const limit = Number.isFinite(maxItems) && maxItems > 0
-    ? Math.floor(maxItems)
+    ? Math.min(Math.floor(maxItems), MAX_ITEMS_PER_FEED)
     : MAX_ITEMS_PER_FEED;
   const trimmed = rawText.replace(/^\uFEFF/, '').trim();
   if (trimmed.startsWith('{')) {
     return parseJsonFeed(trimmed, feedUrl, limit, idBase);
   }
-  const format = detectFeedFormat(trimmed);
-  if (format === 'atom') return parseAtom(trimmed, feedUrl, limit, idBase);
+  const { format, prefix } = detectFeedFormat(trimmed);
+  if (format === 'atom') {
+    return parseAtom(stripNamespacePrefix(trimmed, prefix), feedUrl, limit, idBase);
+  }
   if (format === 'rss') return parseRss(trimmed, feedUrl, limit, idBase);
   throw new Error('Unsupported feed format (expected RSS, Atom, or JSON Feed)');
 }

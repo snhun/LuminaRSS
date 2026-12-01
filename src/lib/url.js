@@ -42,9 +42,23 @@ export function normalizeFeedInputUrl(raw) {
   if (!trimmed) return '';
   const prefixed = trimmed.match(/^(?:feed|itpc|pcast):(.*)$/i);
   if (!prefixed) return normalizeFeedUrl(trimmed);
-  const rest = prefixed[1].replace(/^\/{2}/, '');
+  // `feed: https://…` and `feed: //host/rss` are both seen in the wild, so the separator is
+  // whatever run of slashes/whitespace follows the scheme. Trimming it is not cosmetic: leaving
+  // a space produced `https:// legacy.example/rss`, which passes the callers' `^https?://` gate
+  // (a space is not a scheme character) but is not a URL at all, so it was stored as a
+  // subscription that could never be fetched and never reported why.
+  const rest = prefixed[1].replace(/^[\s/]+/, '').trim();
   if (!rest) return '';
-  return normalizeFeedUrl(/^https?:\/\//i.test(rest) ? rest : `https://${rest}`);
+  const candidate = /^https?:\/\//i.test(rest) ? rest : `https://${rest}`;
+  try {
+    const parsed = new URL(candidate);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return '';
+    // A URL parser happily accepts `https://` + a host with spaces in it; the fetch never can.
+    if (/\s/.test(parsed.hostname) || !parsed.hostname) return '';
+    return normalizeFeedUrl(candidate);
+  } catch (_) {
+    return '';
+  }
 }
 
 /**
@@ -60,13 +74,26 @@ export function normalizeFeedInputUrl(raw) {
  * This is the single rule every duplicate check uses (`importFeedList`, `addFeed`,
  * `isSameFeedUrl`, the OPML parser), so they cannot drift apart again.
  *
+ * Only the **host** is lower-cased. A URL's path and query are case-sensitive (RFC 3986 §6.2.2.1
+ * — the scheme and host are case-insensitive, nothing else is), so folding them made
+ * `?id=AbC` and `?id=abc`, or `/RSS` and `/rss`, collapse into one subscription and silently
+ * dropped one of two genuinely different feeds on import.
+ *
  * @param {string} raw
- * @returns {string} lower-cased address without a trailing slash; '' when there is nothing
+ * @returns {string} address without a trailing slash, host lower-cased; '' when there is nothing
  */
 export function feedDedupeKey(raw) {
   const normalized = normalizeFeedUrl(raw);
   if (!normalized) return '';
+  let key = normalized;
+  try {
+    const parsed = new URL(normalized);
+    key = `${parsed.protocol}//${parsed.host}${parsed.pathname}${parsed.search}`;
+  } catch (_) {
+    // Not a URL the parser understands: fall back to the whole string, which is what the
+    // caller will store anyway.
+  }
   // Only strip the slash after a path: `https://example.com/` is the site root, and turning it
   // into `https://example.com` is the same address to every server, so one rule covers both.
-  return normalized.replace(/\/+$/, '').toLowerCase();
+  return key.replace(/\/+$/, '');
 }
