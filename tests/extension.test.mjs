@@ -1214,6 +1214,26 @@ assert.match(workflowYml, /run:\s*npm test\b/, 'the workflow must run the test s
 // Publishing runs in its own job so the write token cannot leak into the build steps.
 assert.match(workflowYml, /^  publish:/m, 'publishing is a separate job');
 assert.match(workflowYml, /needs:\s*build/, 'the publish job must depend on the build');
+
+// Job ids must be ASCII: GitHub only allows letters, digits, `-` and `_`, starting with a letter
+// or `_`. Renaming a job to a Chinese id to make the UI prettier makes the whole workflow fail to
+// parse on the runner — the display name belongs in `name:` instead, which is where the Chinese
+// labels live now. This test is the guard against "translation" creeping back into the ids.
+const JOB_ID_RE = /^[A-Za-z_][A-Za-z0-9_-]*$/;
+const jobsBlock = workflowYml.slice(workflowYml.search(/^jobs:\s*$/m));
+const jobIds = [...jobsBlock.matchAll(/^ {2}([^\s#:][^:#]*):\s*$/gm)].map((m) => m[1].trim());
+assert.ok(jobIds.length >= 2, 'the workflow declares at least a build and a publish job');
+for (const id of jobIds) {
+  assert.match(id, JOB_ID_RE, `job id "${id}" must be ASCII letters/digits/-/_ (GitHub rejects anything else)`);
+}
+// Every `needs.<id>` reference must name a job that exists, or the workflow fails at parse time
+// on the runner instead of here.
+for (const ref of workflowYml.matchAll(/needs\.([^\s.}]+)/g)) {
+  assert.ok(jobIds.includes(ref[1]), `needs.${ref[1]} names a job that does not exist`);
+}
+// …and the Chinese labels are present as display names, not lost in the translation.
+assert.match(workflowYml, /^name:\s*\S+$/m, 'the workflow carries a display name');
+assert.match(jobsBlock, /^ {4}name:\s*\S+$/m, 'jobs carry a display name');
 // A third-party tool pulled with `@latest` could flip a re-run from green to red and runs
 // arbitrary just-published code, so the version is pinned.
 const webExtRef = workflowYml.match(/npx[^\n]*web-ext@([^\s]+)/);
