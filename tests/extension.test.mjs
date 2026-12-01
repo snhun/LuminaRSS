@@ -1334,6 +1334,27 @@ assert.match(
   'the build is stamped with the entered version'
 );
 assert.match(workflowYml, /GITHUB_STEP_SUMMARY/, 'a manual run shows the version it built');
+
+// 33. Every function used inside `${{ }}` must be one GitHub Actions actually implements.
+//
+// `replace(inputs.version, 'v', '')` was added to the concurrency key to normalise the `v`
+// prefix. GitHub's expression language has no `replace()` — the built-ins are contains,
+// startsWith, endsWith, format, join, toJSON, fromJSON, hashFiles and case — so the whole
+// workflow became invalid: "Unrecognized function: 'replace'", and the Run workflow button was
+// gone. Nothing here would have caught it: the YAML parses fine, and this suite never evaluated
+// an expression.
+const ACTIONS_FUNCTIONS = new Set([
+  'contains', 'startswith', 'endswith', 'format', 'join', 'tojson', 'fromjson',
+  'hashfiles', 'case', 'success', 'always', 'cancelled', 'failure',
+]);
+for (const expr of workflowYml.matchAll(/\$\{\{([\s\S]*?)\}\}/g)) {
+  for (const call of expr[1].matchAll(/([A-Za-z_][A-Za-z0-9_]*)\s*\(/g)) {
+    assert.ok(
+      ACTIONS_FUNCTIONS.has(call[1].toLowerCase()),
+      `${expr[0]} calls ${call[1]}(), which GitHub Actions does not implement`
+    );
+  }
+}
 assert.match(workflowYml, /^ {6}publish_release:\s*$/m, 'publishing stays an explicit checkbox');
 assert.match(
   workflowYml,

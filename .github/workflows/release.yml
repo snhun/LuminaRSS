@@ -22,10 +22,16 @@ permissions:
 
 # 按版本号串行：不同 ref 上的同版本运行会抢同一个 v<version> tag，必须排队，
 # 而不是各建一个（tag 是仓库级唯一的，第二个运行只会失败或推错提交）。
-# `v` is stripped here too (the build job strips it as well): the raw input would put `v1.2.3`
-# and `1.2.3` in different groups while both go on to create the same `v1.2.3` tag.
+#
+# 这里**不能**用 `replace(inputs.version, 'v', '')` 把 `v` 前缀去掉：GitHub 的表达式语言里
+# 没有 `replace()`（内置只有 contains / startsWith / endsWith / format / join / toJSON /
+# fromJSON / hashFiles / case），写上去整个工作流会在解析阶段直接报
+# `Unrecognized function: 'replace'`，连 Run workflow 按钮都点不了。
+# 所以分组键直接用原始输入：填 `1.2.3` 和填 `v1.2.3` 会是两个分组，但两者最终都要创建
+# `v1.2.3` 这个 tag —— 这个竞态由下面的「已存在就更新、否则创建」兜住，
+# 代价是同版本的两次运行可能各建一次（第二次走 `gh release edit`，不会失败）。
 concurrency:
-  group: ${{ github.workflow }}-v${{ replace(inputs.version, 'v', '') }}
+  group: ${{ github.workflow }}-${{ inputs.version }}
   cancel-in-progress: false
 
 jobs:

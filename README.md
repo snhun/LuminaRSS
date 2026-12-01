@@ -186,8 +186,13 @@ node scripts/build.mjs            # 产出 dist/ 下的 Chromium 与 Firefox 包
   **改代码时不要提升它**，需要指定本地构建版本时用 `--version <版本>`。
   工作流、任务与步骤的显示名都是中文（`构建发布` / `构建` / `发布` / `校验版本号` / `打包` /
    `校验清单` / `校验压缩包`），在 Actions 页面上直接可读。**job id 仍是 ASCII**（`build` / `publish`）：
-   GitHub 规定 job id 只能以字母或 `_` 开头、只含字母数字与 `-` `_`，改成中文会让整个工作流在解析阶段
+  GitHub 规定 job id 只能以字母或 `_` 开头、只含字母数字与 `-` `_`，改成中文会让整个工作流在解析阶段
   就失败；中文名放在 `name:` 字段。`npm test` 会断言这一点，防止"顺手翻译"把 id 改坏。
+  **`${{ }}` 里只能用 GitHub 真正实现的函数**（`contains` / `startsWith` / `endsWith` / `format` /
+  `join` / `toJSON` / `fromJSON` / `hashFiles` / `case` 与状态函数）。表达式语言**没有** `replace()`：
+  曾经为了归一化 `v` 前缀写了一次，整个工作流立刻变成 `Unrecognized function: 'replace'`，
+  连 *Run workflow* 按钮都消失——而 YAML 本身解析正常，本地测试当时一条也拦不住。
+  现在 `npm test` 会扫出每个 `${{ }}` 里调用的函数名并与白名单比对。
 - Release 正文**固定**取自 [`RELEASE_NOTES.md`](RELEASE_NOTES.md) 的中文简介（简介 / 主要功能 / 安装 / 附件 / 使用提示），
   不随版本变化，只有附件名里的 `<版本>` 会被替换。
 
