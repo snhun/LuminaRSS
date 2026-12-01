@@ -147,6 +147,7 @@ export const MESSAGES = {
     opmlImportTruncated: '已导入 {count} 个订阅源，另有 {skipped} 个超出上限（最多 {max} 个）',
     opmlImportTruncatedNoMax: '已导入 {count} 个订阅源，另有 {skipped} 个超出上限',
     feedLimitReached: '订阅源数量已达上限（{max} 个）',
+    feedLimitReachedStale: '订阅源已达上限（{max} 个），其中 {stale} 个长期加载失败——删掉它们就能继续添加',
     opmlImportError: 'OPML 文件解析失败，请确认文件格式正确',
     opmlImportFailed: '导入订阅失败：{error}',
     opmlFileTooLarge: 'OPML 文件过大（超过 5MB）',
@@ -332,9 +333,6 @@ export const MESSAGES = {
     filterEditingBuiltin: 'Editing built-in rule: {name}',
     filterEditingRule: 'Editing rule: {pattern}',
     ruleEditedTag: 'Edited',
-    ruleProblemUnsafe: '规则含灾难性回溯写法，已按普通关键词匹配',
-    ruleProblemSyntax: '正则语法无效，已按普通关键词匹配',
-    ruleProblemFlags: '不支持的正则标志（v/y），该规则未生效',
     ruleProblemUnsafe: 'This rule could backtrack catastrophically, so it matches as a plain keyword',
     ruleProblemSyntax: 'Invalid regular expression, so it matches as a plain keyword',
     ruleProblemFlags: 'Unsupported regex flags (v/y) — this rule is not applied',
@@ -380,6 +378,7 @@ export const MESSAGES = {
     opmlImportTruncated: 'Imported {count} feed(s); {skipped} skipped (limit {max})',
     opmlImportTruncatedNoMax: 'Imported {count} feed(s); {skipped} skipped over the limit',
     feedLimitReached: 'Feed limit reached ({max} feeds)',
+    feedLimitReachedStale: 'Feed limit reached ({max} feeds), and {stale} of them have been failing for a long time — remove those to add more',
     opmlImportError: 'Failed to parse OPML file. Please check the file format.',
     opmlImportFailed: 'Import failed: {error}',
     opmlFileTooLarge: 'OPML file is too large (>5MB)',
@@ -523,10 +522,42 @@ export function describeFeedError(error) {
   if (/failed to fetch|network ?error|load failed|fetch error|connection failed|no response from background/i.test(raw)) {
     return t('errorNetwork');
   }
+  // The transport errors an MV3 worker eviction produces. These are not feed failures at all —
+  // the message never reached the background — and they used to render verbatim, so a routine
+  // worker restart showed the zh UI "获取订阅源失败：The message port closed before a response
+  // was received." The wording differs per browser and per failure mode, so match the family.
+  if (/message port closed|receiving end does not exist|could not establish connection|extension context invalidated|context invalidated|message channel closed|port closed before/i.test(raw)) {
+    return t('contextInvalidated');
+  }
+  // An aborted fetch (the subscribe path has no AbortError translation, unlike the refresh
+  // path) reports the DOMException's own wording, which differs across engines and versions.
+  if (/^abort/i.test(raw) || /the user aborted a request|signal is aborted|operation was aborted/i.test(raw)) {
+    return t('errorTimeout');
+  }
   if (/unsupported feed format|invalid json feed|empty feed content/i.test(raw)) {
     return t('errorUnsupported');
   }
   return raw;
+}
+
+/**
+ * Render the `FEED_LIMIT` error, which may carry how many slots are held by dead subscriptions
+ * (`FEED_LIMIT:12`). Kept next to the other message helpers so the popup and the reader cannot
+ * drift on the wording, and so the parsing lives in one place instead of three `=== 'FEED_LIMIT'`
+ * comparisons that silently stopped matching once the detail was appended.
+ *
+ * @param {string} error the raw `error` field from the reply
+ * @param {number} max the subscription cap
+ * @returns {string|null} the message, or null when this is not a limit error
+ */
+export function feedLimitMessage(error, max) {
+  const raw = String(error || '');
+  if (!raw.startsWith('FEED_LIMIT')) return null;
+  const stale = Number(raw.split(':')[1]);
+  if (Number.isFinite(stale) && stale > 0) {
+    return t('feedLimitReachedStale', { max, stale });
+  }
+  return t('feedLimitReached', { max });
 }
 
 /**
@@ -638,7 +669,17 @@ function getDateTimeFormatter(locale) {
 export function formatRelativeTime(timestamp) {
   const ms = Number(timestamp);
   if (!Number.isFinite(ms) || ms <= 0) return '';
-  const diffSec = Math.max(0, Math.floor((Date.now() - ms) / 1000));
+  const now = Date.now();
+  // A timestamp meaningfully in the future is not "just now": it is a broken date. `pubDate`
+  // year typos (2062 for 2026) are common, and `Math.max(0, …)` below collapsed *any* future
+  // value to `diffSec = 0`, so such an item was labelled 刚刚 forever while its own tooltip
+  // said 2062. An hour of tolerance covers ordinary clock skew between the feed server and the
+  // reader; past that, show the real date instead of pretending it is current.
+  if (ms - now > 60 * 60 * 1000) {
+    const locale = currentLang === 'zh_CN' ? 'zh-CN' : 'en-US';
+    return getDateFormatter(locale).format(ms);
+  }
+  const diffSec = Math.max(0, Math.floor((now - ms) / 1000));
   if (diffSec < 60) return t('justNow');
   const diffMin = Math.floor(diffSec / 60);
   if (diffMin < 60) return t('minutesAgo', { n: diffMin });

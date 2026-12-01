@@ -123,7 +123,12 @@ export function createIcon(name, className = '') {
   svg.setAttribute('aria-hidden', 'true');
   svg.setAttribute('focusable', 'false');
   svg.setAttribute('class', className ? `ui-icon ${className}` : 'ui-icon');
-  let geometry = ICONS[name];
+  // `Object.hasOwn`, not a plain lookup: `ICONS` is an object literal, so `ICONS['constructor']`
+  // resolves through `Object.prototype` to a function and the geometry loop then throws
+  // "geometry is not iterable". Not reachable from today's call sites (all literals), but the
+  // sanitizer deliberately keeps `data-icon` on feed markup, so a future `hydrateIcons(body)`
+  // would let a crafted article crash the render.
+  let geometry = Object.hasOwn(ICONS, name) ? ICONS[name] : null;
   if (!geometry) {
     geometry = UNKNOWN_ICON;
     svg.setAttribute('data-icon-unknown', String(name));

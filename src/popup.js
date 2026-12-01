@@ -25,6 +25,7 @@ import {
   t,
   applyI18nToDOM,
   describeFeedError,
+  feedLimitMessage,
   refreshSummary,
   languageSwitchLabel,
   formatRelativeTime,
@@ -363,8 +364,9 @@ els.detectedList.addEventListener('click', async (e) => {
   // Every failure path restores the button to its clickable 订阅 state, or the user would be
   // left with a disabled control that never retries.
   paintDetectedButton(btn, false);
-  if (res?.error === 'FEED_LIMIT') {
-    showToast(t('feedLimitReached', { max: MAX_FEEDS }));
+  const limitMessage = feedLimitMessage(res?.error, MAX_FEEDS);
+  if (limitMessage) {
+    showToast(limitMessage);
   } else {
     showToast(t('feedFetchFailed', { error: describeFeedError(res?.error) }));
   }
@@ -479,6 +481,7 @@ els.quickAddForm.addEventListener('submit', async (e) => {
     els.quickAddBtn.disabled = false;
     els.quickAddBtn.textContent = t('subscribe');
   }
+  const limitMessage = feedLimitMessage(res?.error, MAX_FEEDS);
   if (res?.ok) {
     els.quickAddInput.value = '';
     showToast(t('feedAddedSuccess', { title: res.feed?.title || url }));
@@ -487,8 +490,8 @@ els.quickAddForm.addEventListener('submit', async (e) => {
     await reloadState();
   } else if (res?.error === 'ALREADY_EXISTS') {
     showToast(t('feedAlreadyExists'));
-  } else if (res?.error === 'FEED_LIMIT') {
-    showToast(t('feedLimitReached', { max: MAX_FEEDS }));
+  } else if (limitMessage) {
+    showToast(limitMessage);
   } else {
     showToast(t('feedFetchFailed', { error: describeFeedError(res?.error) }));
   }

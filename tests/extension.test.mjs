@@ -28,9 +28,11 @@ import {
   DEFAULT_LANG,
   setLanguage,
   t,
+  feedLimitMessage,
   importResultMessage,
   describeFeedError,
   formatFileSize,
+  formatRelativeTime,
 } from '../src/lib/i18n.js';
 import {
   BUILTIN_FILTER_RULES,
@@ -1213,6 +1215,17 @@ for (const key of writtenBodies) {
 // 30. Feed cap + import summary shared by popup and reader
 assert.equal(storageMod.MAX_FEEDS, 100);
 setLanguage('zh_CN');
+// A full subscription list whose slots are held by dead feeds is a dead end the user cannot
+// see: nothing ever removes a failing subscription, so after enough feed rot "add" simply
+// stops working. The limit error carries the count of chronically failing subscriptions so the
+// toast can name them; the three UI call sites share this one parser.
+assert.equal(feedLimitMessage('ALREADY_EXISTS', 100), null, 'a non-limit error is not a limit message');
+assert.equal(feedLimitMessage('', 100), null);
+assert.ok(feedLimitMessage('FEED_LIMIT', 100).includes('100'), 'the plain limit names the cap');
+const staleLimit = feedLimitMessage('FEED_LIMIT:37', 100);
+assert.ok(staleLimit.includes('37'), 'the stale count is surfaced');
+assert.ok(staleLimit.includes('100'), 'and the cap is still named');
+assert.ok(feedLimitMessage('FEED_LIMIT:0', 100).includes('100'), 'a zero count falls back to the plain wording');
 assert.ok(importResultMessage({ added: 3, limitSkipped: 0, max: 100 }).includes('3'));
 assert.ok(importResultMessage({ added: 0, limitSkipped: 5, max: 100 }).includes('5'));
 assert.equal(importResultMessage({ added: 0, limitSkipped: 0, max: 100 }), MESSAGES.zh_CN.opmlImportEmpty);
@@ -2022,6 +2035,24 @@ assert.equal(formatFileSize(1536), '1.5 KB');
 assert.equal(formatFileSize(200 * 1024), '200 KB');
 assert.equal(formatFileSize(5 * 1024 * 1024), '5.0 MB');
 assert.equal(formatFileSize(3 * 1024 * 1024 * 1024), '3.0 GB');
+// A timestamp meaningfully in the future is a broken date, not a fresh article. `pubDate` year
+// typos (2062 for 2026) are common in real feeds, and `Math.max(0, now - ms)` collapsed *any*
+// future value to "just now": the card was labelled 刚刚 forever while its own tooltip showed
+// the real date. An hour of tolerance covers ordinary server clock skew.
+{
+  const hour = 60 * 60 * 1000;
+  const skewed = formatRelativeTime(Date.now() + 10 * 60 * 1000);
+  assert.equal(skewed, MESSAGES.zh_CN.justNow, 'a few minutes of clock skew still reads as "just now"');
+  const future = Date.now() + 400 * 24 * hour;
+  const rendered = formatRelativeTime(future);
+  assert.notEqual(rendered, MESSAGES.zh_CN.justNow, 'a far-future date is not labelled 刚刚');
+  assert.match(rendered, /\d{4}/, 'it shows the actual date instead');
+  assert.equal(formatRelativeTime(0), '', 'a missing timestamp renders nothing');
+  assert.equal(formatRelativeTime(-1), '');
+  assert.equal(formatRelativeTime(Number.NaN), '');
+  assert.equal(formatRelativeTime(Infinity), '');
+}
+
 setLanguage('zh_CN');
 assert.equal(describeFeedError('NetworkError when attempting to fetch resource.'), MESSAGES.zh_CN.errorNetwork);
 assert.equal(describeFeedError('Network error'), MESSAGES.zh_CN.errorNetwork);
@@ -2630,21 +2661,54 @@ try {
     // this test is about.
     globalThis.chrome.runtime = { ...runtimeBackup, getURL: (p) => `chrome-extension://test/${p}` };
     let createCalls = 0;
+    const created = [];
+    const openTabs = [];
     globalThis.chrome.tabs = {
       // Yield to the event loop, exactly like the real API — that is the window a second
-      // click slips through.
-      query: async () => { await new Promise((r) => setTimeout(r, 5)); return []; },
-      create: async ({ url }) => { createCalls += 1; return { id: createCalls, url }; },
+      // click slips through. Once a tab exists it is found again, as it would be for real.
+      query: async () => { await new Promise((r) => setTimeout(r, 5)); return [...openTabs]; },
+      create: async ({ url }) => {
+        createCalls += 1;
+        created.push(url);
+        const tab = { id: createCalls, url };
+        openTabs.push(tab);
+        return tab;
+      },
       update: async () => ({}),
-      sendMessage: async () => ({ ok: true }),
+      // The reader tab answers SELECT_ARTICLE only once it has booted; before that the caller
+      // must fall back to navigating with the deep link.
+      sendMessage: async () => ({ ok: false }),
     };
     globalThis.chrome.windows = { update: async () => ({}) };
+    const navigations = [];
+    globalThis.chrome.tabs.update = async (_id, props) => { navigations.push(props); return {}; };
     const [first, second] = await Promise.all([openReaderPage('a1'), openReaderPage('a1')]);
     assert.equal(createCalls, 1, 'a double-click opens one reader tab, not two');
     assert.ok(first && second, 'both callers still get the tab they asked for');
-    // The guard must release: a later, separate open still works.
-    await openReaderPage('a2');
-    assert.equal(createCalls, 2, 'the in-flight guard releases once the open finishes');
+    // The guard must release: a later, separate open still goes through (it now finds the
+    // existing tab instead of creating a second one, which is the correct behaviour).
+    const reopened = await openReaderPage('a2');
+    assert.ok(reopened, 'the in-flight guard releases once the open finishes');
+
+    // …and joining must not *lose* the second caller's article. The toolbar click opens the
+    // reader with no article at all; a popup click for a specific one can arrive while that is
+    // still running, and returning the bare in-flight promise opened the plain reader and
+    // silently dropped the deep link.
+    // A fresh window: no reader tab yet, so this exercises the join-while-creating path.
+    openTabs.length = 0;
+    created.length = 0;
+    navigations.length = 0;
+    createCalls = 0;
+    // Let the previous open's `finally` clear the in-flight slot before starting a new pair.
+    await new Promise((r) => setTimeout(r, 20));
+    await Promise.all([openReaderPage(), openReaderPage('deep1')]);
+    assert.equal(createCalls, 1, 'still one tab');
+    // The follow-up reaches the existing tab: either it confirms SELECT_ARTICLE or it navigates
+    // to the deep link. Both are fine; silently opening the plain reader is not.
+    assert.ok(
+      navigations.some((props) => String(props.url || '').includes('article=deep1')),
+      'the article id from the joining call is honoured, not dropped'
+    );
   } finally {
     globalThis.chrome.tabs = tabsBackup2;
     globalThis.chrome.runtime = runtimeBackup;

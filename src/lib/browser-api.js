@@ -90,15 +90,20 @@ async function findReaderTab(baseUrl) {
 }
 
 /**
- * An open/focus in flight.
+ * An open/focus in flight, and the article id it is honouring.
  *
  * `openReaderPage` has to *look* for a reader tab before it can create one, and a double-click
  * (or Enter plus click) runs both lookups before either has created anything: both see "no
  * reader tab yet" and both open one, leaving two readers whose optimistic flag queues and
- * auto-read batches know nothing about each other. A second call while one is in flight joins
- * it instead of repeating the work.
+ * auto-read batches know nothing about each other.
+ *
+ * The in-flight id is tracked so joining does not silently drop it: the toolbar click opens the
+ * reader with *no* article, and a popup click for a specific one can arrive while that is still
+ * running. Returning the bare in-flight promise in that case opened the plain reader and lost
+ * the deep link.
  */
 let openingReader = null;
+let openingReaderArticle = '';
 
 /**
  * Open (or focus) the full reader page, optionally jumping straight to one article.
@@ -106,11 +111,21 @@ let openingReader = null;
  * throw here would abort the popup's `window.close()` and leave the popup stuck open.
  */
 export function openReaderPage(articleId = '') {
-  if (openingReader) return openingReader;
+  if (openingReader) {
+    const pending = openingReaderArticle;
+    // Joining the same request (or one that carries no article) needs no follow-up. A *different*
+    // article has to be honoured once the tab exists, which is exactly what a second
+    // `openReaderPageOnce` does — by then the lookup finds the tab and sends SELECT_ARTICLE.
+    return openingReader.then((tab) => (
+      articleId && articleId !== pending ? openReaderPageOnce(articleId) : tab
+    ));
+  }
   const job = openReaderPageOnce(articleId).finally(() => {
     openingReader = null;
+    openingReaderArticle = '';
   });
   openingReader = job;
+  openingReaderArticle = articleId;
   return job;
 }
 

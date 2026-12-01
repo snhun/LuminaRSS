@@ -13,7 +13,7 @@
 import { extApi, openReaderPage } from './lib/browser-api.js';
 import { parseFeed, discoverFeedsFromHtml } from './lib/parser.js';
 import { decodeResponseBytes, readResponseWithLimit, MAX_FEED_BYTES } from './lib/http.js';
-import { cooldownMsFor, selectFeedsForRefresh } from './lib/schedule.js';
+import { cooldownMsFor, selectFeedsForRefresh, FAIL_COOLDOWN_THRESHOLD } from './lib/schedule.js';
 import { makeExcerpt } from './lib/sanitizer.js';
 import { setLanguage, t } from './lib/i18n.js';
 import {
@@ -192,6 +192,22 @@ async function fetchFeedRaw(url, { etag, lastModified } = {}) {
  * was subscribed with count, so re-adding an old URL that now redirects is recognised as
  * the same subscription instead of duplicating it.
  */
+/**
+ * The `FEED_LIMIT` error, carrying how many of the slots are held by subscriptions that have
+ * been failing for a long time.
+ *
+ * The cap is 100 and nothing ever removes a dead subscription, so after a few years of feed rot
+ * the user simply cannot subscribe to anything new — the only signal is a per-row tooltip they
+ * have no reason to open. Reporting the count lets the UI say "40 of them have not loaded in a
+ * long time; remove some", which is actionable. The code stays the same so existing callers keep
+ * working; the detail rides along after a colon.
+ */
+function limitError(feeds) {
+  const dead = (Array.isArray(feeds) ? feeds : [])
+    .filter((feed) => (Number(feed.failCount) || 0) >= FAIL_COOLDOWN_THRESHOLD).length;
+  return dead > 0 ? `FEED_LIMIT:${dead}` : 'FEED_LIMIT';
+}
+
 function isSameFeedUrl(feed, url) {
   // `feedDedupeKey` is what the OPML parser and the importer use too, so a file declaring both
   // `/rss` and `/rss/` cannot slip through as two subscriptions.
@@ -314,7 +330,7 @@ async function addFeedOnce({ url, title, folder }) {
     throw new Error('ALREADY_EXISTS');
   }
   if (initialState.feeds.length >= MAX_FEEDS) {
-    throw new Error('FEED_LIMIT');
+    throw new Error(limitError(initialState.feeds));
   }
 
   let res = await fetchFeedRaw(cleanUrl);
@@ -356,7 +372,7 @@ async function addFeedOnce({ url, title, folder }) {
       throw new Error('ALREADY_EXISTS');
     }
     if (freshState.feeds.length >= MAX_FEEDS) {
-      throw new Error('FEED_LIMIT');
+      throw new Error(limitError(freshState.feeds));
     }
 
     const feedId = uniqueFeedId(canonicalUrl, freshState.feeds);
@@ -1188,7 +1204,10 @@ function updateFeedMeta({ feedId, title, folder }) {
     const state = await getStorageState();
     const feed = state.feeds.find((f) => f.id === feedId);
     if (!feed) return { updated: false };
-    const nextTitle = (title || '').trim();
+    // `(title || '').trim()` threw on a non-string (`title: 5` → ".trim is not a function"),
+    // and because the throw escaped the handler it also discarded the perfectly valid `folder`
+    // sent alongside it. A non-string is treated as "no title given".
+    const nextTitle = typeof title === 'string' ? title.trim() : '';
     // Clearing the custom title hands naming back to the feed itself.
     const resetTitle = !nextTitle && Boolean(feed.customTitle);
     if (nextTitle) {
@@ -1449,7 +1468,16 @@ extApi.runtime.onMessage.addListener((message, sender, sendResponse) => {
           break;
         }
         case 'IMPORT_FEEDS': {
-          const res = await importFeedList(message.entries || []);
+          // A non-array used to reach the `for…of` inside the importer, which threw
+          // "entries is not iterable" straight into the zh UI as the import error text (the
+          // same raw-JS leak class the UPDATE_SETTINGS comment below describes). A string is
+          // worse than a throw: `'ab'` iterates characters and reports a successful import of
+          // zero feeds.
+          if (!Array.isArray(message.entries)) {
+            reply({ ok: false, error: 'INVALID_ENTRIES' });
+            break;
+          }
+          const res = await importFeedList(message.entries);
           reply({ ok: true, ...res });
           break;
         }
@@ -1483,7 +1511,16 @@ extApi.runtime.onMessage.addListener((message, sender, sendResponse) => {
         }
         case 'SAVE_FILTER_RULES': {
           // A message without `rules` used to be read as "delete every rule".
+          //
+          // `Array.isArray` alone was not enough: `sanitizeFilterRules` drops rows it cannot
+          // use, so `rules: [null]` sanitised to `[]` and the reply said `ok: true` while the
+          // user's whole rule set was gone. A payload whose elements are not rule objects is
+          // a malformed message, not an instruction to delete everything.
           if (!Array.isArray(message.rules)) {
+            reply({ ok: false, error: 'INVALID_RULES' });
+            break;
+          }
+          if (!message.rules.every((rule) => rule && typeof rule === 'object' && !Array.isArray(rule))) {
             reply({ ok: false, error: 'INVALID_RULES' });
             break;
           }

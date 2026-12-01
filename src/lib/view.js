@@ -233,7 +233,11 @@ export function describeActiveFilters(ui) {
   if (ui.sortOrder === 'oldest') parts.push(t('sortOldest'));
   const query = String(ui.search || '').trim();
   if (query) {
-    const short = query.length > 18 ? `${query.slice(0, 18)}…` : query;
+    // Cut by code point, not by UTF-16 unit: `slice(0, 18)` splits a surrogate pair (emoji) or
+    // a combining cluster, and the half-surrogate renders as a replacement glyph — corrupting
+    // the user's own query in the summary line.
+    const chars = [...query];
+    const short = chars.length > 18 ? `${chars.slice(0, 18).join('')}…` : query;
     parts.push(t('activeSearch', { q: short }));
   }
   return parts;

@@ -55,6 +55,7 @@ import {
   applyI18nToDOM,
   importResultMessage,
   describeFeedError,
+  feedLimitMessage,
   refreshSummary,
   languageSwitchLabel,
   formatRelativeTime,
@@ -1504,7 +1505,11 @@ async function persistArticleFlags(articleId, patch) {
   for (const key of Object.keys(patch)) delete outstanding[key];
   if (Object.keys(outstanding).length === 0) optimisticFlags.delete(articleId);
   else optimisticFlags.set(articleId, outstanding);
-  if (res?.ok) return true;
+  // `ok: true` with `changed: false` means the store does not hold this article at all (the
+  // feed was deleted, or a refresh evicted the row, between the click and the write). Treating
+  // that as success painted the star and toasted nothing, then the value silently reverted on
+  // the next reload — the exact divergence this function exists to prevent.
+  if (res?.ok && res.changed !== false) return true;
   showToast(isExtensionAlive() ? t('genericError') : t('contextInvalidated'));
   return false;
 }
@@ -2873,7 +2878,9 @@ on(els.markAllReadBtn, 'click', async () => {
     renderArticleList();
     renderReaderPane(false).catch(() => {});
     const res = await sendMessage({ type: 'MARK_ARTICLES_READ', articleIds: unreadIds });
-    if (!res?.ok) await reportWriteFailure();
+    // `changed: 0` means none of those ids exist in the store any more, so the optimistic
+    // repaint above is showing a state the store does not have — reload instead of leaving it.
+    if (!res?.ok || res.changed === 0) await reportWriteFailure();
   }
 });
 
@@ -3035,14 +3042,16 @@ on(els.feedForm, 'submit', async (e) => {
     els.feedSubmitBtn.disabled = false;
     els.feedSubmitBtn.textContent = t('subscribe');
   }
+  // `FEED_LIMIT` may carry how many slots dead subscriptions hold (`FEED_LIMIT:12`).
+  const limitMessage = feedLimitMessage(res?.error, MAX_FEEDS);
   if (res?.ok) {
     hideModal('feedModal');
     showToast(t('feedAddedSuccess', { title: res.feed?.title || url }));
     await reloadState();
   } else if (res?.error === 'ALREADY_EXISTS') {
     showToast(t('feedAlreadyExists'));
-  } else if (res?.error === 'FEED_LIMIT') {
-    showToast(t('feedLimitReached', { max: MAX_FEEDS }));
+  } else if (limitMessage) {
+    showToast(limitMessage);
   } else {
     showToast(t('feedFetchFailed', { error: describeFeedError(res?.error) }));
   }
