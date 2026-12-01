@@ -10,23 +10,147 @@ const VALID_FILTER_ACTIONS = new Set(['hide', 'markRead', 'star', 'highlight']);
 const VALID_FILTER_FIELDS = new Set(['all', 'title', 'author']);
 const MAX_FILTER_RULES = 200;
 const MAX_PATTERN_LEN = 200;
-const MAX_REGEX_INPUT_LEN = 1200;
-// Patterns that backtrack exponentially on a failing match. `(a+)+`, `(.*)*` and
-// `([a-z]+){2,}` are the classic nested-quantifier shapes; `(a|aa)+` is the alternation
-// variant, which the nested-quantifier rule alone does not catch (measured: 80 ms at 32
-// characters, growing four-fold every two characters — a stored rule like that would freeze
-// the reader and the worker outright). Such a pattern falls back to a literal substring
-// search instead of running, which is the same treatment an invalid regex already gets.
-const UNSAFE_QUANTIFIER_RES = [
-  /\([^()]*[+*][^()]*\)\s*[+*{]/,
-  /\([^()]*\{\d+,\d*\}[^()]*\)\s*[+*{]/,
-  /\([^()]*\|[^()]*\)\s*[+*{]/,
-];
-// Only the flags the matcher can honour; anything else means "this was not a /regex/".
+// --- ReDoS guard -----------------------------------------------------------
+// One stored pattern can freeze the reader *and* the worker: this guard is all that stands
+// between a rule and a page that never repaints, because the pattern runs on every article in
+// `renderAll` and in the ingestion pass. Measured on this machine, `/a+a+a+a+b/` against one
+// title: 8.8 ms at 41 characters, 65 ms at 61, 811 ms at 101, 24-25 s at 201.
+//
+// Three shapes are rejected. All three are "the same character can be consumed by more than one
+// unbounded repeat", which is what makes the backtracker explore combinations:
+//
+//  1. a nested *unbounded* quantifier: `(a+)+`, `(a*)*`, `(a{2,})*`. The inner quantifier can
+//     split a run every way there is, and the outer one repeats that count. A *bounded* outer
+//     quantifier (`(a+){2}`, `(ab){2}`) only repeats a fixed number of times and is safe.
+//  2. an unbounded quantifier on an alternation: `(a|aa)+` — every branch can eat the same
+//     character, so each step has two ways to proceed.
+//  3. a flat run of adjacent unbounded quantifiers: `a+a+a+a+b`. There are no parentheses at
+//     all, and the previous guard was three regexes that each required `(...)`, so this shape
+//     was never inspected: it compiled, and it ran.
+//
+// For (3) "adjacent" is measured in *required* characters: `?` is a modifier, not text, so it
+// does not separate two quantifiers, while any required literal does. Three or more adjacent
+// unbounded quantifiers is polynomial-to-exponential in the input length; one required character
+// between them (`a.*b.*c`) is what ordinary patterns look like and is left alone. The threshold
+// cannot go lower: the shipped digest rule itself contains `\s*#?\s*\d+`, so a stricter scan
+// would reject a built-in pattern and disable a feature.
+const UNSAFE_FLAT_RUN = 3;
+// `{n,}` is the only brace form that is still unbounded; `{n}` and `{n,m}` are finite.
+const UNBOUNDED_BRACE = /^\{\d+,\}/;
+// Only the flags whose *shape* can be a regex tail; anything else means "this was not a /regex/".
 const VALID_REGEX_FLAGS = /^[dgimsuvy]*$/;
 
+/**
+ * Every unbounded quantifier in `body`, with the atom it repeats.
+ *
+ * A hand-written scan instead of a regex, because the classification has to know what the
+ * quantifier applies to: an escape (`\d`), a character class (`[a-z]`) or a literal is one
+ * character wide, a group `(...)` is not. Classes and escapes are skipped as units, so a `+`
+ * inside `[a+]` or a `)` inside `\(` is never mistaken for structure.
+ *
+ * @returns {Array<{kind: 'single'|'group', atomStart: number, quantEnd: number, groupBody?: string}>}
+ */
+function collectUnboundedQuantifiers(body) {
+  const sites = [];
+  const groupStarts = [];
+  let atom = null;
+  let i = 0;
+
+  while (i < body.length) {
+    const ch = body[i];
+    if (ch === '\\') {
+      atom = { kind: 'single', atomStart: i };
+      i += 2;
+      continue;
+    }
+    if (ch === '[') {
+      // A leading `]` (or `^]`) is a literal member, not the end of the class.
+      let j = i + 1;
+      if (body[j] === '^') j += 1;
+      if (body[j] === ']') j += 1;
+      while (j < body.length && body[j] !== ']') j += body[j] === '\\' ? 2 : 1;
+      atom = { kind: 'single', atomStart: i };
+      i = j + 1;
+      continue;
+    }
+    if (ch === '(') {
+      groupStarts.push(i);
+      atom = { kind: 'group', atomStart: i };
+      i += 1;
+      continue;
+    }
+    if (ch === ')') {
+      const start = groupStarts.pop();
+      atom = {
+        kind: 'group',
+        atomStart: start === undefined ? i : start,
+        groupBody: start === undefined ? '' : body.slice(start + 1, i),
+      };
+      i += 1;
+      continue;
+    }
+    if (ch === '+' || ch === '*') {
+      if (atom) sites.push({ ...atom, quantEnd: i + 1 });
+      i += 1;
+      continue;
+    }
+    if (ch === '{') {
+      const brace = UNBOUNDED_BRACE.exec(body.slice(i));
+      if (brace) {
+        if (atom) sites.push({ ...atom, quantEnd: i + brace[0].length });
+        i += brace[0].length;
+        continue;
+      }
+      // A bounded brace is ordinary text for this scan: its digits are counted as required
+      // characters, which is exactly what a `{2,4}` between two quantifiers is.
+      i += 1;
+      continue;
+    }
+    if (ch === '|' || ch === '^' || ch === '$') {
+      // An alternation or an anchor breaks the atom chain: the next quantifier cannot repeat
+      // the same run of characters.
+      atom = null;
+      i += 1;
+      continue;
+    }
+    atom = { kind: 'single', atomStart: i };
+    i += 1;
+  }
+
+  return sites;
+}
+
+/**
+ * Is this pattern body one of the shapes that backtrack catastrophically?
+ * The reasoning, the measurements and the threshold live above `UNSAFE_FLAT_RUN`.
+ */
 function hasUnsafeQuantifiers(body) {
-  return UNSAFE_QUANTIFIER_RES.some((re) => re.test(body));
+  const sites = collectUnboundedQuantifiers(body);
+
+  for (const site of sites) {
+    if (site.kind !== 'group' || !site.groupBody) continue;
+    // Shapes 1 and 2: a group repeated without bound that itself contains a repeat or a choice.
+    // `|` is searched for anywhere inside the group, so `([a|b])+` — safe, because the bar is a
+    // class member — is rejected too. That is deliberate: this is the same conservative answer
+    // the previous guard gave, and the cost of being wrong here is one literal search against a
+    // frozen page. Inside a class the scan cannot tell the two apart without parsing further.
+    if (site.groupBody.includes('|')) return true;
+    if (collectUnboundedQuantifiers(site.groupBody).length > 0) return true;
+  }
+
+  // Shape 3: three or more unbounded quantifiers in a row with nothing required between them.
+  const singles = sites.filter((site) => site.kind === 'single');
+  let run = 1;
+  for (let i = 1; i < singles.length; i += 1) {
+    const required = body
+      .slice(singles[i - 1].quantEnd, singles[i].atomStart)
+      .replace(/\?/g, '')
+      .length;
+    run = required === 0 ? run + 1 : 1;
+    if (run >= UNSAFE_FLAT_RUN) return true;
+  }
+
+  return false;
 }
 
 // --- built-in pack vocabulary ----------------------------------------------
@@ -360,18 +484,17 @@ export function countBuiltinRuleMatches(articles, settings, sampleLimit = 3) {
     if (!masterOn) continue;
 
     const compiled = compileFilterRules([{ ...rule, enabled: true }]);
+    const actionRules = compiled.byAction[rule.action] || [];
     for (const article of list) {
       if (!article) continue;
-      let hit;
-      if (rule.action === 'hide') {
-        hit = isArticleHidden(article, compiled);
-      } else if (rule.action === 'highlight') {
-        hit = isArticleHighlighted(article, compiled);
-      } else {
-        // applyIngestionRules mutates, so give it a throwaway copy.
-        const outcome = applyIngestionRules({ ...article }, compiled);
-        hit = outcome.readChanged || outcome.starredChanged;
-      }
+      // `applyIngestionRules` is the wrong question here: it only mutates an article that is
+      // not already read/starred, so an already-read match counted 0 — 3 matching digest
+      // titles with 2 of them read showed "已命中 1 篇". Counting asks "does this rule apply to
+      // this stored article", i.e. the pure predicate. Hide keeps the sidebar's own verdict,
+      // because a kept (filter-exempt) article is never hidden and must not be counted.
+      const hit = rule.action === 'hide'
+        ? isArticleHidden(article, compiled)
+        : actionRules.some((actionRule) => ruleMatchesArticle(article, actionRule));
       if (!hit) continue;
       entry.count += 1;
       if (entry.samples.length < sampleLimit) entry.samples.push(String(article.title || ''));
@@ -388,36 +511,63 @@ export function countBuiltinRuleMatches(articles, settings, sampleLimit = 3) {
  */
 const COMPILE_CACHE_LIMIT = 8;
 const compileCache = new Map();
-const KEY_SEP = '\u0001';
 const KEY_RULE_SEP = '\u0002';
 
-/** Content fingerprint of a resolved rule list; everything that reaches the compiled object. */
-function compileKey(source) {
-  if (!Array.isArray(source) || source.length === 0) return '';
-  const parts = [];
-  for (const r of source) {
-    if (!r || typeof r !== 'object') {
-      parts.push('-');
-      continue;
-    }
-    parts.push([
-      r.id ?? '',
-      r.pattern ?? '',
-      r.field ?? '',
-      r.feedId ?? '',
-      r.action ?? '',
-      r.enabled === false ? '0' : '1',
-      r.nameKey || '',
-      r.builtin ? '1' : '0',
-    ].join(KEY_SEP));
-  }
-  return parts.join(KEY_RULE_SEP);
+/**
+ * Text value of one rule field.
+ *
+ * The cache key and the compiler used to normalise differently — `r.feedId ?? ''` in the key,
+ * `r.feedId || ''` in the compiled object — so `feedId: 0` and `feedId: '0'` produced the *same*
+ * key while compiling to a global rule (`0 || ''`) and a scoped one: whichever caller ran first
+ * decided what the other got, and a per-feed rule started applying to every feed. A finite
+ * number is legitimate text (`pattern: 0` means the keyword "0"); anything else is not.
+ */
+function ruleText(value) {
+  if (typeof value === 'string') return value;
+  if (typeof value === 'number' && Number.isFinite(value)) return String(value);
+  return '';
+}
+
+/** The canonical form of one rule: both the cache key and the compiled object use it. */
+function normalizeRule(raw) {
+  return {
+    id: ruleText(raw.id),
+    pattern: ruleText(raw.pattern),
+    field: VALID_FILTER_FIELDS.has(raw.field) ? raw.field : 'all',
+    feedId: ruleText(raw.feedId),
+    action: VALID_FILTER_ACTIONS.has(raw.action) ? raw.action : 'hide',
+    nameKey: ruleText(raw.nameKey),
+    builtin: Boolean(raw.builtin),
+    enabled: raw.enabled !== false,
+  };
 }
 
 /**
- * Parse a pattern string into a fast matcher descriptor.
- * Supports `/pattern/flags` syntax (with ReDoS & invalid-syntax fallback to literal substring)
- * or plain case-insensitive substring matching.
+ * Content fingerprint of a resolved rule list; everything that reaches the compiled object.
+ *
+ * `JSON.stringify` of the normalised rules instead of hand-joined fields: no separator can occur
+ * inside a value, and the key is derived from the very same values the compiler uses, so the two
+ * cannot drift apart again.
+ */
+function compileKey(source) {
+  if (!Array.isArray(source) || source.length === 0) return '';
+  return source
+    .map((raw) => (raw && typeof raw === 'object' ? JSON.stringify(normalizeRule(raw)) : '-'))
+    .join(KEY_RULE_SEP);
+}
+
+/**
+ * Parse a pattern string into a matcher descriptor.
+ *
+ *  - `/body/flags` -> `{ type: 'regex', re }`
+ *  - anything else -> `{ type: 'substring', needle }`: a plain, case-insensitive keyword
+ *  - `/body/flags` that cannot run as written -> a literal search carrying `problem`
+ *    ('unsafe' | 'syntax'), or `{ type: 'invalid', problem: 'flags' }` when a flag cannot be
+ *    honoured at all.
+ *
+ * The reason is the fix for the silent version: the fallback needle used to be the whole
+ * `/…/flags` text, which never occurs in a title, so a rule that had been downgraded looked
+ * exactly like a rule with no hits ("0 命中", nothing explained).
  */
 function compilePattern(pattern) {
   const trimmed = String(pattern || '').trim();
@@ -429,18 +579,28 @@ function compilePattern(pattern) {
       const body = trimmed.slice(1, lastSlash);
       const rawFlags = trimmed.slice(lastSlash + 1);
       // Everything after the closing slash has to *look* like flags. A path such as
-      // `/r/programming` used to be read as "pattern r, flags rogramming" — the unknown
-      // flags were dropped and the rule became `/r/i`, hiding every title with an "r" in it.
-      if (body && VALID_REGEX_FLAGS.test(rawFlags) && !hasUnsafeQuantifiers(body)) {
-        // Keep the flags that change matching for a single test (`i` case, `m`/`s` line and
-        // dot handling, `u` unicode); drop the stateful ones (`g`, `y`, `d`, `v`), whose
-        // `lastIndex` would leak between articles.
-        const safeFlags = rawFlags.replace(/[^imsu]/g, '') || 'i';
+      // `/r/programming` used to be read as "pattern r, flags rogramming" — the unknown flags
+      // were dropped and the rule became `/r/i`, hiding every title with an "r" in it. Such a
+      // pattern is a plain keyword, not a broken regex, so it falls through to the bottom.
+      if (body && VALID_REGEX_FLAGS.test(rawFlags)) {
+        // `v` and `y` cannot be honoured, and dropping them does not preserve the rule: dropping
+        // `v` reinterprets character classes (`/[a&&b]/v` starts matching "a" and "&"), dropping
+        // `y` turns "anchored at lastIndex" into "anywhere in the title". Refusing the rule is
+        // honest; applying a different rule than the one the user wrote is not.
+        if (/[vy]/.test(rawFlags)) return { type: 'invalid', problem: 'flags' };
+        if (hasUnsafeQuantifiers(body)) {
+          return { type: 'substring', needle: trimmed.toLowerCase(), problem: 'unsafe' };
+        }
+        // `g` and `d` do not change what a single `test()` returns (`d` only adds
+        // `match.indices`; `g` only carries `lastIndex`, which is dropped so it cannot leak from
+        // one article to the next). `i`/`m`/`s`/`u` change matching and are kept — and `i` is
+        // *not* added when the user did not ask for it, so `/ABC/` stays case-sensitive.
+        const flags = rawFlags.replace(/[^imsu]/g, '');
         try {
-          const re = new RegExp(body, safeFlags);
-          return { type: 'regex', re };
+          return { type: 'regex', re: new RegExp(body, flags) };
         } catch (_) {
-          // Invalid regex -> fall through to literal substring match
+          // Not a regex this engine accepts: search for the text literally, but record why.
+          return { type: 'substring', needle: trimmed.toLowerCase(), problem: 'syntax' };
         }
       }
     }
@@ -471,21 +631,34 @@ export function compileFilterRules(rules, settings = null) {
   }
 
   const compiled = [];
+  // Rules whose pattern cannot run as written. They are reported instead of vanishing: a rule
+  // that silently matches nothing is indistinguishable from a rule with no hits.
+  // `applied: 'literal'` means the pattern is still searched as plain text (the documented
+  // fallback for an unsafe or unparsable regex); `applied: 'none'` means the rule does nothing.
+  const problems = [];
   if (Array.isArray(source)) {
-    for (const r of source) {
-      if (!r || r.enabled === false) continue;
-      const matcher = compilePattern(r.pattern);
+    for (const raw of source) {
+      if (!raw || typeof raw !== 'object') continue;
+      const rule = normalizeRule(raw);
+      if (!rule.enabled) continue;
+      const matcher = compilePattern(rule.pattern);
       if (!matcher) continue;
+      if (matcher.type === 'invalid') {
+        problems.push({ ...rule, reason: matcher.problem, applied: 'none' });
+        continue;
+      }
+      if (matcher.problem) problems.push({ ...rule, reason: matcher.problem, applied: 'literal' });
       compiled.push({
-        id: r.id,
-        field: VALID_FILTER_FIELDS.has(r.field) ? r.field : 'all',
-        feedId: r.feedId || '',
-        action: VALID_FILTER_ACTIONS.has(r.action) ? r.action : 'hide',
+        id: rule.id,
+        field: rule.field,
+        feedId: rule.feedId,
+        action: rule.action,
         // Kept for display: the hidden-article view has to name the rule that hid a post.
-        pattern: r.pattern || '',
-        nameKey: r.nameKey || '',
-        builtin: Boolean(r.builtin),
-        matcher,
+        pattern: rule.pattern,
+        nameKey: rule.nameKey,
+        builtin: rule.builtin,
+        // The UI-facing reason stays on `problems`; the matcher keeps the shape matchers use.
+        matcher: matcher.type === 'regex' ? matcher : { type: 'substring', needle: matcher.needle },
       });
     }
   }
@@ -503,6 +676,7 @@ export function compileFilterRules(rules, settings = null) {
   const result = {
     all: compiled,
     byAction,
+    problems,
     hasHide: byAction.hide.length > 0,
     hasHighlight: byAction.highlight.length > 0,
     hasIngestionRules: byAction.markRead.length > 0 || byAction.star.length > 0,
@@ -537,10 +711,22 @@ function matchesRule(rule, article) {
     : rule.field === 'author'
       ? fields.rawAuthor
       : combinedFields(fields).rawAll;
-  const bounded = rawTarget.length > MAX_REGEX_INPUT_LEN
-    ? rawTarget.slice(0, MAX_REGEX_INPUT_LEN)
-    : rawTarget;
-  return matcher.re.test(bounded);
+  // No silent truncation. Slicing the haystack at 1200 characters changed what the pattern
+  // meant: `/广告$/` matched a title that does not end there, and missed one that does (and the
+  // same for `\b`). The parser's own caps keep a real haystack at 911 characters at most, and
+  // the safety guard is what keeps catastrophic patterns out, so the whole text is tested.
+  return matcher.re.test(rawTarget);
+}
+
+/**
+ * Pure "does this rule match this article" test, for callers that only need the verdict.
+ *
+ * `applyIngestionRules` answers a different question — it mutates an article that is not already
+ * read/starred — so counting hits through it undercounted every already-read article.
+ */
+export function ruleMatchesArticle(article, compiledRule) {
+  if (!article || !compiledRule || !compiledRule.matcher) return false;
+  return matchesRule(compiledRule, article);
 }
 
 export function isArticleHidden(article, compiledRules) {

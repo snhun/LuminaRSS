@@ -141,6 +141,7 @@ export const MESSAGES = {
     opmlImportSuccess: '成功导入 {count} 个订阅源',
     opmlImportEmpty: '未在 OPML 文件中找到新的订阅源',
     opmlImportTruncated: '已导入 {count} 个订阅源，另有 {skipped} 个超出上限（最多 {max} 个）',
+    opmlImportTruncatedNoMax: '已导入 {count} 个订阅源，另有 {skipped} 个超出上限',
     feedLimitReached: '订阅源数量已达上限（{max} 个）',
     opmlImportError: 'OPML 文件解析失败，请确认文件格式正确',
     opmlImportFailed: '导入订阅失败：{error}',
@@ -228,6 +229,8 @@ export const MESSAGES = {
     clearReadDone: '已清理 {count} 篇已读未收藏文章',
     storageUsage: '{articles} 篇文章 · {feeds} 个订阅源 · 本地占用 {size}',
     readFlushFailed: '部分「已读」状态没能保存，刷新页面后可能恢复为未读',
+    loadFailed: '订阅数据加载失败，请重试',
+    retry: '重试',
   },
   en: {
     appName: 'Lumina RSS',
@@ -364,6 +367,7 @@ export const MESSAGES = {
     opmlImportSuccess: 'Imported {count} new feed(s)',
     opmlImportEmpty: 'No new feeds found in OPML file',
     opmlImportTruncated: 'Imported {count} feed(s); {skipped} skipped (limit {max})',
+    opmlImportTruncatedNoMax: 'Imported {count} feed(s); {skipped} skipped over the limit',
     feedLimitReached: 'Feed limit reached ({max} feeds)',
     opmlImportError: 'Failed to parse OPML file. Please check the file format.',
     opmlImportFailed: 'Import failed: {error}',
@@ -451,6 +455,8 @@ export const MESSAGES = {
     clearReadDone: 'Removed {count} read unstarred article(s)',
     storageUsage: '{articles} articles · {feeds} feeds · {size} stored locally',
     readFlushFailed: 'Some read marks could not be saved and may come back as unread',
+    loadFailed: 'Could not load your subscriptions — please try again',
+    retry: 'Retry',
   },
 };
 
@@ -475,11 +481,18 @@ export function languageSwitchLabel() {
 
 export function t(key, vars = {}) {
   const dict = MESSAGES[currentLang] || MESSAGES[DEFAULT_LANG];
-  let str = dict[key] ?? MESSAGES[DEFAULT_LANG][key] ?? key;
-  for (const [k, v] of Object.entries(vars)) {
-    str = str.replaceAll(`{${k}}`, String(v));
-  }
-  return str;
+  const str = dict[key] ?? MESSAGES[DEFAULT_LANG][key] ?? key;
+  if (!vars || typeof vars !== 'object') return str;
+  // One pass over the template. Replacing variable by variable meant a value that itself
+  // contained `{other}` was eaten by the next replacement, and a missing variable left the
+  // placeholder in the UI ("已命中 {n} 篇"). A placeholder with no matching variable stays as
+  // written — a missing variable must be visible in a test, not silently render "undefined";
+  // an explicitly undefined/null value renders as empty.
+  return str.replace(/\{(\w+)\}/g, (match, name) => {
+    if (!Object.hasOwn(vars, name)) return match;
+    const value = vars[name];
+    return value === undefined || value === null ? '' : String(value);
+  });
 }
 
 /**
@@ -520,8 +533,14 @@ export function refreshSummary(result, feedCount = 0) {
   const failed = Array.isArray(result.errors) ? result.errors.length : 0;
   const created = Number(result.newCount) || 0;
   const skipped = Number(result.skipped) || 0;
+  // `feedCount` is how many subscriptions the run was meant to cover. Both pages pass
+  // `state.feeds.length`, which is still 0 before the first load finishes, so 0 means "unknown",
+  // not "zero feeds": using it as a count printed "刷新完成，新增 0 篇（1 个源失败）" for a run whose
+  // only attempt had failed.
+  const total = Number(feedCount);
+  const knownFeeds = Number.isFinite(total) && total > 0;
   let message;
-  if (failed > 0 && created === 0 && feedCount > 0 && failed >= feedCount) {
+  if (failed > 0 && created === 0 && (!knownFeeds || failed >= total)) {
     // Every single feed failed: the reason is more useful than a "0 new" summary.
     message = t('feedFetchFailed', { error: describeFeedError(result.errors[0]?.error) });
   } else if (failed > 0) {
@@ -535,7 +554,11 @@ export function refreshSummary(result, feedCount = 0) {
     : created));
   if (hidden > 0) message += ` · ${t('refreshHiddenNew', { n: hidden })}`;
   if (skipped > 0) message += ` · ${t('refreshSkipped', { n: skipped })}`;
-  if (Number(result.cooling) > 0) message += ` · ${t('refreshCooling', { n: result.cooling })}`;
+  // `cooling` is a feed *count*. Interpolating it unchecked printed "true 个订阅源…" for a reply
+  // that carried a boolean, so only a real number is reported.
+  if (typeof result.cooling === 'number' && Number.isFinite(result.cooling) && result.cooling > 0) {
+    message += ` · ${t('refreshCooling', { n: Math.floor(result.cooling) })}`;
+  }
   return message;
 }
 
@@ -547,7 +570,14 @@ export function importResultMessage(result) {
   if (!result) return '';
   const added = Number(result.added) || 0;
   const skipped = Number(result.limitSkipped) || 0;
-  if (skipped > 0) return t('opmlImportTruncated', { count: added, skipped, max: result.max || '' });
+  if (skipped > 0) {
+    // The cap comes from the store. Reporting the sentence without a cap is better than
+    // "（最多  个）", a clause about a number nobody supplied.
+    const max = Number(result.max);
+    return Number.isFinite(max) && max > 0
+      ? t('opmlImportTruncated', { count: added, skipped, max })
+      : t('opmlImportTruncatedNoMax', { count: added, skipped });
+  }
   return added > 0 ? t('opmlImportSuccess', { count: added }) : t('opmlImportEmpty');
 }
 
@@ -616,12 +646,23 @@ export function formatRelativeTime(timestamp) {
 export function formatFileSize(bytes) {
   const num = Number(bytes);
   if (!Number.isFinite(num) || num <= 0) return '0 KB';
-  if (num < 1024) return `${Math.round(num)} B`;
-  const kb = num / 1024;
-  if (kb < 1024) return `${kb < 10 ? kb.toFixed(1) : Math.round(kb)} KB`;
-  const mb = kb / 1024;
-  if (mb < 1024) return `${mb < 10 ? mb.toFixed(1) : Math.round(mb)} MB`;
-  return `${(mb / 1024).toFixed(1)} GB`;
+  const UNITS = ['B', 'KB', 'MB', 'GB'];
+  // The value as it would be *printed* at this unit: bytes are whole numbers, larger units keep
+  // one decimal so "0.9 MB" stays readable.
+  const roundedAt = (unit) => (unit === 0
+    ? Math.round(num)
+    : Math.round((num / 1024 ** unit) * 10) / 10);
+  // Pick the largest unit the value rounds to at least 1 of. Doing the rounding first is the
+  // whole fix: choosing the unit from the raw number and rounding afterwards printed "1024 KB"
+  // for 1048575 and "1023 B" for a value that reads as 1.0 KB, and it flipped the print style
+  // one step before the boundary (10239 -> "10.0 KB" beside 10240 -> "10 KB").
+  let unit = 0;
+  while (unit < UNITS.length - 1 && roundedAt(unit + 1) >= 1) unit += 1;
+  const value = roundedAt(unit);
+  if (unit === 0) return `${value} B`;
+  // Below ten the decimal carries information; from ten up both the value and the style are
+  // whole numbers, so the style cannot split at the boundary on its own.
+  return value < 10 ? `${value.toFixed(1)} ${UNITS[unit]}` : `${Math.round(value)} ${UNITS[unit]}`;
 }
 
 export function formatFullDateTime(timestamp) {

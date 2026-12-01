@@ -103,14 +103,38 @@ const ICONS = {
   ],
 };
 
-/** Build an `<svg>` element for `name` (unknown names yield an empty icon). */
+// Geometry for a name that is not in the set. A typo in `data-icon="…"` used to render a
+// 24x24 empty box: invisible, unexplained, and impossible to tell from a CSS problem. A
+// placeholder at least looks intentional and is tagged for a test to find.
+const UNKNOWN_ICON = [
+  ['rect', { x: 4, y: 4, width: 16, height: 16, rx: 3 }],
+  ['path', { d: 'M9.7 9.8a2.4 2.4 0 0 1 4.7.7c0 1.6-2.4 1.9-2.4 3.4' }],
+  ['circle', { cx: 12, cy: 16.8, r: 0.9, fill: 'currentColor', stroke: 'none' }],
+];
+
+// Warn once per name: `createIcon` runs inside render loops, and a typo must not flood the
+// console on every list rebuild.
+const warnedIconNames = new Set();
+
+/** Build an `<svg>` element for `name` (an unknown name yields the placeholder and one warning). */
 export function createIcon(name, className = '') {
   const svg = document.createElementNS(SVG_NS, 'svg');
   svg.setAttribute('viewBox', '0 0 24 24');
   svg.setAttribute('aria-hidden', 'true');
   svg.setAttribute('focusable', 'false');
   svg.setAttribute('class', className ? `ui-icon ${className}` : 'ui-icon');
-  for (const [tag, attrs] of ICONS[name] || []) {
+  let geometry = ICONS[name];
+  if (!geometry) {
+    geometry = UNKNOWN_ICON;
+    svg.setAttribute('data-icon-unknown', String(name));
+    if (!warnedIconNames.has(name)) {
+      warnedIconNames.add(name);
+      if (typeof console !== 'undefined' && typeof console.warn === 'function') {
+        console.warn(`icons: unknown icon "${name}"`);
+      }
+    }
+  }
+  for (const [tag, attrs] of geometry) {
     const node = document.createElementNS(SVG_NS, tag);
     for (const [key, value] of Object.entries(attrs)) node.setAttribute(key, String(value));
     svg.appendChild(node);
@@ -134,12 +158,22 @@ export function themeIconName(theme) {
 /**
  * Turn static `<span data-icon="name"></span>` placeholders into real icons.
  * Called once per page so the markup stays free of path data.
+ *
+ * An element is hydrated exactly once. The `data-icon` attribute stays (the markup contract and
+ * the CSS rules still read it) and `data-icon-hydrated` records the work as done — without that
+ * marker a second call re-imposed the markup name over an icon the code had already replaced:
+ * `setIcon(btn, 'moon')` followed by `hydrateIcons()` flipped the theme button back to
+ * "contrast". Newly created placeholders (a language switch may rebuild markup) have no marker,
+ * so they are hydrated as before.
  */
 export function hydrateIcons(root = document) {
   if (!root || typeof root.querySelectorAll !== 'function') return;
   for (const el of root.querySelectorAll('[data-icon]')) {
+    if (el.hasAttribute('data-icon-hydrated')) continue;
     const name = el.getAttribute('data-icon');
-    if (name) el.replaceChildren(createIcon(name));
+    if (!name) continue;
+    el.replaceChildren(createIcon(name));
+    el.setAttribute('data-icon-hydrated', '');
   }
 }
 

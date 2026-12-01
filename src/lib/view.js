@@ -186,6 +186,22 @@ export function describeListCount(matched, total) {
 }
 
 /**
+ * The unread count as it appears on a badge: a number, `999+` past the ceiling, `''` at zero.
+ *
+ * Shared by the toolbar badge (`updateUnreadBadge`) and the popup header. They used to cap at
+ * different points (999+ vs 99+), so the same library read "150" on the toolbar and "99+" in the
+ * popup; one function means they cannot drift again.
+ *
+ * @param {number} count unread articles
+ * @returns {string} '' when there is nothing to show
+ */
+export function formatBadgeCount(count) {
+  const n = Number(count) || 0;
+  if (n <= 0) return '';
+  return n > 999 ? '999+' : String(n);
+}
+
+/**
  * Unread counter plus the newest `limit` unread rows, for the popup preview.
  * Shares the hidden-rule handling with `countArticles` so badge and popup agree.
  */

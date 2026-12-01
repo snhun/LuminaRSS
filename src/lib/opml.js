@@ -4,13 +4,37 @@
 import { parseAttributes, stripXmlComments } from './parser.js';
 import { normalizeFeedInputUrl, feedDedupeKey } from './url.js';
 
+// Control characters XML 1.0 cannot represent at all — not even as a character reference.
+const XML_ILLEGAL_CHARS = /[\u0000-\u0008\u000B\u000C\u000E-\u001F]/g;
+
+/**
+ * Escape a value for an XML attribute.
+ *
+ * The five entities alone are not enough for an attribute: a raw newline is *legal* XML but a
+ * conforming parser normalises it to a space, so `title="a\nb"` came back as "a b" and the round
+ * trip was lossy; a NUL or a stray control character makes the document not legal XML at all, and
+ * other readers reject the whole export. Newline, carriage return and tab are therefore written
+ * as character references and everything XML cannot hold is dropped.
+ *
+ * `&` is escaped first, so the `&` of the references emitted afterwards is not double-escaped.
+ */
 function escapeXml(str) {
   return String(str || '')
+    .replace(XML_ILLEGAL_CHARS, '')
     .replace(/&/g, '&amp;')
     .replace(/</g, '&lt;')
     .replace(/>/g, '&gt;')
     .replace(/"/g, '&quot;')
-    .replace(/'/g, '&apos;');
+    .replace(/'/g, '&apos;')
+    .replace(/\r/g, '&#13;')
+    .replace(/\n/g, '&#10;')
+    .replace(/\t/g, '&#9;');
+}
+
+/** `http(s)`-only gate for a site address; anything else (javascript:, data:, relative) yields ''. */
+function httpSiteUrl(raw) {
+  const trimmed = String(raw ?? '').trim();
+  return /^https?:\/\//i.test(trimmed) ? trimmed : '';
 }
 
 /**
@@ -67,7 +91,11 @@ export function parseOpml(xmlText, defaultFolder = '') {
         results.push({
           url: xmlUrl,
           title: title || xmlUrl,
-          siteUrl: (attrs.htmlurl || '').trim(),
+          // `htmlUrl` becomes the base URL every relative link in the article body resolves
+          // against, so it goes through the same http(s) gate as `xmlUrl`. An imported
+          // `htmlUrl="javascript:alert(1)"` used to be stored as the feed's site and re-pointed
+          // every relative link and image of that feed.
+          siteUrl: httpSiteUrl(attrs.htmlurl),
           folder: folderStack[folderStack.length - 1] || defaultFolder,
         });
       }
