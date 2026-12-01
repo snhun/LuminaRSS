@@ -78,7 +78,13 @@ export function parseOpml(xmlText, defaultFolder = '') {
     const attrs = parseAttributes(attrStr);
     // `feed://` (and the podcast spellings) are a common export convention; the shared helper
     // rewrites them to the HTTP URL they mean and canonicalises the rest.
-    const xmlUrl = normalizeFeedInputUrl(attrs.xmlurl);
+    //
+    // OPML 1.0/1.1 (Bloglines-era exports, still common) spells the feed address `url=` rather
+    // than `xmlUrl=`; reading only `xmlurl` imported such a file as a list of empty folders and
+    // told the user nothing. `url` is only honoured on an outline that declares itself a feed,
+    // so an ordinary bookmark outline does not turn into a subscription.
+    const legacyUrl = attrs.type === 'rss' || attrs.type === 'feed' ? attrs.url : '';
+    const xmlUrl = normalizeFeedInputUrl(attrs.xmlurl || legacyUrl);
     const title = (attrs.title || attrs.text || '').trim();
 
     if (xmlUrl) {

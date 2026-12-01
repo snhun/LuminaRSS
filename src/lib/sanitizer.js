@@ -204,8 +204,29 @@ function stripCommentsLinear(text) {
  * sanitised like any other markup and the tag that made it raw text is gone.
  */
 const RAW_TEXT_END_RES = new Map();
+/** Compiled `<(/?)name …>` matchers for `skipElementSubtree`, one per tag name. */
+const SUBTREE_RE = new Map();
 
-function findRawTextEnd(html, name, from) {
+/**
+ * Per-document memo of "no closing tag for <name> exists at or after this position".
+ *
+ * A miss inside `findRawTextEnd` / `skipElementSubtree` scans to EOF. That is fine once, but
+ * an unclosed `<template>` or `<xmp>` made *every* occurrence pay another full scan: 50k of
+ * them cost 30 s in `sanitizeHtml`, and `makeExcerpt` runs on feed content that can reach the
+ * 5 MB ceiling (so the service worker would hang for minutes). The scan only ever moves
+ * forward, so a miss recorded at P makes every later `from >= P` a miss too — that turns the
+ * pathological case linear.
+ *
+ * Scoped to one document on purpose: a module-level cache would carry positions from the
+ * previous article into the next one and answer "no close tag" for a different string.
+ */
+function createScanMemo() {
+  return { rawTextMiss: new Map(), subtreeMiss: new Map() };
+}
+
+function findRawTextEnd(html, name, from, memo) {
+  const missAt = memo.rawTextMiss.get(name);
+  if (missAt !== undefined && from >= missAt) return null;
   let re = RAW_TEXT_END_RES.get(name);
   if (!re) {
     re = new RegExp(`</${name}(?:\\s[^>]*)?>`, 'gi');
@@ -213,7 +234,11 @@ function findRawTextEnd(html, name, from) {
   }
   re.lastIndex = from;
   const match = re.exec(html);
-  return match ? match.index + match[0].length : null;
+  if (!match) {
+    memo.rawTextMiss.set(name, from);
+    return null;
+  }
+  return match.index + match[0].length;
 }
 
 /**
@@ -221,8 +246,14 @@ function findRawTextEnd(html, name, from) {
  * counted. Falls back to `from` when there is no close tag, so the caller drops only the tag and
  * lets the walk continue — the content is sanitised either way.
  */
-function skipElementSubtree(html, name, from) {
-  const re = new RegExp(`<(/?)${name}(?:\\s[^>]*)?>`, 'gi');
+function skipElementSubtree(html, name, from, memo) {
+  const missAt = memo.subtreeMiss.get(name);
+  if (missAt !== undefined && from >= missAt) return from;
+  let re = SUBTREE_RE.get(name);
+  if (!re) {
+    re = new RegExp(`<(/?)${name}(?:\\s[^>]*)?>`, 'gi');
+    SUBTREE_RE.set(name, re);
+  }
   re.lastIndex = from;
   let depth = 1;
   let match;
@@ -230,6 +261,7 @@ function skipElementSubtree(html, name, from) {
     depth += match[1] === '/' ? -1 : 1;
     if (depth === 0) return match.index + match[0].length;
   }
+  memo.subtreeMiss.set(name, from);
   return from;
 }
 
@@ -266,10 +298,10 @@ const TAG_NAME_RE = /[a-zA-Z][a-zA-Z0-9:-]*/y;
 // `<` is excluded from both the name and the bare value: it can never appear in either, and
 // letting it through made `<div <div <div …` consume the rest of the document as one "name" —
 // quadratic again, from the other side.
-const ATTR_NAME_RE = /[\s/]+[^\s/>=<]+/y;
+const ATTR_NAME_RE = /[\s/]+[^\s/>=<"']+/y;
 // The value may be empty (`id=`): a tag that ends that way is still a tag to the browser, and
 // refusing to parse it left the whole tag — handlers included — unprocessed and passed through.
-const ATTR_VALUE_RE = /\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>"'<][^\s><]*)?/y;
+const ATTR_VALUE_RE = /\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>"'<][^\s><"']*)?/y;
 // A name glued straight onto the previous value's closing quote (`src="x"onerror=…`): the
 // browser sees a second attribute, so the scan has to reach the end of the tag to drop it.
 const GLUED_NAME_RE = /[a-zA-Z_:][-a-zA-Z0-9_:.]*/y;
@@ -385,6 +417,11 @@ function findTag(html, from) {
       // there, so the rest of this "tag" is really text to it; trusting the scan past that point
       // is what let a handler in a later attribute survive. The tag is still consumed to its
       // `>` (so the text in between cannot come back as markup) but flagged for removal.
+      //
+      // Deliberately NOT stopped at the `<`: `<pre>a<b</pre>` really is one tag to a browser
+      // (the `</pre>` becomes an attribute of `<b`, so the pre never closes). Emitting the
+      // `</pre>` here would render markup the browser would not have, which is the more
+      // dangerous direction for a sanitizer.
       if (ch === CHAR_LT) {
         const close = html.indexOf('>', j);
         if (close === -1) return null;
@@ -453,6 +490,8 @@ function transformTags(html, baseUrl, plainText) {
   // Collected into an array and joined once: a body with hundreds of tags built the result with
   // a `+=` per tag, which is O(n²) in the number of tags for the intermediate copies.
   const parts = [];
+  // Per-document memo so an unclosed raw-text/unrendered tag cannot rescan the tail every time.
+  const memo = createScanMemo();
   let cursor = 0;
   let tag = findTag(html, 0);
   while (tag) {
@@ -478,7 +517,7 @@ function transformTags(html, baseUrl, plainText) {
       // tag: the tail is then walked as ordinary markup and sanitised normally, which is both
       // safe and what keeps a truncated body from losing the prose after it — except for the
       // code-carrying members, whose tail a browser would not display anyway.
-      const rawEnd = findRawTextEnd(html, name, tag.end);
+      const rawEnd = findRawTextEnd(html, name, tag.end, memo);
       cursor = rawEnd === null
         ? (CODE_RAW_TEXT_TAGS.has(name) ? html.length : tag.end)
         : rawEnd;
@@ -488,7 +527,7 @@ function transformTags(html, baseUrl, plainText) {
 
     if (forbidden && tag.kind === 'start' && UNRENDERED_CONTENT_TAGS.has(name)) {
       // Parsed as markup but never displayed: drop the subtree so both layers agree.
-      cursor = skipElementSubtree(html, name, tag.end);
+      cursor = skipElementSubtree(html, name, tag.end, memo);
       tag = findTag(html, cursor);
       continue;
     }
@@ -503,13 +542,16 @@ function transformTags(html, baseUrl, plainText) {
       // Every kept tag becomes one space, so "one<br>two" reads as "one two" instead of
       // "onetwo". An end tag is a separator too.
       parts.push(' ');
+    } else if (tag.suspect || tag.gluedName) {
+      // dropped: a browser reads this tag's attributes differently from the scan. Checked
+      // *before* the "no attributes" shortcut below: a suspect tag can end up with an empty
+      // attribute run (`<div a<b>` ends at the `<`), and the shortcut used to copy it out
+      // verbatim, defeating the whole point of flagging it.
     } else if (tag.kind === 'end' || !tag.attrs || !tag.attrs.trim()) {
       // A tag with no attributes at all cannot carry anything dangerous, and most tags in an
       // article body are of that kind (`<p>`, `</div>`, `<li>`), so it is copied verbatim
       // instead of going through the attribute passes. The self-closing slash rides along.
       parts.push(html.slice(tag.start, tag.end));
-    } else if (tag.suspect || tag.gluedName) {
-      // dropped: a browser reads this tag's attributes differently from the scan
     } else {
       parts.push(`<${tag.name}${sanitizeTagAttributes(tag.name, tag.attrs, baseUrl)}${tag.selfClose}>`);
     }
@@ -633,9 +675,12 @@ function promoteLazyImageSource(attrs, baseUrl) {
     if (!isAllowedUrl(resolved, 'src')) continue;
     const replacement = `src="${escapeHtml(resolved)}"`;
     if (!current) return `${attrs} ${replacement}`;
+    // A function replacer, not a string: the resolved URL comes from feed text, and `$&`,
+    // `$'`, `` $` `` and `$$` in it are substitution patterns. A raw `"` then landed mid-tag
+    // and truncated `src`, turning the rest of the URL into junk attributes.
     return attrs.replace(
       /(?:^|[\s/])src\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)/i,
-      ` ${replacement}`
+      () => ` ${replacement}`
     );
   }
   return attrs;
@@ -680,7 +725,10 @@ function sanitizeTagAttributes(tagName, rawAttrs, baseUrl) {
 
   let isFragmentHref = false;
   attrs = attrs.replace(
-    /(^|[\s/]+)(href|src|xlink:href|poster|action)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+))/gi,
+    // A bare value ends at whitespace, `>`, or `<` — `=` and `&` are ordinary characters in
+    // it. Excluding `=` truncated every unquoted query string (`href=?q=1&x=2` became
+    // `href="?q"` plus junk attributes). The scanner above already ends the run the same way.
+    /(^|[\s/]+)(href|src|xlink:href|poster|action)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'<>`]+))/gi,
     (_match, sep, attr, dVal, sVal, uVal) => {
       const attrLower = attr.toLowerCase();
       const rawVal = (dVal ?? sVal ?? uVal ?? '').trim();

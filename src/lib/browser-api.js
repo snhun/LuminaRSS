@@ -93,7 +93,16 @@ async function findReaderTab(baseUrl) {
  * throw here would abort the popup's `window.close()` and leave the popup stuck open.
  */
 export async function openReaderPage(articleId = '') {
-  const baseUrl = extApi.runtime.getURL('reader.html');
+  // `runtime.getURL` sits outside the tab-API try below and throws once the extension has been
+  // reloaded or updated underneath an open page. The popup calls this right before
+  // `window.close()`, so a throw there was an unhandled rejection: a dead click with the popup
+  // stuck open. Resolving to null lets the caller close the popup either way.
+  let baseUrl;
+  try {
+    baseUrl = extApi.runtime.getURL('reader.html');
+  } catch (_) {
+    return null;
+  }
   // Address of a reader that has to be loaded from scratch (no tab yet, or one that could
   // not be reached). A tab that already shows the reader and answered the message must not
   // be navigated: a plain `reader.html` URL reloaded the page and discarded the article the

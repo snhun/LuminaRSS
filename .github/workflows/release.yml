@@ -14,8 +14,11 @@ on:
         type: boolean
         default: false
 
+# Read-only for the build: only the publish step needs to write, and it asks for that
+# permission on its own. Every other step (npm test, the npx download, `diff -r`) then runs
+# without a token that could push to the repository.
 permissions:
-  contents: write
+  contents: read
 
 # 按版本号串行：不同 ref 上的同版本运行会抢同一个 v<version> tag，必须排队，
 # 而不是各建一个（tag 是仓库级唯一的，第二个运行只会失败或推错提交）。
@@ -27,6 +30,8 @@ jobs:
   build:
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
     steps:
       - uses: actions/checkout@v7
 
@@ -69,8 +74,13 @@ jobs:
         run: node scripts/build.mjs --version "${{ steps.meta.outputs.version }}"
 
       # 清单/权限问题要在这里失败，而不是等 AMO 审核几天后才退回。
+      #
+      # Pinned on purpose: the repo has no lockfile (zero dependencies by design), so
+      # `@latest` would let a fresh addons-linter release turn a same-commit re-run red, and
+      # would execute arbitrary just-published npm code in the build job. Bump this
+      # deliberately, with the lint output checked.
       - name: Lint the Firefox package
-        run: npx --yes web-ext@latest lint -s dist/firefox
+        run: npx --yes web-ext@9.2.0 lint -s dist/firefox
 
       # ZIP 也是产物：解出来的文件必须与 dist/<target> 完全一致（unzip 顺带校验 CRC）。
       - name: Verify ZIP integrity
@@ -95,12 +105,29 @@ jobs:
           if-no-files-found: error
           retention-days: 30
 
+  # Publishing is a separate job so that the write token only exists here: the build job above
+  # runs `npm test`, downloads a third-party tool with npx, and diffs the unpacked archives —
+  # none of which should be able to push to the repository.
+  publish:
+    needs: build
+    if: inputs.publish_release
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/download-artifact@v5
+        with:
+          name: lumina-rss-reader-v${{ needs.build.outputs.version }}
+          path: dist
+
       - name: Publish release
-        if: inputs.publish_release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          TAG: v${{ steps.meta.outputs.version }}
-          VER: ${{ steps.meta.outputs.version }}
+          TAG: v${{ needs.build.outputs.version }}
+          VER: ${{ needs.build.outputs.version }}
         run: |
           NOTES="$(mktemp)"
           sed -e "s/<版本>/${VER}/g" RELEASE_NOTES.md > "$NOTES"

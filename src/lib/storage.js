@@ -135,9 +135,19 @@ export function isGraveArticle(articleId, graves) {
 
 /**
  * Persist tombstones for articles that are being deleted.
+ *
+ * `lowPriority` marks tombstones this extension generated on its own (age cleanup, retention
+ * overflow) as opposed to ones standing for a decision the user made (deleting a feed, "clean
+ * up read articles"). Both share the one capped map, and the cap evicts oldest-first, so
+ * without this distinction a busy install's routine churn would push the user's own
+ * tombstones out — and the articles those stood for would come back as brand-new unread
+ * items, which is the exact regression the tombstones exist to prevent. Low-priority entries
+ * are inserted at the *front* of the map so the cap discards them first.
+ *
  * @param {Array<object>} articles rows about to be removed
+ * @param {{lowPriority?: boolean}} [options]
  */
-export function addArticleGraves(articles) {
+export function addArticleGraves(articles, { lowPriority = false } = {}) {
   const rows = (Array.isArray(articles) ? articles : [])
     .filter((article) => article && isNonEmptyString(article.id))
     .map((article) => [article.id, isNonEmptyString(article.feedId) ? article.feedId : '']);
@@ -148,12 +158,24 @@ export function addArticleGraves(articles) {
     // Oldest first, so that after the cap the *newest* deletions are the ones remembered —
     // they are the articles most likely to still be inside their feed's window. (Callers
     // hand us newest-first arrays, which is the order the store keeps.)
+    const added = {};
     for (const [id, feedId] of [...rows].reverse()) {
-      // Re-inserting moves the id to the end, so the map stays ordered by recency.
       delete graves[id];
-      graves[id] = feedId;
+      added[id] = feedId;
     }
-    const capped = capArticleGraves(graves);
+    let next;
+    if (lowPriority) {
+      // Front of the map: `capArticleGraves` keeps the tail, so these go first.
+      next = { ...added };
+      for (const [id, feedId] of Object.entries(graves)) {
+        if (!(id in next)) next[id] = feedId;
+      }
+    } else {
+      // Re-inserting moves the id to the end, so the map stays ordered by recency.
+      for (const [id, feedId] of Object.entries(added)) graves[id] = feedId;
+      next = graves;
+    }
+    const capped = capArticleGraves(next);
     await extApi.storage.local.set({ articleGraves: capped });
     return capped;
   });
@@ -359,7 +381,9 @@ export function sanitizeSettings(raw) {
     rightClickOriginal: merged.rightClickOriginal !== false,
     columnWidths: sanitizeColumnWidths(merged.columnWidths),
     // Out of range (including a value too large for the alarm to ever fire) means "manual":
-    // reporting it as enabled while nothing refreshes is worse than saying it is off.
+    // reporting it as enabled while nothing refreshes is worse than saying it is off. The
+    // `alarms` API accepts any positive period, so an out-of-range value would create an alarm
+    // that never fires — a silent stop that looks like a working setting.
     refreshInterval: Number.isFinite(interval)
       && interval >= REFRESH_INTERVAL_LIMITS.min
       && interval <= REFRESH_INTERVAL_LIMITS.max
@@ -381,9 +405,22 @@ export function sanitizeSettings(raw) {
 }
 
 /**
- * Hard-cap an article body. Truncation lands on a tag boundary when possible so the
- * stored HTML never ends mid-`<tag attr="...` (which would render as stray text).
+ * FNV-1a over a string, as base 36.
+ *
+ * Shared by the body fingerprint and the feed id: both need a cheap, stable, short identity
+ * for a string, and having two hand-copied loops meant a fix to one (or a change of seed)
+ * could silently desynchronise the other. The parser keeps its own copy on purpose — it must
+ * stay free of storage imports to remain unit-testable without a browser.
  */
+function fnv1a(str) {
+  let hash = 2166136261;
+  for (let i = 0; i < str.length; i += 1) {
+    hash ^= str.charCodeAt(i);
+    hash = Math.imul(hash, 16777619);
+  }
+  return (hash >>> 0).toString(36);
+}
+
 /**
  * A tiny fingerprint of an article body, stored on the row.
  *
@@ -401,14 +438,13 @@ export function sanitizeSettings(raw) {
 export function bodyFingerprint(html) {
   const str = typeof html === 'string' ? html : '';
   if (!str) return '';
-  let hash = 2166136261;
-  for (let i = 0; i < str.length; i++) {
-    hash ^= str.charCodeAt(i);
-    hash = Math.imul(hash, 16777619);
-  }
-  return `${str.length}:${(hash >>> 0).toString(36)}`;
+  return `${str.length}:${fnv1a(str)}`;
 }
 
+/**
+ * Hard-cap an article body. Truncation lands on a tag boundary when possible so the
+ * stored HTML never ends mid-`<tag attr="...` (which would render as stray text).
+ */
 export function capBody(html, limit = MAX_BODY_CHARS) {
   if (!html) return '';
   const str = String(html);
@@ -957,6 +993,9 @@ export function maintainStorage(articles = null) {
   return enqueueStorageWrite(async () => {
     let orphans = 0;
     let evicted = 0;
+    // The article list this pass actually read, handed back so the caller's badge recompute
+    // does not deserialise and re-hydrate the whole store a second time for the same rows.
+    let seen = null;
     try {
       // The article list is re-read *inside* the queued job when the caller does not hold a
       // trustworthy one. `pruneOrphanBodies` deletes every `body:<id>` whose article is not in
@@ -965,12 +1004,13 @@ export function maintainStorage(articles = null) {
       // is never fetched again. Re-reading here means the prune sees exactly the state the
       // write queue sees.
       const list = Array.isArray(articles) ? articles : (await getArticlesOnly()).articles;
+      seen = list;
       orphans = await pruneOrphanBodies(list);
       evicted = await trimBodyStorage(list);
     } catch (_) {
       // Housekeeping must never break the caller.
     }
-    return { orphans, evicted };
+    return { orphans, evicted, articles: seen };
   });
 }
 
@@ -1050,12 +1090,7 @@ export async function getStorageUsage() {
 export { normalizeFeedUrl, normalizeFeedInputUrl, feedDedupeKey } from './url.js';
 
 export function makeFeedId(url) {
-  let hash = 2166136261;
-  for (let i = 0; i < url.length; i++) {
-    hash ^= url.charCodeAt(i);
-    hash = Math.imul(hash, 16777619);
-  }
-  return `feed_${(hash >>> 0).toString(36)}`;
+  return `feed_${fnv1a(String(url || ''))}`;
 }
 
 /**

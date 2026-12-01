@@ -36,10 +36,16 @@ export function stalestFirst(feeds) {
  * back-off only applies to whole-list refreshes.
  *
  * @param {Array<object>} feeds stored feed records
- * @param {{targetFeedId?: string|null, now?: number, cooldownMs: number}} options
+ * @param {{targetFeedId?: string|null, now?: number, cooldownMs: number,
+ *   userInitiated?: boolean}} options
+ *   `userInitiated` is true for a button press: the cool-down only throttles scheduled runs,
+ *   because silently fetching nothing on an explicit "refresh all" makes the button look dead.
  * @returns {{due: Array<object>, cooling: number}}
  */
-export function selectFeedsForRefresh(feeds, { targetFeedId = null, now = Date.now(), cooldownMs }) {
+export function selectFeedsForRefresh(
+  feeds,
+  { targetFeedId = null, now = Date.now(), cooldownMs, userInitiated = false }
+) {
   if (!Array.isArray(feeds)) return { due: [], cooling: 0 };
   if (targetFeedId) {
     return { due: feeds.filter((feed) => feed.id === targetFeedId), cooling: 0 };
@@ -50,7 +56,11 @@ export function selectFeedsForRefresh(feeds, { targetFeedId = null, now = Date.n
   for (const feed of stalestFirst(feeds)) {
     const failures = Number(feed.failCount) || 0;
     const lastFetched = Number(feed.lastFetched) || 0;
-    if (failures >= FAIL_COOLDOWN_THRESHOLD && now - lastFetched < cooldownMs) {
+    // The back-off exists to stop a *scheduled* run from hammering a dead feed every cycle.
+    // It must not override the user: pressing "refresh all" on a feed that failed five times
+    // used to fetch nothing at all and answer `{ ok: true, newCount: 0 }`, so the button looked
+    // broken and clicking it again never helped. A single-feed ↻ is exempt for the same reason.
+    if (!userInitiated && failures >= FAIL_COOLDOWN_THRESHOLD && now - lastFetched < cooldownMs) {
       cooling += 1;
       continue;
     }

@@ -180,7 +180,6 @@ a:hover {
   font-weight: 500;
   cursor: pointer;
   transition: background 0.15s ease, border-color 0.15s ease, color 0.15s ease;
-  white-space: nowrap;
 }
 
 .btn:hover:not(:disabled) {
@@ -241,6 +240,10 @@ a:hover {
     background: var(--accent-hover);
     border-color: var(--accent-hover);
   }
+
+  :root:not([data-theme="light"]) .btn-danger:hover:not(:disabled) {
+    color: var(--bg-app);
+  }
 }
 
 .btn-ghost {
@@ -262,6 +265,13 @@ a:hover {
 .btn-danger:hover:not(:disabled) {
   background: var(--danger);
   color: #ffffff;
+}
+
+/* Same trap the `.btn-primary` block above documents: in dark mode `--danger` is a light red,
+   so a white label on it is 2.77:1 — below AA for this 12.5px semibold text. The label goes
+   dark there instead (matching the primary button's treatment). */
+:root[data-theme="dark"] .btn-danger:hover:not(:disabled) {
+  color: var(--bg-app);
 }
 
 .btn-icon {

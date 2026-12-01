@@ -37,6 +37,8 @@ const store = new Map(Object.entries({
 }));
 
 const storageListeners = [];
+// `SELECT_ARTICLE` (a popup click on an already-open reader) arrives through this listener.
+const messageListeners = [];
 globalThis.chrome = {
   runtime: {
     id: 'test-extension',
@@ -49,7 +51,7 @@ globalThis.chrome = {
       }
       return { ok: true };
     },
-    onMessage: { addListener() {} },
+    onMessage: { addListener(fn) { messageListeners.push(fn); } },
     onInstalled: { addListener() {} },
     onStartup: { addListener() {} },
     getPlatformInfo: async () => ({}),
@@ -127,4 +129,61 @@ byId('appShell').querySelectorAll('.nav-item[data-view="unread"]')[0].dispatchEv
 await tick(20);
 assert.equal(cards().length, PAGE_SIZE, 'switching section resets the window instead of re-rendering 1000 cards');
 
-console.log(`LIST CAP SMOKE PASSED: ${TOTAL} articles page to ${MAX_RENDERED_ARTICLES} cards, then explain themselves.`);
+// ---------------------------------------------------------------- a jump past the ceiling
+// A deep link (or a popup click) for an article past `MAX_RENDERED_ARTICLES` used to report
+// success while no `visibleLimit` could bring its card on screen: the reading pane showed the
+// article, the list still showed the first 1000 with nothing highlighted, and `j`/`k` fell
+// back to date order. The reader now narrows to the article's own feed so the target is inside
+// the window it paints.
+const deliver = (message) => new Promise((resolve) => {
+  let replied = false;
+  for (const fn of messageListeners) {
+    const result = fn(message, { id: 'test-extension' }, (payload) => { replied = true; resolve(payload); });
+    if (result === true) return;
+  }
+  if (!replied) resolve(undefined);
+});
+const farId = `a${MAX_RENDERED_ARTICLES + 200}`;
+const toast = byId('toast');
+toast.textContent = '';
+const farReply = await deliver({ type: 'SELECT_ARTICLE', articleId: farId });
+await tick(40);
+assert.equal(farReply?.ok, true, 'the jump reports success');
+// This fixture has one feed holding everything, so narrowing to that feed cannot help — the
+// article is genuinely past the ceiling. The contract is then: open it, and *say* it is not
+// in the rendered window, instead of implying a highlighted card somewhere below.
+assert.equal(
+  byId('articleList').querySelector(`.article-card[data-article-id="${farId}"]`),
+  null,
+  'the unreachable card is not faked into the list'
+);
+assert.equal(
+  toast.textContent,
+  `这篇太旧，不在前 ${MAX_RENDERED_ARTICLES} 篇之内；已打开正文，可用搜索找到它`,
+  'and the reader explains why nothing is highlighted'
+);
+
+// A *second* feed small enough to fit under the ceiling is the case the narrowing is for.
+const smallFeedArticles = Array.from({ length: 5 }, (_, i) => ({
+  id: `s${i}`,
+  feedId: 'f2',
+  title: `Small ${i}`,
+  link: `https://b.test/${i}`,
+  excerpt: '',
+  author: '',
+  publishedAt: now - 500_000 - i * 1000,
+  read: false,
+  starred: false,
+}));
+store.set('feeds', [...store.get('feeds'), { id: 'f2', url: 'https://b.test/rss', title: 'B', folder: '', icon: '', lastFetched: 0 }]);
+store.set('articles', [...store.get('articles'), ...smallFeedArticles]);
+for (const fn of storageListeners) fn({ articles: {}, feeds: {} }, 'local');
+await tick(200);
+const smallReply = await deliver({ type: 'SELECT_ARTICLE', articleId: 's3' });
+await tick(60);
+assert.equal(smallReply?.ok, true, 'the small-feed jump succeeds');
+const smallCard = byId('articleList').querySelector('.article-card[data-article-id="s3"]');
+assert.ok(smallCard, 'and its card is rendered');
+assert.equal(smallCard.classList.contains('selected'), true, 'and selected');
+
+console.log(`LIST CAP SMOKE PASSED: ${TOTAL} articles page to ${MAX_RENDERED_ARTICLES} cards, then explain themselves; a jump past the ceiling narrows the view instead of lying.`);

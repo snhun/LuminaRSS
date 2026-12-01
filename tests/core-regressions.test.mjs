@@ -15,6 +15,7 @@ import {
   MAX_ITEMS_PER_FEED,
 } from '../src/lib/parser.js';
 import { sanitizeHtml, makeExcerpt } from '../src/lib/sanitizer.js';
+import { decodeResponseBytes } from '../src/lib/http.js';
 import { feedDedupeKey, normalizeFeedInputUrl } from '../src/lib/url.js';
 import { describeFeedError, setLanguage } from '../src/lib/i18n.js';
 
@@ -164,6 +165,22 @@ assertLinear('sanitizeHtml on unclosed comments', (n) => `<p>x</p>${'<!--'.repea
 assertLinear('sanitizeHtml on unclosed CDATA', (n) => `<p>x</p>${'<![CDATA['.repeat(n)}`, (s) => sanitizeHtml(s));
 assertLinear('makeExcerpt on unclosed comments', (n) => `<p>x</p>${'<!--'.repeat(n)}`, (s) => makeExcerpt(s));
 assertLinear('stripXmlComments on unclosed comments', (n) => `<rss>${'<!--'.repeat(n)}`, (s) => stripXmlComments(s));
+// The same pass was quadratic on *terminated* comments: the CDATA probe re-scanned to EOF on
+// every comment that was not inside one (the ordinary case), so 32 KB cost 25 ms and 512 KB
+// cost 6 s. 4× input now costs ~4× time instead of ~16×.
+assertLinear(
+  'stripXmlComments on terminated comments',
+  (n) => '<!--a-->'.repeat(n),
+  (s) => stripXmlComments(s)
+);
+// An unclosed raw-text or unrendered element made every occurrence rescan the tail:
+// 50k `<template>` cost 30 s in `sanitizeHtml`, and `makeExcerpt` runs on feed content that
+// can reach the 5 MB ceiling.
+assertLinear('sanitizeHtml on unclosed <template>', (n) => '<template>'.repeat(n), (s) => sanitizeHtml(s));
+assertLinear('sanitizeHtml on unclosed <xmp>', (n) => '<xmp>'.repeat(n), (s) => sanitizeHtml(s));
+assertLinear('makeExcerpt on unclosed <template>', (n) => '<template>'.repeat(n), (s) => makeExcerpt(s));
+// …and the subtree drop still works, so the speed did not come from skipping the work.
+assert.equal(sanitizeHtml('<p>a</p><template>hidden</template><p>b</p>', BASE), '<p>a</p><p>b</p>');
 // And the excerpts still come out right, not just fast.
 assert.equal(makeExcerpt('<p>Hello <b>World</b></p>'), 'Hello World');
 assert.equal(makeExcerpt('<p>a</p><template>hidden</template>'), 'a', 'the excerpt shares the forbidden-tag list');
@@ -359,7 +376,92 @@ assert.equal(
   'a feed: payload that is not a URL does not survive the http(s) gate as a fake subscription'
 );
 
+/* ------------------------------------------------- sanitizer: the masker cannot be fooled */
+
+// `withQuotedValuesMasked` pairs quotes to hide attribute *values* from the name-level passes.
+// A quote sitting *inside* an unquoted value (`x=a"`) is data to the browser but opened a mask
+// here, so every following name-level rule (on*, style, class, srcset, …) ran against a
+// placeholder and left the real text alone — a full bypass of the attribute filter. The scanner
+// now ends a bare value at a quote and flags the tag, so it is dropped rather than rebuilt.
+for (const [payload, why] of [
+  ['<img src=https://ex.com/nope x=a" onerror=alert(1) "b>', 'a handler after a quote inside a bare value'],
+  ['<p x=a" style="position:fixed;inset:0" class="toast" b>y</p>', 'style and class smuggled the same way'],
+  ['<img src=https://ex.com/nope x=a\' onerror=alert(1) \'b>', 'the single-quote spelling'],
+]) {
+  const out = sanitizeHtml(payload, BASE);
+  assert.equal(/onerror|onload/i.test(out), false, `${why} is not emitted`);
+  assert.equal(/style=|class=/.test(out), false, `${why}: no style/class survives`);
+}
+// Ordinary markup that merely contains an apostrophe is still handled, not thrown away.
+assert.equal(
+  sanitizeHtml('<p title="it\'s fine">x</p>', BASE),
+  '<p title="it\'s fine">x</p>',
+  'a quoted apostrophe does not trip the masker'
+);
+
+// `String.replace` expands `$&` / `$'` / `` $` `` / `$$` in a *string* replacement, and the
+// lazy-image promotion built its replacement from feed-controlled URL text: an image URL
+// containing `$&` emitted a raw `"` mid-tag and shredded the rebuilt element.
+const dollarSrc = sanitizeHtml('<img src="#" data-src="https://ex.com/i.png?$&">', BASE);
+assert.ok(dollarSrc.includes('src="https://ex.com/i.png?$&amp;"'), 'a `$&` in a promoted URL stays literal');
+assert.equal(
+  (dollarSrc.match(/"/g) || []).length % 2,
+  0,
+  'and the rebuilt tag has balanced quotes'
+);
+
+// An unquoted URL value ends at whitespace, not at `=`: excluding it truncated every query
+// string to its first parameter and left the rest as junk attributes.
+assert.ok(
+  sanitizeHtml('<a href=https://ex.com/s?q=1&x=2>t</a>', BASE)
+    .includes('href="https://ex.com/s?q=1&amp;x=2"'),
+  'an unquoted query string survives intact'
+);
+
+/* --------------------------------------------------------------- http: charset fallback */
+
+// Strict UTF-8 rejects the whole document over one bad byte, and GB18030 accepts almost any
+// byte stream — so a single stray Windows-1252 byte used to re-decode a good UTF-8 feed as
+// GB18030 and turn every Chinese character into mojibake. The two decodings are now compared
+// and UTF-8 wins unless GB18030 is clearly the better fit.
+const utf8WithStrayByte = (() => {
+  const text = '<title>China\u2019 Daily \u4e2d\u6587\u6807\u9898</title>';
+  const bytes = Buffer.from(text, 'utf8');
+  const at = bytes.indexOf(Buffer.from('\u2019', 'utf8'));
+  return Buffer.concat([bytes.subarray(0, at), Buffer.from([0x92]), bytes.subarray(at + 3)]);
+})();
+const recovered = decodeResponseBytes(utf8WithStrayByte, '');
+assert.ok(recovered.includes('\u4e2d\u6587\u6807\u9898'), 'one stray byte does not destroy the rest of a UTF-8 document');
+// A genuinely GBK-encoded body (no declaration) still decodes as Chinese.
+assert.equal(
+  decodeResponseBytes(Buffer.from([0xD6, 0xD0, 0xCE, 0xC4]), ''),
+  '\u4e2d\u6587',
+  'undeclared GBK still decodes correctly'
+);
+
+/* ------------------------------------------------- parser: a long prolog is not a non-feed */
+
+// Format detection used to look only at the first 8 KB (comments stripped after the slice), so
+// a feed with a long header comment had no root element left and threw "Unsupported feed
+// format" on *every* refresh, forever.
+for (const size of [9000, 20000]) {
+  const longProlog = '<!--' + 'x'.repeat(size) + '-->' + '<rss version="2.0"><channel><title>T</title>'
+    + '<item><title>A</title></item></channel></rss>';
+  assert.equal(parseFeed(longProlog, 'https://e.test/feed').title, 'T', `a ${size}-byte comment does not hide the root`);
+}
+// A commented-out feed must still not win over the real one.
+assert.equal(
+  parseFeed('<!--<rss version="2.0"></rss>--><feed xmlns="http://www.w3.org/2005/Atom"><title>Real</title></feed>', 'https://e.test/feed').title,
+  'Real',
+  'a commented-out root does not decide the format'
+);
+// Non-feeds are still rejected.
+assert.throws(() => parseFeed('<html><body>hi</body></html>', 'https://e.test/'), /Unsupported feed format/);
+
 console.log('CORE REGRESSIONS PASSED: quoted values are data (10 corruption cases + 2 handler cases + sloppy spacing), '
+  + 'the attribute masker cannot be fooled by a quote inside a bare value, `$&` in a promoted URL stays literal, '
+  + 'an unquoted query string survives, one stray byte does not mojibake a UTF-8 feed (and undeclared GBK still decodes), '
+  + 'a long prolog does not hide the root element, '
   + 'bounded scans fail closed (6 over-long runs + the scan-window tail) while a multi-KB inline data-URI image still renders, raw-text closed/unclosed split, '
   + 'linear comment and CDATA scans in all four passes, CDATA cannot hijack titles/links in RSS or Atom, '
   + 'Atom rel token matching, Atom content-type defaults, item ids stable across a channel-link move, '

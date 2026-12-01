@@ -284,6 +284,17 @@ html, body {
   color: #ffffff;
 }
 
+/* Dark mode's `--danger` is a light red: a white glyph on it is 2.77:1. */
+:root[data-theme="dark"] .feed-error-dot.is-persistent {
+  color: var(--bg-app);
+}
+
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) .feed-error-dot.is-persistent {
+    color: var(--bg-app);
+  }
+}
+
 .feed-right {
   display: flex;
   align-items: center;
@@ -1005,6 +1016,18 @@ html, body {
   color: #ffffff;
 }
 
+/* In dark mode `--accent` is a light orange, so the white label above drops to 2.80:1. The
+   label goes dark there (6.27:1), the same flip `.btn-primary` uses. */
+:root[data-theme="dark"] .source-pill:hover {
+  color: var(--bg-app);
+}
+
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) .source-pill:hover {
+    color: var(--bg-app);
+  }
+}
+
 .meta-text {
   color: var(--text-muted);
 }
@@ -1346,6 +1369,14 @@ button.filter-group-head:hover {
 .rule-tag-markRead {
   color: var(--accent-text);
   background: var(--accent-soft);
+  border-color: transparent;
+}
+
+/* A rule the engine could not run as written. Same danger palette as the other warnings, so
+   it reads as "needs attention" rather than as another neutral descriptor chip. */
+.rule-tag-problem {
+  color: var(--danger-ink);
+  background: var(--danger-soft);
   border-color: transparent;
 }
 

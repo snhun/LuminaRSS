@@ -183,6 +183,9 @@ function renderAllUnsafe() {
     lastI18nLang = getLanguage();
     applyI18nToDOM();
   }
+  // The window title is not a `[data-i18n]` node, so the pass above never touched it and an
+  // English popup kept a Chinese tab title (the reader already syncs its own).
+  document.title = t('appName');
   els.langToggleBtn.textContent = languageSwitchLabel();
   updateThemeButton();
 

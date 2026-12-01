@@ -518,6 +518,34 @@ assert.equal(state.articles.filter((a) => bulkFeedIds.has(a.feedId)).length, 102
 const unreadTotal = state.articles.filter((a) => !a.read).length;
 assert.equal(badge.text, unreadTotal > 999 ? '999+' : String(unreadTotal), 'the badge is recomputed once at the end');
 
+// An import must fetch what it added through the *batched* pipeline, not as one independent
+// refresh per feed. The per-feed path skips `fetchFeedBatch`, so a 30-feed OPML used to open
+// 30 concurrent requests and rewrite the whole store 30 times (49 MB written for a 1.5 MB
+// library). Batching makes the number of commits a function of the batch size, not the feed
+// count — so an import larger than one batch still commits only a handful of times.
+const importUrls = Array.from({ length: 30 }, (_v, i) => `https://imp${i}.example/rss`);
+for (const [i, url] of importUrls.entries()) {
+  routes.set(url, feedResponse(rss(`Import feed ${i}`, [
+    { ...twoItems[0], title: `Imp ${i}`, guid: `imp-${i}-1`, link: `https://imp${i}.example/1` },
+  ])));
+}
+const writesBeforeImport = storageWrites;
+res = await send({ type: 'IMPORT_FEEDS', entries: importUrls.map((url, i) => ({ url, title: `Imp ${i}` })) });
+assert.equal(res.added, 30, 'the import accepts all 30 feeds');
+await waitFor(() => snapshot().feeds.filter((f) => f.url.includes('imp')).every((f) => f.lastFetched > 0));
+const importWrites = storageWrites - writesBeforeImport;
+assert.ok(
+  importWrites <= 4,
+  `a 30-feed import must commit in batches, not once per feed (wrote ${importWrites}×)`
+);
+const importFeedIds = new Set(snapshot().feeds.filter((f) => f.url.includes('imp')).map((f) => f.id));
+assert.equal(importFeedIds.size, 30, 'and every imported feed is stored');
+assert.equal(
+  snapshot().articles.filter((a) => importFeedIds.has(a.feedId)).length,
+  30,
+  'and each one contributed its article'
+);
+
 // ---------------------------------------------------------------- 17. age-based cleanup
 state = snapshot();
 const anchorFeedId = state.feeds[0].id;

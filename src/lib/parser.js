@@ -178,14 +178,21 @@ export function stripXmlComments(xml) {
   if (!xml || !xml.includes('<!--')) return xml || '';
   const parts = [];
   let i = 0;
+  // Hoisted out of the loop on purpose. Probing `<![CDATA[` from `i` on every comment is
+  // quadratic for a document that has comments but no CDATA (the ordinary case): each miss
+  // scans to EOF. Measured 32 KB = 25 ms, 256 KB = 1.5 s, so a 5 MB feed never finished.
+  // Keeping the next marker position cached makes the whole walk linear.
+  let nextCdata = xml.indexOf('<![CDATA[');
   for (;;) {
     const comment = xml.indexOf('<!--', i);
     if (comment === -1) {
       parts.push(xml.slice(i));
       return parts.join('');
     }
-    // A `<!--` that sits inside a CDATA section belongs to that section's text.
-    const cdata = xml.indexOf('<![CDATA[', i);
+    // A `<!--` that sits inside a CDATA section belongs to that section's text. Re-probe only
+    // once the cached marker has been passed, so a miss costs one scan for the whole document.
+    if (nextCdata !== -1 && nextCdata < i) nextCdata = xml.indexOf('<![CDATA[', i);
+    const cdata = nextCdata;
     if (cdata !== -1 && cdata < comment) {
       const cdataEnd = xml.indexOf(']]>', cdata + 9);
       if (cdataEnd === -1) {
@@ -194,6 +201,7 @@ export function stripXmlComments(xml) {
       }
       parts.push(xml.slice(i, cdataEnd + 3));
       i = cdataEnd + 3;
+      nextCdata = xml.indexOf('<![CDATA[', i);
       continue;
     }
     parts.push(xml.slice(i, comment));
@@ -701,21 +709,45 @@ function parseRss(xml, feedUrl, maxItems, idBase) {
  * the feed was parsed as Atom, produced zero entries and was stored as an empty subscription.
  */
 function detectFeedFormat(xml) {
-  // 8 KB covers any realistic prolog (declaration, DOCTYPE, comments); comments are removed
-  // first so a commented-out `<rss>` cannot win.
-  const head = xml.slice(0, 8192).replace(/<!--[\s\S]*?-->/g, '');
-  const root = head.match(/<([a-zA-Z_][\w:.-]*)[\s/>]/);
+  // Comments are removed first so a commented-out `<rss>` cannot win. A fixed 8 KB window used
+  // to be the whole story, and a feed whose header carried a long comment (a licence blurb, an
+  // XSLT preamble) had no root element left inside it: `parseFeed` then threw "Unsupported feed
+  // format" on every single refresh, forever. The window is now only a fast path — when it
+  // yields nothing, the scan continues over the prolog until the real root element shows up.
+  let root = findRootElement(xml.slice(0, 8192).replace(/<!--[\s\S]*?-->/g, ''));
+  if (!root) root = findRootElement(xml);
   if (!root) return { format: '', prefix: '' };
   // Compare the *local* name: a namespace prefix is a serialisation detail, not a format
   // signal, and `<atom:feed xmlns:atom="…Atom">` is a perfectly ordinary Atom document. RSS
   // 1.0's `rdf:RDF` root was already special-cased; this generalises it.
-  const parts = root[1].toLowerCase().split(':');
+  const parts = root.toLowerCase().split(':');
   const name = parts[parts.length - 1];
   const prefix = parts.length > 1 ? parts[0] : '';
   if (name === 'feed') return { format: 'atom', prefix };
   // RSS 1.0 spells its root `rdf:RDF`; the channel/item elements inside it are unprefixed.
   if (name === 'rss' || name === 'rdf' || name === 'channel') return { format: 'rss', prefix: '' };
   return { format: '', prefix: '' };
+}
+
+/**
+ * First real element name in `text`, skipping the prolog (declaration, DOCTYPE, comments).
+ *
+ * The declaration and doctype are matched as whole constructs rather than by dropping every
+ * `<…>`: a `>` inside a DOCTYPE internal subset is legal and would otherwise truncate it,
+ * leaving the subset's own `<` as the "root".
+ */
+function findRootElement(text) {
+  if (!text) return '';
+  const prolog = /^\s*(?:<\?[\s\S]*?\?>|<!DOCTYPE[^>[]*(?:\[[\s\S]*?\])?\s*>|<!--[\s\S]*?-->)/gi;
+  let from = 0;
+  for (;;) {
+    prolog.lastIndex = from;
+    const skipped = prolog.exec(text);
+    if (!skipped || skipped.index !== from) break;
+    from = prolog.lastIndex;
+  }
+  const match = /<([a-zA-Z_][\w:.-]*)[\s/>]/.exec(text.slice(from));
+  return match ? match[1] : '';
 }
 
 /**

@@ -1145,6 +1145,22 @@ assert.ok(!/^  push:/m.test(workflowYml), 'pushes must not trigger the workflow 
 assert.ok(!/^  pull_request:/m.test(workflowYml), 'the workflow must stay manual-only');
 assert.match(workflowYml, /^  workflow_dispatch:/m, 'manual dispatch must stay available');
 
+// The parts that break a *release* rather than a build. Nothing above asserted these, so
+// deleting the write permission or the token made `gh release create` 403 at tag time while
+// every suite stayed green.
+assert.match(workflowYml, /permissions:\s*\n\s*contents:\s*read/, 'the build job must run read-only');
+assert.match(workflowYml, /permissions:\s*\n\s*contents:\s*write/, 'the publish job needs contents: write');
+assert.match(workflowYml, /GH_TOKEN:\s*\$\{\{\s*secrets\.GITHUB_TOKEN\s*\}\}/, 'publishing needs the token');
+assert.match(workflowYml, /run:\s*npm test\b/, 'the workflow must run the test suite');
+// Publishing runs in its own job so the write token cannot leak into the build steps.
+assert.match(workflowYml, /^  publish:/m, 'publishing is a separate job');
+assert.match(workflowYml, /needs:\s*build/, 'the publish job must depend on the build');
+// A third-party tool pulled with `@latest` could flip a re-run from green to red and runs
+// arbitrary just-published code, so the version is pinned.
+const webExtRef = workflowYml.match(/npx[^\n]*web-ext@([^\s]+)/);
+assert.ok(webExtRef, 'the workflow lints the Firefox package');
+assert.ok(/^\d+\.\d+\.\d+$/.test(webExtRef[1]), `web-ext must be pinned to an exact version, got @${webExtRef[1]}`);
+
 // 29. A single refresh write is bounded: bodies are written newest-first within a budget
 for (const key of [...memStore.keys()]) {
   if (key.startsWith('body:')) memStore.delete(key);
@@ -1559,6 +1575,28 @@ const allCooling = selectFeedsForRefresh(
 );
 assert.equal(allCooling.due.length, 0);
 assert.equal(allCooling.cooling, 2);
+
+// A *manual* "refresh all" outranks the back-off. The cool-down exists to stop a scheduled
+// run from hammering a dead feed every cycle; applying it to a button press meant the user got
+// `{ ok: true, newCount: 0 }` and nothing fetched, so the button looked broken and pressing it
+// again never helped. (The single-feed ↻ was already exempt for the same reason.)
+const manualAll = selectFeedsForRefresh(schedFeeds, {
+  now: schedNow,
+  cooldownMs: cooldown,
+  userInitiated: true,
+});
+assert.deepEqual(
+  new Set(manualAll.due.map((f) => f.id)),
+  new Set(['healthy', 'recovering', 'cooling', 'retry-due']),
+  'a user-initiated refresh retries cooling feeds instead of silently skipping them'
+);
+assert.equal(manualAll.cooling, 0);
+// …while the scheduled run still backs off (the default must not have flipped).
+assert.equal(
+  selectFeedsForRefresh(schedFeeds, { now: schedNow, cooldownMs: cooldown }).cooling,
+  1,
+  'the scheduled path still honours the back-off'
+);
 
 // Stalest first, ties keep their input order
 assert.deepEqual(

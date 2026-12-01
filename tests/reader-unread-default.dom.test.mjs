@@ -249,4 +249,53 @@ assert.deepEqual(
 );
 assert.equal(byId('settingInterval').value, '60');
 
-console.log('UNREAD-BY-DEFAULT SMOKE PASSED: opening view, section counters, matched/total pair, refused bulk writes, caught-up escape button, settings round trip, custom interval.');
+
+// ---------------------------------------------------------------- own write leaves the view
+// The flags echo for this tab's *own* read write arrives with the rows already patched in
+// memory, so "did anything change" is false. Skipping the render on that signal left the
+// article the user had just opened sitting in the Unread list for the rest of the session,
+// while the sidebar badge (and the toolbar badge) counted it as read — two counters on one
+// screen disagreeing. The list has to be repainted even when the overlay itself was a no-op.
+{
+  // Back to a known state: three unread rows, unread view, nothing selected.
+  for (const article of store.get('articles')) article.read = false;
+  store.set('articleFlags', {});
+  for (const listener of storageListeners) {
+    listener({ articles: {}, articleFlags: { newValue: {} }, feeds: {} }, 'local');
+  }
+  await tick(200);
+  navItem('unread').dispatchEvent({ type: 'click', target: navItem('unread') });
+  await tick(40);
+  assert.equal(titles().length, 3, 'premise: the unread view lists all three again');
+
+  const firstCard = byId('articleList').querySelectorAll('.article-card[data-article-id]')[0];
+  const openedId = firstCard.dataset.articleId;
+  const openedTitle = firstCard.querySelector('.card-title').textContent;
+  firstCard.dispatchEvent({ type: 'click', target: firstCard });
+  await tick(40);
+
+  // The background now echoes the write it made for this tab. Its table matches what the tab
+  // already applied optimistically, so `applyFlagsTable` reports no change — the exact case
+  // the early return used to short-circuit.
+  for (const article of store.get('articles')) {
+    if (article.id === openedId) article.read = true;
+  }
+  store.set('articleFlags', { [openedId]: 1 });
+  for (const listener of storageListeners) {
+    listener({ articleFlags: { newValue: { [openedId]: 1 } } }, 'local');
+  }
+  await tick(60);
+
+  assert.equal(
+    titles().includes(openedTitle),
+    false,
+    'the article that was just read leaves the unread list, even on this tab\'s own echo'
+  );
+  assert.equal(
+    byId('listCount').textContent,
+    byId('countUnread').textContent,
+    'and the header count agrees with the sidebar badge'
+  );
+}
+
+console.log('UNREAD-BY-DEFAULT SMOKE PASSED: opening view, section counters, matched/total pair, refused bulk writes, caught-up escape button, settings round trip, custom interval, own-write repaint.');

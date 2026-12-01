@@ -46,6 +46,7 @@ import {
   describeListCount,
   fitColumnsToViewport,
   listWindow,
+  MAX_RENDERED_ARTICLES,
 } from './lib/view.js';
 import {
   setLanguage,
@@ -1268,12 +1269,18 @@ function renderArticleList() {
   }
 
   // In the hidden view the notice would just describe the list itself.
-  if (hiddenCount > 0 && ui.view !== 'hidden') {
+  //
+  // The number comes from the *global* hidden count, not this view's, because the notice opens
+  // the global hidden list: "2 hidden · view" over a feed view that hid 2 while the list it
+  // opened showed 40 reads as a broken counter. The view-scoped count is what decides whether
+  // to show the notice at all (nothing in this view was hidden -> nothing to explain).
+  const globalHidden = currentCounts().hiddenCount;
+  if (hiddenCount > 0 && ui.view !== 'hidden' && globalHidden > 0) {
     const notice = document.createElement('button');
     notice.type = 'button';
     notice.className = 'hidden-notice';
     notice.dataset.listAction = 'show-hidden';
-    notice.textContent = t('filterHiddenNotice', { n: hiddenCount });
+    notice.textContent = t('filterHiddenNotice', { n: globalHidden });
     frag.appendChild(notice);
   }
 
@@ -1966,6 +1973,15 @@ function renderFilterRulesList() {
     return;
   }
 
+  // A rule the engine could not run as written (catastrophic backtracking, bad syntax, an
+  // unsupported flag) is reported on its own row. The compiler has always collected these in
+  // `compiledRules.problems`, but nothing displayed them: a downgraded rule looked exactly like
+  // a rule with no hits, and "my rule does nothing" had no explanation anywhere in the UI.
+  const problemsByRule = new Map();
+  for (const problem of compiledRules.problems || []) {
+    if (problem && problem.id) problemsByRule.set(problem.id, problem.reason);
+  }
+
   const frag = document.createDocumentFragment();
   for (const rule of state.filterRules) {
     const item = document.createElement('div');
@@ -2005,6 +2021,18 @@ function renderFilterRulesList() {
       : t('filterScopeAll');
 
     tags.append(actionTag, fieldTag, scopeTag);
+
+    const problem = rule.enabled === false ? null : problemsByRule.get(rule.id);
+    if (problem) {
+      const problemTag = document.createElement('span');
+      problemTag.className = 'rule-tag rule-tag-problem';
+      const key = problem === 'unsafe'
+        ? 'ruleProblemUnsafe'
+        : (problem === 'flags' ? 'ruleProblemFlags' : 'ruleProblemSyntax');
+      problemTag.textContent = t(key);
+      problemTag.title = t(key);
+      tags.append(problemTag);
+    }
     info.append(patternEl, tags);
 
     const delBtn = document.createElement('button');
@@ -3218,6 +3246,38 @@ async function jumpToArticle(articleId) {
   // The target may sit past the current page window (or behind the search we just cleared).
   const { items } = getFilteredArticlesWithStats();
   const index = items.findIndex((article) => article.id === articleId);
+  if (index >= MAX_RENDERED_ARTICLES) {
+    // Beyond the render ceiling no `visibleLimit` can bring the card on screen (the list stops
+    // at MAX_RENDERED_ARTICLES). Reporting success anyway showed the article in the reading
+    // pane with nothing highlighted in a list that still said "showing the first 1000", and
+    // `j`/`k` then fell back to date order.
+    //
+    // Narrowing to the article's own feed puts it inside the window *when that feed is small
+    // enough*; a single feed can hold more than the ceiling too. Either way the reader now
+    // says what happened instead of leaving the user to wonder why nothing is highlighted.
+    const art = articleById.get(articleId);
+    if (art && art.feedId) {
+      ui.view = `feed:${art.feedId}`;
+      updateActiveNavSelection();
+      const narrowed = getFilteredArticlesWithStats();
+      const narrowedIndex = narrowed.items.findIndex((item) => item.id === articleId);
+      if (narrowedIndex >= 0 && narrowedIndex < MAX_RENDERED_ARTICLES) {
+        ui.visibleLimit = Math.max(PAGE_SIZE, Math.ceil((narrowedIndex + 1) / PAGE_SIZE) * PAGE_SIZE);
+        renderArticleList();
+        await selectArticle(articleId);
+        return true;
+      }
+      // The feed alone still exceeds the ceiling: the article is genuinely unreachable in the
+      // list, so open it and say so rather than implying it is selected somewhere below.
+      ui.view = 'all';
+      updateActiveNavSelection();
+      ui.visibleLimit = MAX_RENDERED_ARTICLES;
+      renderArticleList();
+      await selectArticle(articleId);
+      showToast(t('jumpBeyondCap', { shown: MAX_RENDERED_ARTICLES }));
+      return true;
+    }
+  }
   ui.visibleLimit = index >= 0
     ? Math.max(PAGE_SIZE, Math.ceil((index + 1) / PAGE_SIZE) * PAGE_SIZE)
     : PAGE_SIZE;
@@ -3270,14 +3330,18 @@ extApi.storage.onChanged.addListener((changes, area) => {
     && !STORAGE_DATA_KEYS.some((key) => key !== 'articleFlags' && changes[key]);
   if (flagOnly) {
     // A missing `newValue` means the key was removed, i.e. every flag was cleared.
-    const changed = applyFlagsTable(state.articles, changes.articleFlags.newValue || {});
+    applyFlagsTable(state.articles, changes.articleFlags.newValue || {});
     // Marks this tab has queued or in flight must survive another context's write, otherwise
     // an article the user just opened (or starred) flips back until the write lands.
     overlayOptimisticMarks(state.articles);
     // `changed` only reports "some row differs from the incoming table", which the overlay may
-    // have just undone. Rendering anyway is cheap: the list repaint is skipped on an unchanged
-    // signature, while the counts are recomputed from the post-overlay state.
-    if (!changed) return;
+    // have just undone. It is deliberately NOT used to skip the render: this tab's own write
+    // echoes back with the flags already applied in memory (`changed === false`), and in the
+    // Unread view the article the user just opened has to leave the list. Returning early here
+    // left it listed for the rest of the session while the sidebar badge counted it as read, so
+    // the two counters on screen contradicted each other. Rendering is cheap: the list repaint
+    // is skipped on an unchanged signature, while the counts are recomputed from the
+    // post-overlay state.
     builtinHitsCache = null;
     rebuildIndexes();
     renderAll(false);

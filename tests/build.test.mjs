@@ -391,7 +391,16 @@ try {
     'data_collection_permissions is only honoured from Firefox 140, so a lower strict_min_version would silently drop the declaration'
   );
   assert.deepEqual(gecko.data_collection_permissions, { required: ['none'] }, 'the no-data-collection declaration stays in the package');
-  assert.equal(gecko.strict_min_version, '140.0', 'and the minimum is the exact first supported version');
+  assert.equal(gecko.strict_min_version, '140.0', 'and the desktop minimum is the exact first supported version');
+  // `data_collection_permissions` only landed for Firefox for Android in 142, so declaring it
+  // with a 140 Android floor makes addons-linter warn and silently drops the declaration on
+  // Android 140-141. The Android floor is raised separately so desktop reach stays at 140.
+  const android = firefoxManifest.browser_specific_settings.gecko_android;
+  assert.ok(android, 'an Android-specific floor is declared');
+  assert.ok(
+    Number(android.strict_min_version.split('.')[0]) >= 142,
+    'data_collection_permissions needs Android 142, so a lower gecko_android floor would drop it there'
+  );
 } finally {
   fs.rmSync(TMP, { recursive: true, force: true });
 }

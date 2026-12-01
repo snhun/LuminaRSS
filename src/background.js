@@ -797,9 +797,14 @@ function mergeFeedResults(fetchResults, { final = true } = {}) {
 
     // Recorded before the write: a tombstone for an article that is still stored is harmless
     // (the next merge simply drops it), while a deletion without one comes straight back.
-    if (expiredArticles) await addArticleGraves(expiredArticles);
+    // Both are machine-generated: they stand for "this fell out of a window", not for a
+    // decision the user made, so they are recorded at low priority and the cap discards them
+    // before it would ever discard a tombstone that protects a deliberate deletion.
+    if (expiredArticles) await addArticleGraves(expiredArticles, { lowPriority: true });
     // Same rule for the rows retention evicted while merging this batch.
-    if (retentionEvictions.length > 0) await addArticleGraves(retentionEvictions);
+    if (retentionEvictions.length > 0) {
+      await addArticleGraves(retentionEvictions, { lowPriority: true });
+    }
 
     // A non-deferred save pays for the orphan sweep, the storage-budget pass and the badge as
     // part of its own write; a deferred one does not. `maintained` reports which happened, so
@@ -848,11 +853,26 @@ async function refreshFeedsJob(targetFeedId = null, isBackground = false, option
   const initialState = await getStorageState();
   setLanguage(initialState.settings.lang);
 
+  // An OPML import adds up to `MAX_FEEDS` subscriptions at once. Refreshing them one at a time
+  // bypassed every bound the batch pipeline exists for: 30 imported feeds opened 30 sockets,
+  // held 30 parsed payloads in the worker, and rewrote the whole store once per feed. A set of
+  // ids therefore goes through the same batched, concurrency-limited path as a whole-list run.
+  const onlyIds = Array.isArray(options.onlyFeedIds) && options.onlyFeedIds.length > 0
+    ? new Set(options.onlyFeedIds)
+    : null;
+
   // Stalest first, minus feeds that are backing off after repeated failures.
-  const { due: targetFeeds, cooling } = selectFeedsForRefresh(initialState.feeds, {
+  const { due, cooling } = selectFeedsForRefresh(initialState.feeds, {
     targetFeedId,
     cooldownMs: cooldownMsFor(initialState.settings.refreshInterval),
+    // A manual "refresh all" outranks the failure back-off; only the scheduled run backs off.
+    userInitiated: !isBackground,
   });
+  // Newly imported feeds are exempt from the back-off (they have never failed) and keep their
+  // import order rather than being sorted stalest-first, which is all zero anyway.
+  const targetFeeds = onlyIds
+    ? initialState.feeds.filter((feed) => onlyIds.has(feed.id))
+    : due;
 
   if (targetFeeds.length === 0) {
     return { newCount: 0, errors: [], skipped: 0, cooling };
@@ -904,8 +924,11 @@ async function refreshFeedsJob(targetFeedId = null, isBackground = false, option
       // snapshot taken here let a concurrent mutation (a per-feed refresh, an add, an import)
       // write a body that this sweep then deleted as an orphan, and painted a badge from rows
       // the store no longer had.
-      await maintainStorage();
-      await updateUnreadBadge();
+      const maintained = await maintainStorage();
+      // Reuse the rows `maintainStorage` already read: passing them avoids a second full
+      // deserialise + re-hydrate of the store just to recount the badge (measured 2 extra
+      // reads and ~3 MB of parsing on an idle 4 800-article refresh).
+      await updateUnreadBadge(maintained.articles || undefined);
     } catch (_) {
       // Housekeeping is best-effort; the next run tries again.
     }
@@ -951,6 +974,19 @@ const activeFeedRefreshes = new Map();
 
 function refreshFeeds(targetFeedId = null, isBackground = false, options = {}) {
   const force = options.force === true;
+  // A targeted set of ids (an import) is a full-list-shaped job: it uses the batched pipeline
+  // and must not be deduped per feed, but it also must not occupy the `activeFullRefresh` slot
+  // and swallow a real whole-list run (or be swallowed by one that predates the import).
+  //
+  // The length check matters: `[]` is truthy, and without it an empty id list would take this
+  // branch and then fall through to `due` inside the job — silently turning "refresh nothing"
+  // into a full refresh.
+  const onlyFeedIds = Array.isArray(options.onlyFeedIds) && options.onlyFeedIds.length > 0
+    ? options.onlyFeedIds
+    : null;
+  if (onlyFeedIds) {
+    return runRefreshFeeds(null, isBackground, { onlyFeedIds });
+  }
   if (targetFeedId && !force) {
     const running = activeFeedRefreshes.get(targetFeedId);
     if (running) return running;
@@ -1046,10 +1082,14 @@ async function importFeedList(entries) {
   // A whole-list run dedupes into `activeFullRefresh` and hands back the job that is already
   // running — but that job snapshotted its feed list before this import committed, so it can
   // never include the new subscriptions, and nothing re-runs afterwards. In manual mode
-  // (`refreshInterval: 0`) they then stayed empty until the user refreshed by hand. Per-feed
-  // refreshes are deduped by id and do not collapse into the full-list slot.
-  for (const feedId of result.addedFeedIds || []) {
-    refreshFeeds(feedId, false).catch(() => {});
+  // (`refreshInterval: 0`) they then stayed empty until the user refreshed by hand.
+  //
+  // One batched job for all of them, not one job per feed: the per-feed path skips
+  // `fetchFeedBatch`, so importing a 100-feed OPML opened 100 concurrent requests, held every
+  // parsed payload in the worker at once, and rewrote the whole store 100 times.
+  const addedIds = result.addedFeedIds || [];
+  if (addedIds.length > 0) {
+    refreshFeeds(null, false, { onlyFeedIds: addedIds }).catch(() => {});
   }
   return { added: result.added, limitSkipped: result.limitSkipped, max: MAX_FEEDS };
 }
@@ -1062,7 +1102,7 @@ function pruneArticlesNow(days) {
     const state = await getStorageState();
     const { kept, expired } = partitionExpiredArticles(state.articles, windowDays);
     if (expired.length === 0) return { removed: 0 };
-    await addArticleGraves(expired);
+    await addArticleGraves(expired, { lowPriority: true });
     await saveFeedsAndArticles(state.feeds, kept, null, true, state.filterRules);
     return { removed: expired.length };
   });
@@ -1082,7 +1122,7 @@ function applyRetentionNow(maxPerFeed) {
     // again (or a feed that simply keeps publishing) re-ingested the dropped items as brand-new
     // unread articles: the unread badge jumped and the next background run announced "N new
     // articles" for posts the user had already read. Every other path already does this.
-    await addArticleGraves(trimmed.dropped);
+    await addArticleGraves(trimmed.dropped, { lowPriority: true });
     await saveFeedsAndArticles(state.feeds, trimmed.kept, null, true, state.filterRules);
     return { removed: trimmed.removed };
   });

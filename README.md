@@ -9,7 +9,8 @@
 
 ## 中文
 
-流光 RSS 是一款浏览器扩展阅读器，支持 **Chrome / Edge / Brave / Arc** 与 **Firefox 140+**。
+流光 RSS 是一款浏览器扩展阅读器，支持 **Chrome / Edge / Brave / Arc** 与 **Firefox 140+**
+（Firefox for Android 需 142+：`data_collection_permissions` 从 142 才被识别）。
 它为订阅而设计：没有账号、没有服务器、没有推荐算法，所有数据都留在你自己的浏览器里。
 
 ### 主要功能
@@ -79,7 +80,8 @@
 
 ## English
 
-Lumina RSS is a browser extension feed reader for **Chrome / Edge / Brave / Arc** and **Firefox 140+**.
+Lumina RSS is a browser extension feed reader for **Chrome / Edge / Brave / Arc** and **Firefox 140+**
+(Firefox for Android needs 142+, the first version that understands `data_collection_permissions`).
 It is built for subscribing: no account, no server, no recommendation feed — everything stays in your browser.
 
 ### Features
@@ -158,7 +160,7 @@ npm test                          # 单元测试 + 语法/清单/构建校验
 node scripts/build.mjs            # 产出 dist/ 下的 Chromium 与 Firefox 包（版本见下文）
 ```
 
-`npm test` 逐个子进程跑 14 个套件，任何一个失败即中断并退出非零。测试构建全部落在系统临时
+`npm test` 逐个子进程跑 17 个套件，任何一个失败即中断并退出非零。测试构建全部落在系统临时
 目录（`buildAll(version, outDir)`），**不会动你本地的 `dist/`**。
 
 - 代码分层：`src/background.js`（抓取与状态）、`src/reader.js` + `src/popup.js`（界面）、
@@ -202,6 +204,22 @@ node scripts/build.mjs            # 产出 dist/ 下的 Chromium 与 Firefox 包
   `parser.js` / `opml.js` 有同一类问题（未闭合的 `<link`、`<outline`、`<title`，以及正文里
   根本没有 `>` 的情况），修法一致：**裸值字符类一律排除 `<`**。
   这些都有测试守着，`npm test` 会按时间预算判定，退化即失败。
+- **机器生成的墓碑是"低优先级"，用户删的才是保护对象**。清理旧文章、降低保留上限都会写下
+  墓碑（记住"这篇别再抓回来"），它们和用户主动删除共用一个 20000 条的环形上限。按插入顺序
+  淘汰的话，一个更新频繁的订阅源每轮刷新都在写新墓碑，几十轮之后就会把用户自己删的那批挤出去
+  ——那些文章于是以"全新未读"的身份复活，还弹通知。现在**自动清理/保留淘汰写入的墓碑插在队首**，
+  上限永远先丢它们；用户删的留在队尾，实测连灌 25000 条自动墓碑后 50 条用户墓碑一条不少。
+- **导入 OPML 走批处理，不是"每个订阅源一个刷新任务"**。逐源刷新绕过了
+  `fetchFeedBatch` 的并发上限（4）与分批大小（50），于是一个 30 条订阅的 OPML 会同时开
+  30 个请求、在 worker 里同时持有 30 份解析结果，并把整个存储重写 30 次（1.5 MB 的库写出
+  49 MB）。现在导入的 id 集合交给同一条批处理管线：30 个源只提交 2 次，`npm test` 会断言
+  写入次数不随订阅数增长。
+- **`IMPORT_FEEDS` 的写入次数有测试兜底**，`tests/background.test.mjs` 直接断言
+  "30 条导入 ≤ 4 次提交"，把逐源刷新的写法钉死。
+- **阅读列表在本标签页自己的写入回显时也要重绘**。只写 flags 时回显的表里"没有变化"是常态
+  （内存里早就改好了），早期据此跳过重绘，于是刚打开的文章在未读视图里一直赖着不走，
+  而侧栏徽标已经把它算成已读——同屏两个数字互相矛盾。现在回显一律重绘，列表本身的签名比对
+  仍会跳过无谓的 DOM 重建。
 - **清洗有两条不变量，破了任何一条都是真 bug**。
   1. **引号里的值是数据，不是标记**。所有按"属性名"匹配的清洗（`on*`、`class`、`style`、
      `name = value`）都在**把引号值遮起来之后**的文本上跑。此前直接在原始属性串上跑，

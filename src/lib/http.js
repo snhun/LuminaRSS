@@ -63,12 +63,32 @@ export function decodeResponseBytes(bytes, contentType = '') {
   try {
     return new TextDecoder('utf-8', { fatal: true }).decode(bytes);
   } catch (_) {
+    // Strict UTF-8 rejects the whole document over one bad byte, and GB18030 accepts almost
+    // any byte stream — so a single stray Windows-1252 byte (0x92 in a hand-edited feed) used
+    // to re-decode a perfectly good UTF-8 document as GB18030 and turn every Chinese character
+    // into mojibake. Decode both leniently and keep GB18030 only when it is clearly the better
+    // fit; on a tie the document was UTF-8 with a few bad bytes.
+    const lenient = new TextDecoder('utf-8').decode(bytes);
+    let gbText;
     try {
-      return new TextDecoder('gb18030').decode(bytes);
+      gbText = new TextDecoder('gb18030').decode(bytes);
     } catch (_2) {
-      return new TextDecoder('utf-8').decode(bytes);
+      return lenient;
     }
+    // A real GBK/GB18030 body read as UTF-8 loses most of its non-ASCII characters (CJK is
+    // ~2 bytes per character), so the improvement is large. One stray byte in a UTF-8 body
+    // gives both decoders the same single replacement character — a tie, which UTF-8 wins.
+    return countReplacementChars(gbText) * 2 < countReplacementChars(lenient) ? gbText : lenient;
   }
+}
+
+/** U+FFFD count: the number of byte sequences a decoder could not map. */
+function countReplacementChars(text) {
+  let bad = 0;
+  for (let i = 0; i < text.length; i += 1) {
+    if (text.charCodeAt(i) === 0xfffd) bad += 1;
+  }
+  return bad;
 }
 
 /**
