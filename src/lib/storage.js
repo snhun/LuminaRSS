@@ -6,6 +6,7 @@
  */
 import { extApi } from './browser-api.js';
 import { DEFAULT_LANG } from './i18n.js';
+import { formatBadgeCount } from './view.js';
 import {
   sanitizeFilterRules,
   sanitizeBuiltinRuleState,
@@ -200,22 +201,31 @@ export function isPinnedArticle(article) {
  *
  * The array is expected newest-first, which is how every save writes it.
  *
+ * The dropped rows are returned, not just a count, for the same reason
+ * `partitionExpiredArticles` returns them: a cleanup has to remember *which* articles it
+ * removed, or the feed's next refresh re-ingests them as brand-new unread articles and
+ * announces them in a notification. Retention was the one removal path that could not do
+ * that, because it only reported a number.
+ *
  * @param {Array<object>} articles
  * @param {number} maxPerFeed
- * @returns {{kept: Array<object>, removed: number}}
+ * @returns {{kept: Array<object>, dropped: Array<object>, removed: number}}
  */
 export function trimToRetentionLimit(articles, maxPerFeed) {
-  if (!Array.isArray(articles)) return { kept: [], removed: 0 };
+  if (!Array.isArray(articles)) return { kept: [], dropped: [], removed: 0 };
   const limit = Number(maxPerFeed);
-  if (!Number.isFinite(limit) || limit <= 0) return { kept: articles, removed: 0 };
+  if (!Number.isFinite(limit) || limit <= 0) return { kept: articles, dropped: [], removed: 0 };
   const cap = Math.floor(limit);
   const perFeed = new Map();
   const kept = [];
-  let removed = 0;
+  const dropped = [];
 
+  // A structurally broken row is dropped from the store but is not a tombstone candidate
+  // (there is no id to remember), so it is counted separately from the retention overflow.
+  let malformed = 0;
   for (const article of articles) {
     if (!article || typeof article !== 'object') {
-      removed += 1;
+      malformed += 1;
       continue;
     }
     if (isPinnedArticle(article)) {
@@ -225,13 +235,15 @@ export function trimToRetentionLimit(articles, maxPerFeed) {
     const feedId = article.feedId || '';
     const used = perFeed.get(feedId) || 0;
     if (used >= cap) {
-      removed += 1;
+      dropped.push(article);
       continue;
     }
     perFeed.set(feedId, used + 1);
     kept.push(article);
   }
-  return removed > 0 ? { kept, removed } : { kept: articles, removed: 0 };
+  return dropped.length > 0 || malformed > 0
+    ? { kept, dropped, removed: dropped.length + malformed }
+    : { kept: articles, dropped: [], removed: 0 };
 }
 
 /** Default and allowed range for the per-feed article retention setting. */
@@ -372,6 +384,31 @@ export function sanitizeSettings(raw) {
  * Hard-cap an article body. Truncation lands on a tag boundary when possible so the
  * stored HTML never ends mid-`<tag attr="...` (which would render as stray text).
  */
+/**
+ * A tiny fingerprint of an article body, stored on the row.
+ *
+ * Change detection used to compare the 140-character *excerpt*, so an edit deeper in the body
+ * was invisible: the feed's new HTML sat in memory next to the merge and the old cached copy
+ * stayed on screen forever. Comparing the whole body is not an option (it is up to 150k chars
+ * and would be read back for every article on every refresh), so the length plus a 32-bit hash
+ * of what is actually cached is recorded at write time instead. Two different bodies colliding
+ * on both length and hash is possible but harmless — the failure mode is exactly today's
+ * behaviour, a stale body for one article.
+ *
+ * @param {string} html body as it will be stored
+ * @returns {string} `length:hash`, or '' for an empty body
+ */
+export function bodyFingerprint(html) {
+  const str = typeof html === 'string' ? html : '';
+  if (!str) return '';
+  let hash = 2166136261;
+  for (let i = 0; i < str.length; i++) {
+    hash ^= str.charCodeAt(i);
+    hash = Math.imul(hash, 16777619);
+  }
+  return `${str.length}:${(hash >>> 0).toString(36)}`;
+}
+
 export function capBody(html, limit = MAX_BODY_CHARS) {
   if (!html) return '';
   const str = String(html);
@@ -509,6 +546,8 @@ function toArticleRow(article) {
     excerpt: article.excerpt,
     author: article.author,
     publishedAt: article.publishedAt,
+    // Only present for articles whose body is cached; absent otherwise so the row stays small.
+    ...(article.bodyKey ? { bodyKey: article.bodyKey } : {}),
   };
 }
 
@@ -701,8 +740,11 @@ function buildPayload(
   };
   if (!newBodies || typeof newBodies !== 'object') return payload;
 
-  // Iterating `articles` (newest first) instead of the body map means a tight budget
-  // keeps the freshest bodies and simply skips the rest.
+  // The fingerprint has to describe the body that is *actually stored* (after `capBody`), so
+  // it is computed here, from the same string that goes into the payload, and written onto the
+  // matching row. Iterating `articles` (newest first) instead of the body map means a tight
+  // budget keeps the freshest bodies and simply skips the rest.
+  const rowsById = new Map(payload.articles.map((row) => [row.id, row]));
   let budget = totalBodyBudget;
   for (const article of articles) {
     if (budget <= 0) break;
@@ -710,6 +752,8 @@ function buildPayload(
     if (!html) continue;
     const body = capBody(html, bodyLimit);
     payload[bodyKey(article.id)] = body;
+    const row = rowsById.get(article.id);
+    if (row) row.bodyKey = bodyFingerprint(body);
     budget -= body.length;
   }
   return payload;
@@ -830,7 +874,7 @@ export async function updateUnreadBadge(articlesArg = null, filterRulesArg = nul
     for (const a of articles) {
       if (!a.read && !isArticleHidden(a, compiled)) unread += 1;
     }
-    const text = unread > 999 ? '999+' : unread > 0 ? String(unread) : '';
+    const text = formatBadgeCount(unread);
     if (text === lastBadgeText) return;
     await extApi.action.setBadgeText({ text });
     lastBadgeText = text;
@@ -909,12 +953,18 @@ export async function trimBodyStorage(articles) {
  * @param {Array<object>} articles current article metadata
  * @returns {Promise<{orphans: number, evicted: number}>}
  */
-export function maintainStorage(articles) {
-  const list = Array.isArray(articles) ? articles : [];
+export function maintainStorage(articles = null) {
   return enqueueStorageWrite(async () => {
     let orphans = 0;
     let evicted = 0;
     try {
+      // The article list is re-read *inside* the queued job when the caller does not hold a
+      // trustworthy one. `pruneOrphanBodies` deletes every `body:<id>` whose article is not in
+      // the list it is given, so pruning against a snapshot taken outside this queue deleted
+      // bodies a concurrent mutation had just written — permanently, because an unchanged item
+      // is never fetched again. Re-reading here means the prune sees exactly the state the
+      // write queue sees.
+      const list = Array.isArray(articles) ? articles : (await getArticlesOnly()).articles;
       orphans = await pruneOrphanBodies(list);
       evicted = await trimBodyStorage(list);
     } catch (_) {

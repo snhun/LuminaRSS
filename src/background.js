@@ -28,6 +28,8 @@ import {
   REFRESH_INTERVAL_LIMITS,
   partitionExpiredArticles,
   trimToRetentionLimit,
+  bodyFingerprint,
+  capBody,
   addArticleGraves,
   forgetFeedGraves,
   isGraveArticle,
@@ -114,7 +116,12 @@ async function configureAlarm(intervalMinutes) {
     && mins >= REFRESH_INTERVAL_LIMITS.min
     && mins <= REFRESH_INTERVAL_LIMITS.max;
   const desired = valid ? Math.round(mins) : 0;
-  if (desired === appliedAlarmMinutes) return;
+  // The cached value is only a hint, never a reason to skip the existence check.
+  //
+  // Returning early on `desired === appliedAlarmMinutes` meant that once the cache matched, a
+  // *missing* alarm was never restored: clearing it externally (or losing it with the worker's
+  // module state surviving) left the setting reading "on" with nothing scheduled, and only
+  // changing the interval to a different number brought it back. `alarms.get` is cheap.
   const existing = await extApi.alarms.get?.(ALARM_NAME);
   if (!valid) {
     if (existing) await extApi.alarms.clear(ALARM_NAME);
@@ -544,12 +551,17 @@ function mergeFeedResults(fetchResults, { final = true } = {}) {
 
     let newCount = 0;
     let visibleNewCount = 0;
+    // Articles this merge considers new; turned into counts only once the write has settled.
+    const newArticlesKept = [];
     let articlesMutated = false;
     let feedsMutated = false;
     const candidateBodies = {};
     let bodyChars = 0;
     const finalFeeds = [];
     const finalArticles = [];
+    // Stored articles this merge had to drop to stay inside the per-feed retention limit.
+    // Tombstoned before the write, like every other removal path (see below).
+    const retentionEvictions = [];
 
     for (const feed of freshState.feeds) {
       const existingForFeed = freshArticlesByFeed.get(feed.id) || [];
@@ -665,15 +677,21 @@ function mergeFeedResults(fetchResults, { final = true } = {}) {
           const nextLink = item.link || prev.link;
           const nextAuthor = item.author || prev.author;
           const nextEx = nextExcerpt || prev.excerpt;
+          // The excerpt only covers the first 140 characters, so an edit deeper in the body
+          // was invisible and the stale cached copy stayed on screen for good. The row carries
+          // a fingerprint of the body that is actually cached; compare against it instead.
+          const bodyChanged = Boolean(item.content)
+            && (!prev.bodyKey || prev.bodyKey !== bodyFingerprint(capBody(item.content)));
           const contentChanged = nextTitle !== prev.title || nextEx !== prev.excerpt;
           if (
             contentChanged
+            || bodyChanged
             || nextLink !== prev.link
             || nextAuthor !== prev.author
           ) {
             articlesMutated = true;
           }
-          if (contentChanged && item.content) {
+          if ((contentChanged || bodyChanged) && item.content) {
             pendingBodies[item.id] = item.content;
           }
           mergedForFeed.push({
@@ -719,11 +737,20 @@ function mergeFeedResults(fetchResults, { final = true } = {}) {
       if (pinned.length + rest.length !== existingForFeed.length) {
         articlesMutated = true;
       }
+      const retained = [...pinned, ...rest];
+      const retainedIds = new Set(retained.map((a) => a.id));
+      // Evicting an article that *was* stored has to leave a tombstone, exactly like the
+      // cleanup paths do: otherwise raising the limit again re-ingests it as a brand-new unread
+      // article and announces it in a notification. Overflow that was never stored is
+      // deliberately not tombstoned — a high-volume feed would churn the 20k cap on every run
+      // for items the user never saw.
+      for (const art of mergedForFeed) {
+        if (retainedIds.has(art.id) || !existingById.has(art.id)) continue;
+        retentionEvictions.push(art);
+      }
 
       // Only bodies of articles that survive retention are worth carrying: merging first and
       // filtering afterwards used to pull in every item the feed ever returned.
-      const retained = [...pinned, ...rest];
-      const retainedIds = new Set(retained.map((a) => a.id));
       for (const art of mergedForFeed) {
         if (bodyChars >= MAX_REFRESH_BODY_CHARS) break;
         const html = pendingBodies[art.id];
@@ -735,10 +762,13 @@ function mergeFeedResults(fetchResults, { final = true } = {}) {
       // Count "new" only for articles that are actually kept. A feed publishing more items
       // than `maxArticlesPerFeed` would otherwise report the same overflow as new on every
       // single refresh, and announce it in a notification that adds nothing.
+      //
+      // The count is finalised *after* the write, not here: quota recovery can drop rows this
+      // very save was carrying, and reporting "20 new articles" for rows it then deleted (and
+      // tombstoned, so they can never come back) is a lie in both the toast and the desktop
+      // notification. Collecting the objects keeps that decision next to the save.
       for (const art of retained) {
-        if (!newIds.has(art.id)) continue;
-        newCount += 1;
-        if (!art.read && !isArticleHidden(art, compiledRules)) visibleNewCount += 1;
+        if (newIds.has(art.id)) newArticlesKept.push(art);
       }
 
       finalArticles.push(...retained);
@@ -768,10 +798,18 @@ function mergeFeedResults(fetchResults, { final = true } = {}) {
     // Recorded before the write: a tombstone for an article that is still stored is harmless
     // (the next merge simply drops it), while a deletion without one comes straight back.
     if (expiredArticles) await addArticleGraves(expiredArticles);
+    // Same rule for the rows retention evicted while merging this batch.
+    if (retentionEvictions.length > 0) await addArticleGraves(retentionEvictions);
 
+    // A non-deferred save pays for the orphan sweep, the storage-budget pass and the badge as
+    // part of its own write; a deferred one does not. `maintained` reports which happened, so
+    // the caller can tell a batch that already paid from one that skipped — the previous
+    // `articlesMutated`/`feedsMutated` split meant a final batch that only rewrote feed rows
+    // (a steady-state all-304 refresh) silently skipped all three.
+    let maintained = false;
     if (articlesMutated) {
       finalArticles.sort((a, b) => (b.publishedAt || 0) - (a.publishedAt || 0));
-      await saveFeedsAndArticles(
+      const saved = await saveFeedsAndArticles(
         finalFeeds,
         finalArticles,
         candidateBodies,
@@ -779,11 +817,30 @@ function mergeFeedResults(fetchResults, { final = true } = {}) {
         freshState.filterRules,
         { deferMaintenance: !final }
       );
+      // `saveFeedsAndArticles` returns what it actually persisted, which is fewer rows than it
+      // was handed whenever a quota-recovery stage had to drop some.
+      const savedIds = Array.isArray(saved) ? new Set(saved.map((a) => a.id)) : null;
+      for (const art of newArticlesKept) {
+        if (savedIds && !savedIds.has(art.id)) continue;
+        newCount += 1;
+        if (!art.read && !isArticleHidden(art, compiledRules)) visibleNewCount += 1;
+      }
+      maintained = final;
     } else if (feedsMutated) {
       await saveFeedsOnly(finalFeeds);
+      for (const art of newArticlesKept) {
+        newCount += 1;
+        if (!art.read && !isArticleHidden(art, compiledRules)) visibleNewCount += 1;
+      }
+    } else {
+      // Nothing was written, so nothing it collected can have been persisted either.
+      for (const art of newArticlesKept) {
+        newCount += 1;
+        if (!art.read && !isArticleHidden(art, compiledRules)) visibleNewCount += 1;
+      }
     }
 
-    return { totalNew: newCount, visibleNewCount };
+    return { totalNew: newCount, visibleNewCount, maintained };
   });
 }
 
@@ -834,6 +891,8 @@ async function refreshFeedsJob(targetFeedId = null, isBackground = false, option
     const merged = await mergeFeedResults(results, { final });
     totalNew += merged.totalNew;
     notifyCount += merged.visibleNewCount;
+    // A final batch that skipped maintenance leaves the same debt a non-final one does.
+    if (!merged.maintained) deferredMaintenance = true;
   }
 
   // Any batch that was not the last one wrote with `deferMaintenance`, including the only
@@ -841,9 +900,12 @@ async function refreshFeedsJob(targetFeedId = null, isBackground = false, option
   // has to be recomputed here or it would keep a stale count.
   if (deferredMaintenance) {
     try {
-      const { articles } = await getArticlesOnly();
-      await maintainStorage(articles);
-      await updateUnreadBadge(articles);
+      // `maintainStorage()` re-reads the article list inside its own queued job: passing a
+      // snapshot taken here let a concurrent mutation (a per-feed refresh, an add, an import)
+      // write a body that this sweep then deleted as an orphan, and painted a badge from rows
+      // the store no longer had.
+      await maintainStorage();
+      await updateUnreadBadge();
     } catch (_) {
       // Housekeeping is best-effort; the next run tries again.
     }
@@ -931,6 +993,8 @@ async function importFeedList(entries) {
     }
     let count = 0;
     let limitSkipped = 0;
+    // Ids of the subscriptions this import created, so they can be fetched individually.
+    const addedFeedIds = [];
 
     for (const entry of entries) {
       // An OPML file is user-supplied: a hole in the outline list (`null` where an object was
@@ -950,8 +1014,10 @@ async function importFeedList(entries) {
       }
       existingUrls.add(dedupeKey);
 
+      const newFeedId = uniqueFeedId(cleanUrl, state.feeds);
+      addedFeedIds.push(newFeedId);
       state.feeds.push({
-        id: uniqueFeedId(cleanUrl, state.feeds),
+        id: newFeedId,
         url: cleanUrl,
         // Salt for item ids; pinned now so a later redirect cannot re-key the articles.
         idBase: cleanUrl,
@@ -972,13 +1038,20 @@ async function importFeedList(entries) {
     if (count > 0) {
       await saveFeedsOnly(state.feeds);
     }
-    return { added: count, limitSkipped };
+    return { added: count, limitSkipped, addedFeedIds };
   });
 
-  if (result.added > 0) {
-    refreshFeeds(null, false).catch(() => {});
+  // Refresh the *imported* feeds, not the whole list.
+  //
+  // A whole-list run dedupes into `activeFullRefresh` and hands back the job that is already
+  // running — but that job snapshotted its feed list before this import committed, so it can
+  // never include the new subscriptions, and nothing re-runs afterwards. In manual mode
+  // (`refreshInterval: 0`) they then stayed empty until the user refreshed by hand. Per-feed
+  // refreshes are deduped by id and do not collapse into the full-list slot.
+  for (const feedId of result.addedFeedIds || []) {
+    refreshFeeds(feedId, false).catch(() => {});
   }
-  return { ...result, max: MAX_FEEDS };
+  return { added: result.added, limitSkipped: result.limitSkipped, max: MAX_FEEDS };
 }
 
 /** Drop articles older than `days`; shared by the settings switch and the boot sweep. */
@@ -1005,6 +1078,11 @@ function applyRetentionNow(maxPerFeed) {
     const state = await getStorageState();
     const trimmed = trimToRetentionLimit(state.articles, maxPerFeed);
     if (trimmed.removed === 0) return { removed: 0 };
+    // Retention used to be the only removal path that left no tombstone, so raising the limit
+    // again (or a feed that simply keeps publishing) re-ingested the dropped items as brand-new
+    // unread articles: the unread badge jumped and the next background run announced "N new
+    // articles" for posts the user had already read. Every other path already does this.
+    await addArticleGraves(trimmed.dropped);
     await saveFeedsAndArticles(state.feeds, trimmed.kept, null, true, state.filterRules);
     return { removed: trimmed.removed };
   });
