@@ -289,6 +289,16 @@ const bodyCache = new Map();
 let bodyCacheChars = 0;
 const pendingReadIds = new Set();
 /**
+ * Ids of a read batch that has been handed to the background but not acknowledged yet.
+ *
+ * `flushPendingReads` drains `pendingReadIds` before awaiting the write, so for the length of
+ * that await the queue was empty and the overlay protected nothing: a flags write from another
+ * context landing in that window flipped the article that had just been opened back to unread —
+ * the badge grew and the row's dot came back, then disappeared again. They stay overlaid until
+ * the write actually settles (either way: after a failure the batch is re-queued for a retry).
+ */
+const inflightReadIds = new Set();
+/**
  * Flag writes that are in flight: `id -> { read?, starred?, filterExempt? }`.
  *
  * A read/star toggle patches the article and the card immediately, but the write reaches the
@@ -310,7 +320,18 @@ let feedSignature = '';
 let listSignature = '';
 let lastListContextKey = '';
 let resizing = false;
-// feedId -> { row, right, badge } so badge/selection updates never re-query the sidebar.
+/**
+ * The pane split that is actually on screen.
+ *
+ * `state.settings.columnWidths` is the *stored* choice; `fitColumnsToViewport` may have shrunk
+ * it for the current window, so the two differ on a narrow window. A drag or an arrow key has
+ * to start from what the user can see — starting from the stored value moved a divider that was
+ * not where the pointer was, and persisted a split that was never shown (the pane then jumped
+ * when the window was widened again).
+ */
+let lastAppliedWidths = { ...DEFAULT_COLUMNS };
+// feedId -> { row, right, badge, name, count } so badge/selection updates never re-query the
+// sidebar, and a count update can skip a row whose number did not move.
 const feedRowEls = new Map();
 
 /**
@@ -444,6 +465,8 @@ function fitToViewport(widths) {
 /** Paint the split (view only). */
 function applyColumnWidths(raw) {
   const widths = fitToViewport(sanitizeColumnWidths(raw));
+  // Remember the painted split: drag and keyboard steps are relative to what is on screen.
+  lastAppliedWidths = { ...widths };
   els.appShell.style.setProperty('--sidebar-w', `${widths.sidebar}px`);
   els.appShell.style.setProperty('--list-w', `${widths.list}px`);
   // Announced value for the two `role="separator"` handles; min/max are attached once in
@@ -481,12 +504,23 @@ function setupResizers() {
     let dragWidths = null;
 
     const stopDrag = () => {
-      if (pointerId === null) return;
+      // Idempotent, and it cleans up after a release that never reached this handle: the
+      // `is-active` class is the evidence that a drag is still considered live, so a stale
+      // `resizing === true` cannot outlive the gesture. That flag gates every later width
+      // re-apply (render passes and the window-resize handler), so leaving it set froze the
+      // layout for the rest of the session — a narrow window never got its reading column back.
+      if (pointerId === null && !handle.classList.contains('is-active')) return;
       pointerId = null;
       resizing = false;
       handle.classList.remove('is-active');
-      if (dragWidths) persistColumnWidths(dragWidths);
+      // Persist only a real move: a click on the divider (or a drag that ended where it started)
+      // must not rewrite the stored split, which is what made a narrowly-fitted pane disagree
+      // with the value the next window size would restore.
+      const moved = dragWidths && startWidths
+        && (dragWidths.sidebar !== startWidths.sidebar || dragWidths.list !== startWidths.list);
+      if (moved) persistColumnWidths(dragWidths);
       dragWidths = null;
+      startWidths = null;
     };
 
     on(handle, 'pointerdown', (event) => {
@@ -494,14 +528,16 @@ function setupResizers() {
       event.preventDefault();
       pointerId = event.pointerId;
       startX = event.clientX;
-      startWidths = sanitizeColumnWidths(state.settings.columnWidths);
+      // What is painted, not what is stored: see `lastAppliedWidths`.
+      startWidths = { ...lastAppliedWidths };
       dragWidths = null;
       resizing = true;
       handle.classList.add('is-active');
       try {
         handle.setPointerCapture?.(event.pointerId);
       } catch (_) {
-        // Pointer already released (fast tap): dragging simply will not start.
+        // Pointer already released (fast tap): dragging simply will not start. The window-level
+        // listeners below are what still guarantee that `resizing` gets cleared again.
       }
     });
 
@@ -519,6 +555,14 @@ function setupResizers() {
 
     on(handle, 'pointerup', stopDrag);
     on(handle, 'pointercancel', stopDrag);
+    // The pointer can be released (or the capture lost) without the event ever reaching this
+    // handle — the pointer left the window, the browser cancelled the gesture, or the capture
+    // was refused above. `lostpointercapture` fires exactly in those cases, and the window
+    // listeners cover the rest, so `resizing` cannot be stranded at `true`.
+    on(handle, 'lostpointercapture', stopDrag);
+    window.addEventListener('pointerup', stopDrag);
+    window.addEventListener('pointercancel', stopDrag);
+    window.addEventListener('blur', stopDrag);
 
     // Pending keyboard width: repeats must build on the value that is on screen, not on the
     // last *persisted* one (which lags by the debounce), or holding an arrow key moved the
@@ -536,12 +580,17 @@ function setupResizers() {
       if (event.key !== 'ArrowLeft' && event.key !== 'ArrowRight') return;
       event.preventDefault();
       const step = event.shiftKey ? 40 : 16;
-      const next = { ...(keyWidths || sanitizeColumnWidths(state.settings.columnWidths)) };
+      // Same rule as the drag: repeats build on the pending value, a fresh press starts from
+      // the split that is actually on screen.
+      const base = keyWidths || lastAppliedWidths;
+      const next = { ...base };
       next[key] = clampNumber(
         next[key] + (event.key === 'ArrowRight' ? step : -step),
         COLUMN_LIMITS[key].min,
         COLUMN_LIMITS[key].max
       );
+      // Already at the floor/ceiling: nothing moved, so there is nothing to persist either.
+      if (next.sidebar === base.sidebar && next.list === base.list) return;
       // Apply instantly, persist once the key repeat settles.
       keyWidths = next;
       applyColumnWidths(next);
@@ -650,7 +699,15 @@ async function flushPendingReads() {
   if (pendingReadIds.size === 0) return;
   const ids = [...pendingReadIds];
   pendingReadIds.clear();
-  const res = await sendMessage({ type: 'MARK_ARTICLES_READ', articleIds: ids });
+  for (const id of ids) inflightReadIds.add(id);
+  let res;
+  try {
+    res = await sendMessage({ type: 'MARK_ARTICLES_READ', articleIds: ids });
+  } finally {
+    // Settled one way or the other: a failed batch is re-queued below, a successful one is in
+    // the store, so the overlay must let go of these ids now.
+    for (const id of ids) inflightReadIds.delete(id);
+  }
   if (res?.ok) {
     readFlushRetries = 0;
     return;
@@ -662,7 +719,10 @@ async function flushPendingReads() {
   if (readFlushRetries >= READ_FLUSH_MAX_RETRIES) {
     // Giving up silently left the sidebar claiming "0 unread" while the stored flags — and
     // the toolbar badge the background computes from them — still said otherwise.
-    pendingReadIds.clear();
+    // Only *this* batch is abandoned: ids queued while it was in flight (the user opened
+    // another article during the await) were never sent and must survive, or they would stay
+    // unread in the store while the UI keeps showing them as read.
+    for (const id of ids) pendingReadIds.delete(id);
     readFlushRetries = 0;
     showToast(isExtensionAlive() ? t('readFlushFailed') : t('contextInvalidated'));
     return;
@@ -705,6 +765,14 @@ function currentCounts() {
 function applyFeedBadges(unreadByFeed) {
   for (const [feedId, entry] of feedRowEls) {
     const fUnread = unreadByFeed.get(feedId) || 0;
+    // This runs on every read toggle and on every `j`/`k` with auto-mark-read, over every
+    // feed. The badge, the row's accessible name and its tooltip are all derived from the
+    // number, so a row whose number did not move has nothing to repaint — and rebuilding
+    // `feedTooltip()` per feed per keypress (relative-time formatting plus several lookups)
+    // was the bulk of the cost. `renderSidebar` rebuilds the rows themselves, with a fresh
+    // label, whenever anything else about the feed changes.
+    if (entry.count === fUnread) continue;
+    entry.count = fUnread;
     let { badge } = entry;
     if (fUnread > 0) {
       if (!badge) {
@@ -723,8 +791,7 @@ function applyFeedBadges(unreadByFeed) {
     const feed = feedById.get(feedId);
     if (feed) {
       entry.row.setAttribute('aria-label', feedRowLabel(feed, fUnread));
-      const nameEl = entry.row.querySelector('.feed-name');
-      if (nameEl) nameEl.title = feedTooltip(feed, fUnread);
+      if (entry.name) entry.name.title = feedTooltip(feed, fUnread);
     }
   }
 }
@@ -825,6 +892,22 @@ function articleCardLabel(art) {
   return parts.filter(Boolean).join(' · ');
 }
 
+/**
+ * Re-derive one rendered card's accessible name from its article record.
+ *
+ * Read/star toggles patch the card in place (that is what keeps a toggle from rebuilding the
+ * whole list), but the name is built once by `buildArticleCard`. Without this the name kept
+ * announcing "未读" for an article that had just been read — a screen-reader user got exactly
+ * the opposite of the truth — and starring never added 我的收藏.
+ */
+function refreshCardLabel(articleId) {
+  const art = articleById.get(articleId);
+  if (!art) return;
+  const card = els.articleList.querySelector(`[data-article-id="${CSS.escape(articleId)}"]`);
+  if (!card) return;
+  card.setAttribute('aria-label', articleCardLabel(art));
+}
+
 function createFeedFavicon(feed) {
   const img = document.createElement('img');
   img.className = 'feed-favicon';
@@ -861,7 +944,11 @@ function buildFeedRow(feed, unreadCount) {
 
   // The icon is the "refresh this feed" affordance (the per-row buttons moved to a
   // right-click menu, so nothing in the row competes with selecting the feed any more).
-  const iconBtn = document.createElement('span');
+  // A real `<button>`: the row itself is a button-like control that opens the feed, so a plain
+  // span here was pointer-only — a keyboard user could reach "refresh this feed" only through
+  // the context menu (Shift+F10 → 刷新此订阅源), which is not a discoverable control.
+  const iconBtn = document.createElement('button');
+  iconBtn.type = 'button';
   iconBtn.className = 'feed-icon-btn';
   iconBtn.dataset.feedRefresh = feed.id;
   setLabel(iconBtn, t('refreshFeedHint'));
@@ -905,7 +992,7 @@ function buildFeedRow(feed, unreadCount) {
   // rather than aria-haspopup (which would claim Enter opens a menu).
   row.setAttribute('aria-keyshortcuts', 'Shift+F10');
   row.setAttribute('aria-label', feedRowLabel(feed, unreadCount));
-  feedRowEls.set(feed.id, { row, right, badge: badgeEl });
+  feedRowEls.set(feed.id, { row, right, badge: badgeEl, name, count: unreadCount });
   return row;
 }
 
@@ -921,8 +1008,15 @@ function renderSidebar() {
   );
   if (signature === feedSignature) return;
   feedSignature = signature;
+  // Capture the focus *before* closing the menu: when the menu owns the focus the active
+  // element is a menu item, not the row, so `activeElement` alone cannot say which row to put
+  // focus back on — `feedMenuFeedId` is the row the menu was opened from.
+  const active = document.activeElement;
+  const focusedFeedId = feedMenuFeedId || (active && active.closest
+    ? (active.closest('.feed-row[data-feed-id]')?.dataset.feedId || '')
+    : '');
   // The rows are about to be replaced; a menu anchored to one of them would be orphaned.
-  closeFeedMenu();
+  closeFeedMenu(true);
 
   const { unreadByFeed } = counts;
   feedRowEls.clear();
@@ -960,10 +1054,6 @@ function renderSidebar() {
 
   const prevScroll = els.feedTree.scrollTop;
   // A rebuild replaces every row, which would drop keyboard focus to the document body.
-  const active = document.activeElement;
-  const focusedFeedId = active && active.closest
-    ? (active.closest('.feed-row[data-feed-id]')?.dataset.feedId || '')
-    : '';
   els.feedTree.replaceChildren(frag);
   if (focusedFeedId) feedRowEls.get(focusedFeedId)?.row?.focus?.({ preventScroll: true });
   els.feedTree.scrollTop = prevScroll;
@@ -1187,7 +1277,20 @@ function renderArticleList() {
     frag.appendChild(notice);
   }
 
+  // A rebuild replaces every card, which drops keyboard focus onto the document body. The list
+  // repaints on any change to a card's read/star/kept state, so merely *opening* an article made
+  // a keyboard or screen-reader user lose their place in the list. Mirror what `renderSidebar`
+  // already does: remember the focused card and put focus back on the rebuilt one.
+  const active = document.activeElement;
+  const focusedArticleId = active && active.closest
+    ? (active.closest('.article-card[data-article-id]')?.dataset.articleId || '')
+    : '';
   els.articleList.replaceChildren(frag);
+  if (focusedArticleId) {
+    els.articleList
+      .querySelector(`[data-article-id="${CSS.escape(focusedArticleId)}"]`)
+      ?.focus?.({ preventScroll: true });
+  }
   if (keepScroll) els.articleList.scrollTop = prevScroll;
   else els.articleList.scrollTop = 0;
 }
@@ -1425,6 +1528,8 @@ function paintReadState(articleId, read) {
     dot.className = 'unread-dot';
     meta.prepend(dot);
   }
+  // The flag this paints is part of the card's accessible name.
+  refreshCardLabel(articleId);
 }
 
 /** Star state of one rendered card, without touching the article record. */
@@ -1434,6 +1539,8 @@ function paintStarState(articleId, starred) {
   if (!starBtn) return;
   starBtn.classList.toggle('starred', starred);
   setLabel(starBtn, starred ? t('unstar') : t('star'));
+  // Same as the read flag: the name says whether the article is in 我的收藏.
+  refreshCardLabel(articleId);
 }
 
 async function toggleArticleRead(articleId) {
@@ -1441,6 +1548,9 @@ async function toggleArticleRead(articleId) {
   if (!art) return;
   // An explicit toggle must win over a still-queued auto-mark-read for the same article.
   pendingReadIds.delete(articleId);
+  // …including one that is already in flight: the write it carries was sent before this toggle,
+  // so this toggle is what lands last, and the overlay must not resurrect the earlier mark.
+  inflightReadIds.delete(articleId);
   const next = !art.read;
   art.read = next;
   paintReadState(articleId, next);
@@ -1488,9 +1598,13 @@ on(els.articleList, 'contextmenu', (event) => {
  * on the flags-only fast path, which applies another context's table in place.
  */
 function overlayOptimisticMarks(articles) {
-  if (pendingReadIds.size === 0 && optimisticFlags.size === 0) return;
+  const hasQueuedReads = pendingReadIds.size > 0 || inflightReadIds.size > 0;
+  if (!hasQueuedReads && optimisticFlags.size === 0) return;
   for (const art of articles) {
-    if (pendingReadIds.size > 0 && !art.read && pendingReadIds.has(art.id)) art.read = true;
+    if (hasQueuedReads && !art.read
+      && (pendingReadIds.has(art.id) || inflightReadIds.has(art.id))) {
+      art.read = true;
+    }
     const patch = optimisticFlags.get(art.id);
     if (!patch) continue;
     for (const [key, value] of Object.entries(patch)) applyFlag(art, key, value);
@@ -1976,10 +2090,21 @@ function hideModal(id) {
   }
 }
 
+/**
+ * True while a subscribe request is in flight.
+ *
+ * That write cannot be cancelled, and its reply lands later: Esc, the × button, 取消 or a
+ * backdrop click used to dismiss the dialog during the fetch, after which the held reply
+ * reported "已成功订阅" for a form the user believed they had abandoned. The dialog now stays
+ * on screen until the reply is in (the success/failure paths below close it themselves).
+ */
+let submittingFeed = false;
+
 /** Close a modal by id, undoing any live preview the settings modal applied. */
 function closeModal(id) {
   const target = MODALS[id];
   if (!target) return;
+  if (id === 'feedModal' && submittingFeed) return;
   hideModal(id);
   if (id === 'settingsModal') restoreSettingsPreview();
   if (id === 'filterModal') cancelRuleEdit();
@@ -2247,6 +2372,9 @@ on(els.feedTree, 'keydown', (e) => {
   if (e.key !== 'Enter' && e.key !== ' ') return;
   const row = e.target && e.target.closest ? e.target.closest('.feed-row[data-feed-id]') : null;
   if (!row) return;
+  // Enter / Space on the row's own button belongs to the button (it is a real <button> that
+  // refreshes the feed); claiming the key here would open the feed view instead.
+  if (e.target.closest('[data-feed-refresh]')) return;
   e.preventDefault();
   openFeedView(row.dataset.feedId);
 });
@@ -2381,8 +2509,42 @@ async function saveRuleEdit(values) {
   showToast(t('ruleUpdated'));
 }
 
+/**
+ * Serialise rule writes, and take the controls out of play while one is in flight.
+ *
+ * Every path below posts the *whole* rule array, built from the snapshot in `state.filterRules`
+ * (the store keeps one array, not a per-rule patch). Two writes that overlap therefore both
+ * carry the pre-click snapshot, and whichever reply lands last wins — the other rule is gone.
+ * A write in flight now disables the form's submit button and the row controls instead of
+ * letting a second one start from a stale array.
+ */
+let savingRules = false;
+
+function setRuleControlsBusy(busy) {
+  els.filterSubmitBtn.disabled = busy;
+  for (const list of [els.filterRulesList, els.filterBuiltinList]) {
+    if (!list) continue;
+    for (const el of list.querySelectorAll('button, input[type="checkbox"]')) el.disabled = busy;
+  }
+}
+
+/** Run one rule write with the guard held; a second call while busy is a no-op. */
+async function withRuleWrite(task) {
+  if (savingRules) return undefined;
+  savingRules = true;
+  setRuleControlsBusy(true);
+  try {
+    return await task();
+  } finally {
+    savingRules = false;
+    setRuleControlsBusy(false);
+  }
+}
+
 on(els.filterRuleForm, 'submit', async (e) => {
   e.preventDefault();
+  // A second submit during a held write would post the same snapshot again; see withRuleWrite.
+  if (savingRules) return;
   const pattern = els.filterPatternInput.value.trim();
   if (!pattern) return;
 
@@ -2393,7 +2555,7 @@ on(els.filterRuleForm, 'submit', async (e) => {
     action: els.filterActionSelect.value || 'hide',
   };
   if (ui.editingRule) {
-    await saveRuleEdit(values);
+    await withRuleWrite(() => saveRuleEdit(values));
     return;
   }
 
@@ -2405,58 +2567,64 @@ on(els.filterRuleForm, 'submit', async (e) => {
   const nextRules = [newRule, ...state.filterRules];
   const applyExisting = newRule.action === 'markRead' || newRule.action === 'star';
 
-  const res = await sendMessage({
-    type: 'SAVE_FILTER_RULES',
-    rules: nextRules,
-    applyToExisting: applyExisting,
+  await withRuleWrite(async () => {
+    const res = await sendMessage({
+      type: 'SAVE_FILTER_RULES',
+      rules: nextRules,
+      applyToExisting: applyExisting,
+    });
+    if (res?.ok) {
+      els.filterPatternInput.value = '';
+      state.filterRules = res.filterRules;
+      await afterRuleChange(res.articlesChanged);
+      showToast(t('filterRuleAdded'));
+    } else {
+      showToast(t('genericError'));
+    }
   });
-  if (res?.ok) {
-    els.filterPatternInput.value = '';
-    state.filterRules = res.filterRules;
-    await afterRuleChange(res.articlesChanged);
-    showToast(t('filterRuleAdded'));
-  } else {
-    showToast(t('genericError'));
-  }
 });
 
 on(els.filterRulesList, 'click', async (e) => {
   const delBtn = e.target.closest('[data-rule-action="delete"]');
-  if (!delBtn) return;
+  if (!delBtn || savingRules) return;
   const row = delBtn.closest('.filter-rule-item[data-rule-id]');
   if (!row) return;
   const ruleId = row.dataset.ruleId;
   const nextRules = state.filterRules.filter((r) => r.id !== ruleId);
-  const res = await sendMessage({ type: 'SAVE_FILTER_RULES', rules: nextRules });
-  if (res?.ok) {
-    state.filterRules = res.filterRules;
-    await afterRuleChange(false);
-    showToast(t('filterRuleDeleted'));
-  } else {
-    showToast(t('genericError'));
-  }
+  await withRuleWrite(async () => {
+    const res = await sendMessage({ type: 'SAVE_FILTER_RULES', rules: nextRules });
+    if (res?.ok) {
+      state.filterRules = res.filterRules;
+      await afterRuleChange(false);
+      showToast(t('filterRuleDeleted'));
+    } else {
+      showToast(t('genericError'));
+    }
+  });
 });
 
 on(els.filterRulesList, 'change', async (e) => {
   const checkbox = e.target.closest('input[data-rule-action="toggle"]');
-  if (!checkbox) return;
+  if (!checkbox || savingRules) return;
   const row = checkbox.closest('.filter-rule-item[data-rule-id]');
   if (!row) return;
   const ruleId = row.dataset.ruleId;
   const nextRules = state.filterRules.map((r) => (
     r.id === ruleId ? { ...r, enabled: checkbox.checked } : r
   ));
-  const res = await sendMessage({
-    type: 'SAVE_FILTER_RULES',
-    rules: nextRules,
-    applyToExisting: checkbox.checked,
+  await withRuleWrite(async () => {
+    const res = await sendMessage({
+      type: 'SAVE_FILTER_RULES',
+      rules: nextRules,
+      applyToExisting: checkbox.checked,
+    });
+    if (res?.ok) {
+      state.filterRules = res.filterRules;
+      await afterRuleChange(res.articlesChanged);
+    } else {
+      showToast(t('genericError'));
+    }
   });
-  if (res?.ok) {
-    state.filterRules = res.filterRules;
-    await afterRuleChange(res.articlesChanged);
-  } else {
-    showToast(t('genericError'));
-  }
 });
 
 /** The row — not its checkbox or delete button — is the edit affordance. */
@@ -2677,7 +2845,9 @@ on(els.copyLinkBtn, 'click', async () => {
     await navigator.clipboard.writeText(art.link);
     showToast(t('linkCopied'));
   } catch (_) {
-    // Ignore clipboard permission errors
+    // Clipboard permission denied: nothing was copied. Say so, the way the sibling
+    // "copy feed address" action does, instead of leaving the button silently dead.
+    showToast(t('genericError'));
   }
 });
 
@@ -2786,6 +2956,8 @@ on(els.feedForm, 'submit', async (e) => {
   }
   els.feedSubmitBtn.disabled = true;
   els.feedSubmitBtn.textContent = t('subscribing');
+  // Every dismissal path (Esc, ×, 取消, backdrop) is a no-op while this is set; see closeModal.
+  submittingFeed = true;
   let res;
   try {
     res = await sendMessage({
@@ -2797,6 +2969,7 @@ on(els.feedForm, 'submit', async (e) => {
       },
     });
   } finally {
+    submittingFeed = false;
     els.feedSubmitBtn.disabled = false;
     els.feedSubmitBtn.textContent = t('subscribe');
   }
@@ -2932,7 +3105,14 @@ on(els.exportOpmlBtn, 'click', () => {
   const a = document.createElement('a');
   a.href = url;
   a.download = `lumina-rss-${new Date().toISOString().slice(0, 10)}.opml`;
-  a.click();
+  // The anchor has to be *in* the document: Firefox (and older Chromium) ignore a `download`
+  // click on a detached element, so the export silently did nothing there.
+  document.body.appendChild(a);
+  try {
+    a.click();
+  } finally {
+    a.remove();
+  }
   setTimeout(() => URL.revokeObjectURL(url), 1000);
 });
 
@@ -2994,7 +3174,9 @@ on(document, 'keydown', (e) => {
       renderedIds,
       ui.selectedArticleId,
       forward,
-      (id) => articleById.get(id)?.publishedAt || 0
+      (id) => articleById.get(id)?.publishedAt || 0,
+      // The date fallback has to know which way the list is painted: 最早优先 reverses it.
+      ui.sortOrder !== 'oldest'
     );
     if (targetId && targetId !== ui.selectedArticleId) selectArticle(targetId).catch(() => {});
   } else if (key === 'm' && ui.selectedArticleId) {

@@ -265,13 +265,22 @@ export function highlightIdsFor(visible, compiledRules) {
  * selection. Treating that as "no selection" made `k` jump to the very last card (the oldest
  * article, possibly pages away). Instead the neighbour is chosen by date.
  *
- * @param {string[]} renderedIds ids of the cards currently on screen, newest first
+ * @param {string[]} renderedIds ids of the cards currently on screen, in painted order
  * @param {string|null} currentId
- * @param {boolean} forward true for `j` / ArrowDown (down the list = older)
+ * @param {boolean} forward true for `j` / ArrowDown (one step down the painted list)
  * @param {(id: string) => number} publishedAtOf
+ * @param {boolean} [descending] true while the list is painted newest-first (the default), i.e.
+ *   while "down the list" means "older". With 最早优先 the painted order is reversed and the
+ *   step goes towards *newer* articles, so the date fallback below has to compare the other way.
  * @returns {string|null}
  */
-export function nextArticleId(renderedIds, currentId, forward, publishedAtOf = () => 0) {
+export function nextArticleId(
+  renderedIds,
+  currentId,
+  forward,
+  publishedAtOf = () => 0,
+  descending = true
+) {
   if (!Array.isArray(renderedIds) || renderedIds.length === 0) return null;
   const last = renderedIds.length - 1;
   const index = currentId ? renderedIds.indexOf(currentId) : -1;
@@ -280,17 +289,24 @@ export function nextArticleId(renderedIds, currentId, forward, publishedAtOf = (
   const currentAt = Number(publishedAtOf(currentId)) || 0;
   if (!currentId) return forward ? renderedIds[0] : renderedIds[last];
 
+  // Down the list is towards older articles only while the list is newest-first. Without this
+  // the fallback sent `j` *up* the list whenever 最早优先 was active and the selection had left
+  // the rendered window (its card is gone, e.g. after the read flag landed in the unread view).
+  const towardOlder = forward === descending;
   let best = null;
-  let bestAt = forward ? -Infinity : Infinity;
+  let bestAt = towardOlder ? -Infinity : Infinity;
   for (const id of renderedIds) {
     const at = Number(publishedAtOf(id)) || 0;
-    const better = forward ? at < currentAt && at > bestAt : at > currentAt && at < bestAt;
+    const better = towardOlder
+      ? at < currentAt && at > bestAt
+      : at > currentAt && at < bestAt;
     if (better) {
       best = id;
       bestAt = at;
     }
   }
-  // Nothing older/newer on screen: stay at the edge instead of jumping across the list.
+  // Nothing further in that direction on screen: stay at the edge instead of jumping across
+  // the list.
   return best ?? renderedIds[forward ? last : 0];
 }
 

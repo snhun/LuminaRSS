@@ -292,12 +292,22 @@ html, body {
 }
 
 /* The feed icon doubles as the "refresh this feed" control. The row's other actions live
-   in the right-click menu, so nothing here competes with selecting the feed. */
+   in the right-click menu, so nothing here competes with selecting the feed.
+
+   It is a real <button> so it can be reached and pressed from the keyboard; the reset below
+   is what keeps it looking like the glyph it replaced instead of a UA-styled button. Kept
+   class-only (no element selector) so the `@media (hover: none)` padding rule further down
+   still wins by source order. */
 .feed-icon-btn {
   display: inline-flex;
   align-items: center;
   justify-content: center;
   flex-shrink: 0;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: inherit;
+  font: inherit;
   border-radius: 4px;
   cursor: pointer;
 }

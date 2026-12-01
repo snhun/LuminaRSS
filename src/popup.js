@@ -10,6 +10,7 @@ import {
 } from './lib/browser-api.js';
 import {
   getStorageState,
+  applyFlagsTable,
   normalizeFeedUrl,
   normalizeFeedInputUrl,
   STORAGE_DATA_KEYS,
@@ -264,21 +265,47 @@ els.openReaderBtn.addEventListener('click', async () => {
   window.close();
 });
 
+/**
+ * Write a preference the UI has already applied, and report a refusal.
+ *
+ * The reader routes its theme/language switches through a helper that toasts on `!res.ok`; the
+ * popup awaited the same reply and ignored it, so a refused write looked like a successful
+ * switch until the next open silently reverted the setting.
+ */
+async function persistPreference(patch) {
+  return sendMessage({ type: 'UPDATE_SETTINGS', settings: patch });
+}
+
 els.themeToggleBtn.addEventListener('click', async () => {
-  const next = nextTheme(state.settings.theme);
+  const previous = state.settings.theme;
+  const next = nextTheme(previous);
   state.settings.theme = next;
   applyTheme(next);
   updateThemeButton();
   showToast(t('themeSwitched', { mode: t(getThemeI18nKey(next)) }));
-  await sendMessage({ type: 'UPDATE_SETTINGS', settings: { theme: next } });
+  const res = await persistPreference({ theme: next });
+  if (res?.ok) return;
+  // The toast above already claimed the switch happened: put the old theme back before saying
+  // that it failed, or the popup keeps painting a theme storage never accepted.
+  state.settings.theme = previous;
+  applyTheme(previous);
+  updateThemeButton();
+  showToast(t('genericError'));
 });
 
 els.langToggleBtn.addEventListener('click', async () => {
+  const previousLang = getLanguage();
   const nextLang = getLanguage() === 'zh_CN' ? 'en' : 'zh_CN';
   setLanguage(nextLang);
   state.settings.lang = nextLang;
   renderAll();
-  await sendMessage({ type: 'UPDATE_SETTINGS', settings: { lang: nextLang } });
+  const res = await persistPreference({ lang: nextLang });
+  if (res?.ok) return;
+  // Same treatment as the theme: revert the copy and the toggle label, then say it failed.
+  setLanguage(previousLang);
+  state.settings.lang = previousLang;
+  renderAll();
+  showToast(t('genericError'));
 });
 
 els.refreshBtn.addEventListener('click', async () => {
@@ -325,9 +352,20 @@ const POPUP_CHANGE_KEYS = [...STORAGE_DATA_KEYS, 'settings'];
 
 extApi.storage.onChanged.addListener((changes, area) => {
   if (area !== 'local') return;
-  if (POPUP_CHANGE_KEYS.some((key) => changes[key])) {
-    reloadState();
+  // A read/star toggle is the most frequent change by far, and the background always sends the
+  // whole flags table with it. Overlaying that table on the rows already in memory (the reader
+  // has the same fast path) is one pass over booleans; reloading instead meant deserialising
+  // and re-hydrating every article in the library because one article was opened in a tab.
+  const flagsOnly = Boolean(changes.articleFlags)
+    && !changes.settings
+    && !STORAGE_DATA_KEYS.some((key) => key !== 'articleFlags' && changes[key]);
+  if (flagsOnly) {
+    // A missing `newValue` means the key was removed, i.e. every flag was cleared.
+    if (!applyFlagsTable(state.articles, changes.articleFlags.newValue || {})) return;
+    renderAll();
+    return;
   }
+  if (POPUP_CHANGE_KEYS.some((key) => changes[key])) reloadState();
 });
 
 (async () => {

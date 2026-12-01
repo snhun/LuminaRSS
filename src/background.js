@@ -514,10 +514,13 @@ function mergeFeedResults(fetchResults, { final = true } = {}) {
       list.push(art);
     }
 
-    // Lowercased download URL -> feed id, kept current while the loop below adopts redirects.
+    // Dedupe key -> feed id, kept current while the loop below adopts redirects. `feedDedupeKey`
+    // rather than a lower-cased URL: it is the rule the OPML parser, the importer and `addFeed`
+    // all use, so two records cannot answer to the same address under one spelling here and a
+    // different one there (`/rss` vs `/rss/` was exactly that gap).
     const urlOwners = new Map();
     for (const feed of freshState.feeds) {
-      const key = normalizeFeedUrl(feed.url).toLowerCase();
+      const key = feedDedupeKey(feed.url);
       if (key) urlOwners.set(key, feed.id);
     }
 
@@ -529,10 +532,11 @@ function mergeFeedResults(fetchResults, { final = true } = {}) {
     const adoptUrl = (feed, candidate) => {
       const next = candidate && candidate !== feed.url ? candidate : feed.url;
       if (next === feed.url) return feed.url;
-      const nextKey = normalizeFeedUrl(next).toLowerCase();
+      const nextKey = feedDedupeKey(next);
+      if (!nextKey) return feed.url;
       const owner = urlOwners.get(nextKey);
       if (owner && owner !== feed.id) return feed.url;
-      const currentKey = normalizeFeedUrl(feed.url).toLowerCase();
+      const currentKey = feedDedupeKey(feed.url);
       if (urlOwners.get(currentKey) === feed.id) urlOwners.delete(currentKey);
       urlOwners.set(nextKey, feed.id);
       return next;
