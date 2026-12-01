@@ -67,11 +67,29 @@ const TAG_REGEX_CACHE = new Map();
 const ENTITY_RE = /&(#x[0-9a-fA-F]+|#\d+|[a-zA-Z][a-zA-Z0-9]*);/g;
 const ATTR_RE = /([a-zA-Z0-9_:-]+)\s*=\s*(?:"([^"]*)"|'([^']*)')/g;
 const CDATA_SPLIT_RE = /(<!\[CDATA\[[\s\S]*?\]\]>)/g;
-const FEED_MIME_TYPES = new Set([
+/**
+ * MIME types that identify a feed.
+ *
+ * `parseFeed` handles RSS 1.0 / RDF, plain XML and JSON Feed, so the sniffer has to accept the
+ * labels those feeds are actually served under. It used to list only the three `+xml`/`+json`
+ * spellings: a site advertising `<link rel="alternate" type="application/rdf+xml">` (RSS 1.0 is
+ * still common on older blogs) was reported as "this page has no feed" even though subscribing
+ * by hand worked. `text/xml` / `application/xml` are what a lot of servers emit by default.
+ *
+ * Exported so the tab sniffer in `browser-api.js` uses the same list instead of a copy that can
+ * drift — it already carried a hand-maintained duplicate of these three entries.
+ */
+export const FEED_MIME_TYPES = Object.freeze([
   'application/rss+xml',
   'application/atom+xml',
   'application/feed+json',
+  'application/rdf+xml',
+  'application/rss',
+  'application/atom',
+  'text/xml',
+  'application/xml',
 ]);
+const FEED_MIME_SET = new Set(FEED_MIME_TYPES);
 // Hard ceiling on items materialised per fetch. Keeps a pathological feed (tens of
 // thousands of entries, each with a body) from blowing the worker's memory budget;
 // `maxArticlesPerFeed` never exceeds 200 in the UI, so 1000 is always enough.
@@ -471,7 +489,7 @@ export function discoverFeedsFromHtml(html, baseUrl) {
     const attrs = parseAttributes(lm[1] || '');
     const rel = (attrs.rel || '').toLowerCase().split(/\s+/);
     const type = (attrs.type || '').toLowerCase().split(';')[0].trim();
-    if (!rel.includes('alternate') || !FEED_MIME_TYPES.has(type) || !attrs.href) continue;
+    if (!rel.includes('alternate') || !FEED_MIME_SET.has(type) || !attrs.href) continue;
     const abs = resolveUrl(attrs.href, baseUrl);
     if (!/^https?:\/\//i.test(abs) || seen.has(abs)) continue;
     seen.add(abs);

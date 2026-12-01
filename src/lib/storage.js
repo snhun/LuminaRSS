@@ -280,12 +280,6 @@ export const ARTICLE_RETENTION_LIMITS = Object.freeze({ min: 20, max: 200 });
  * offers, so the cap is a week past that and can never bite a legitimate choice.
  */
 export const REFRESH_INTERVAL_LIMITS = Object.freeze({ min: 5, max: 20160 });
-// Stamped into the settings on every write. Kept for future one-time migrations; the value
-// itself is not retro-fitted: `80` is a normal choice in the range the UI offers, so a stored
-// 80 cannot be told apart from "the old default", and silently lowering it to 50 would trim
-// real articles. A shipped default only applies to installs that never chose a value.
-const SETTINGS_DEFAULTS_VERSION = 2;
-
 /** Default split of the three reader panes (sidebar / article list / content). */
 export const DEFAULT_COLUMNS = Object.freeze({ sidebar: 260, list: 340 });
 /** Drag limits for the same panes, shared with the reader's resize handles. */
@@ -343,7 +337,6 @@ export const DEFAULT_SETTINGS = {
   autoMarkRead: true,
   maxArticlesPerFeed: DEFAULT_MAX_ARTICLES_PER_FEED,
   autoPruneDays: 0,       // 0 = never; otherwise drop articles older than N days
-  defaultsVersion: SETTINGS_DEFAULTS_VERSION,
 };
 
 function clampColumn(value, { min, max }, fallback) {
@@ -399,7 +392,6 @@ export function sanitizeSettings(raw) {
       )
       : DEFAULT_SETTINGS.maxArticlesPerFeed,
     autoPruneDays: AUTO_PRUNE_DAYS.includes(pruneDays) ? pruneDays : 0,
-    defaultsVersion: SETTINGS_DEFAULTS_VERSION,
   };
   return next;
 }
@@ -621,10 +613,20 @@ function normalizeArticles(raw, flagsTable) {
   if (!Array.isArray(raw)) return [];
   const hasTable = Boolean(flagsTable) && typeof flagsTable === 'object';
   const out = [];
+  // Article ids are a 32-bit FNV hash, so a collision is not hypothetical: at the 20 000-row
+  // ceiling (100 feeds x the 200-article maximum) the birthday bound puts it near 5%. Two rows
+  // sharing an id share one `articleFlags` entry and one `body:<id>` slot, so unrelated
+  // articles silently inherit each other's read/star state and cached body. Keeping the first row and
+  // dropping the rest is the same trade the store already makes for malformed rows, and it
+  // stops the crossover at the read path — the row that survives is the one that was stored
+  // first (newest-first ordering), which is the one whose body is actually under that key.
+  const seenIds = new Set();
   for (const row of raw) {
     if (!row || typeof row !== 'object' || !isNonEmptyString(row.id) || !isNonEmptyString(row.feedId)) {
       continue;
     }
+    if (seenIds.has(row.id)) continue;
+    seenIds.add(row.id);
     const flags = hasTable ? Number(flagsTable[row.id]) || 0 : flagsOf(row);
     out.push(hydrateArticle(row, flags));
   }
@@ -958,21 +960,43 @@ export async function trimBodyStorage(articles) {
 
   const target = Math.floor(STORAGE_BUDGET_BYTES * STORAGE_TARGET_RATIO);
   let removed = 0;
+  // Rows whose body was just evicted. Their `bodyKey` has to go too: the merge treats a
+  // matching fingerprint as "the cached body is current", so a row that keeps its key after the
+  // body is deleted never re-downloads — the article degrades to its 140-character excerpt
+  // permanently, and starring it later does not help (pinning is not retroactive).
+  const evictedRows = [];
 
   for (let pass = 0; pass < TRIM_MAX_PASSES && batches.length > 0; pass += 1) {
     let used = 0;
     try {
       used = await area.getBytesInUse(null);
     } catch (_) {
-      return removed;
+      break;
     }
-    if (!Number.isFinite(used) || used <= target) return removed;
+    if (!Number.isFinite(used) || used <= target) break;
     const batch = batches.shift();
     try {
       await extApi.storage.local.remove(batch.map((a) => bodyKey(a.id)));
       removed += batch.length;
+      for (const article of batch) {
+        if (article && article.bodyKey) {
+          delete article.bodyKey;
+          evictedRows.push(article);
+        }
+      }
     } catch (_) {
-      return removed;
+      break;
+    }
+  }
+
+  // Persist the cleared keys. Rewriting `articles` is cheap next to the bodies it just freed,
+  // and it is the only way the next merge can tell the body is missing. Best-effort: a failure
+  // here leaves today's (broken) behaviour rather than breaking the save that called us.
+  if (evictedRows.length > 0) {
+    try {
+      await extApi.storage.local.set({ articles: articles.map(toArticleRow) });
+    } catch (_) {
+      // Ignore: the budget pass is housekeeping and must never fail the caller.
     }
   }
   return removed;

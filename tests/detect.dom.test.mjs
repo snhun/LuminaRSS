@@ -11,8 +11,10 @@ globalThis.chrome = {
   runtime: { id: 'test-extension', getURL: (p) => p, sendMessage: async () => ({ ok: true }) },
   tabs: { query: async () => ([{ id: 5, url: 'https://site.test/post', active: true }]) },
   scripting: {
-    executeScript: async ({ func }) => {
-      captured = func;
+    // The real API passes `args` through to the injected function; the mock has to as well, or
+    // the function runs with `undefined` and every type check silently fails.
+    executeScript: async ({ func, args = [] }) => {
+      captured = () => func(...args);
       return [{ frameId: 0, result: [] }];
     },
   },
@@ -67,6 +69,31 @@ assert.equal(found[2].title, 'Feed', 'an anchor title is used when present');
 assert.equal(found[2].type, '', 'anchors without a type carry no type');
 assert.equal(found[5].type, 'application/rss+xml', 'an anchor may declare its own MIME type');
 
+// 1b. The XML/RDF labels are feeds too. `parseFeed` has always handled RSS 1.0 / RDF and plain
+// XML, but the sniffer only knew the three `+xml`/`+json` spellings, so a page advertising
+// `<link type="application/rdf+xml">` was reported as having no feed at all — subscribing by
+// hand worked, discovering it did not. The list is now shared with `parser.js` (it used to be a
+// hand-maintained copy here), so the two cannot drift again.
+for (const [type, label] of [
+  ['application/rdf+xml', 'RSS 1.0 / RDF'],
+  ['text/xml', 'plain XML'],
+  ['application/xml', 'generic XML'],
+]) {
+  pageWith(`<!DOCTYPE html><html><head><title>X</title>
+    <link rel="alternate" type="${type}" title="${label}" href="/feed.xml">
+  </head><body></body></html>`);
+  assert.deepEqual(
+    captured().map((f) => f.type),
+    [type],
+    `a ${label} declaration is discovered, not reported as "no feed"`
+  );
+}
+// A non-feed type is still ignored.
+pageWith(`<!DOCTYPE html><html><head><title>X</title>
+  <link rel="alternate" type="text/html" href="/page">
+</head><body></body></html>`);
+assert.deepEqual(captured(), [], 'a text/html alternate is still not a feed');
+
 // 2. Nothing to find on a plain page (still "inspected", so an empty array).
 pageWith('<!DOCTYPE html><html><head><title>Docs</title></head><body><a href="/docs">Docs</a></body></html>');
 assert.deepEqual(captured(), [], 'a page without feeds yields an empty list');
@@ -86,4 +113,4 @@ globalThis.chrome.tabs = { query: async () => ([{ id: 5, url: 'https://site.test
 globalThis.chrome.scripting = { executeScript: async () => { throw new Error('blocked'); } };
 assert.equal(await detectActiveTabFeeds(), null, 'a failed injection → cannot inspect');
 
-console.log('FEED DISCOVERY PASSED: link declarations, feed-shaped anchors, de-duplication, title fallbacks and the 8-item cap, plus the null/[] contract that drives the popup hint.');
+console.log('FEED DISCOVERY PASSED: link declarations (including the RDF/XML labels), feed-shaped anchors, de-duplication, title fallbacks and the 8-item cap, plus the null/[] contract that drives the popup hint.');

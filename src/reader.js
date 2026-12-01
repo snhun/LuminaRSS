@@ -636,6 +636,10 @@ function applyI18nIfNeeded() {
   lastI18nLang = lang;
   applyI18nToDOM();
   updateFilterFormMode();
+  // Same reason as `updateFilterFormMode`: the modal's title and submit label are written by
+  // JS to describe the current mode, and `applyI18nToDOM` would flatten them back to the
+  // "add" wording while the dialog is editing an existing subscription.
+  updateFeedFormMode();
 }
 
 function cacheBody(articleId, html) {
@@ -1455,9 +1459,12 @@ async function selectArticle(articleId) {
   }
 
   if (mutated) updateSidebarCounts();
-  await renderReaderPane();
-
+  // Queued *before* the await: `renderReaderPane` reads storage, and a `reloadState` that lands
+  // during that window replaces `state.articles` with the stored snapshot. An id that is only
+  // in memory (not yet in `pendingReadIds`/`optimisticFlags`) is not covered by the overlay, so
+  // the article came back with its unread dot for the ~800 ms until the flush finished.
   if (mutated) queueAutoRead(articleId);
+  await renderReaderPane();
 }
 
 /**
@@ -1726,24 +1733,36 @@ function openFeedModal(editFeed = null) {
   els.folderSuggestions.replaceChildren(frag);
 
   if (editFeed) {
-    els.feedModalTitle.textContent = t('editFeedTitle');
     els.editFeedId.value = editFeed.id;
     els.feedUrlInput.value = editFeed.url;
     els.feedUrlInput.disabled = true;
     els.feedTitleInput.value = editFeed.title;
     els.feedFolderInput.value = editFeed.folder || '';
-    els.feedSubmitBtn.textContent = t('save');
   } else {
-    els.feedModalTitle.textContent = t('addFeedTitle');
     els.editFeedId.value = '';
     els.feedUrlInput.value = '';
     els.feedUrlInput.disabled = false;
     els.feedTitleInput.value = '';
     els.feedFolderInput.value = '';
-    els.feedSubmitBtn.textContent = t('subscribe');
   }
+  updateFeedFormMode();
   els.feedModal.hidden = false;
   (editFeed ? els.feedTitleInput : els.feedUrlInput).focus();
+}
+
+/**
+ * The add/edit wording, derived from `editFeedId` rather than from a flag.
+ *
+ * Both nodes carry `data-i18n`, so a language switch rewrites them to the *add* wording
+ * (`applyI18nToDOM` has no idea the dialog is in edit mode). That left a dialog titled
+ * "添加订阅源" with a "订阅" button that actually submitted `UPDATE_FEED` over an existing
+ * subscription — the user believed they were adding one. Deriving the labels from the hidden
+ * id makes the pass idempotent: it can run at any time and lands on the right wording.
+ */
+function updateFeedFormMode() {
+  const editing = Boolean(els.editFeedId.value);
+  els.feedModalTitle.textContent = editing ? t('editFeedTitle') : t('addFeedTitle');
+  els.feedSubmitBtn.textContent = editing ? t('save') : t('subscribe');
 }
 
 function filterFieldLabel(field) {
@@ -2550,9 +2569,24 @@ let savingRules = false;
 
 function setRuleControlsBusy(busy) {
   els.filterSubmitBtn.disabled = busy;
-  for (const list of [els.filterRulesList, els.filterBuiltinList]) {
+  // Un-busying must not *enable* a control that is disabled for another reason: the built-in
+  // package's switches are disabled whenever the whole pack is off, and `withRuleWrite` clears
+  // the busy flag in a `finally` that runs *after* `refreshRulePanels()` rebuilt those rows —
+  // so a blanket `disabled = false` re-enabled every built-in switch on the fresh nodes and the
+  // user could toggle a rule inside a pack that is switched off (the write landed but the pack
+  // stayed off, so it silently did nothing until the pack was re-enabled).
+  const packOff = state.settings.builtinFilters === false;
+  for (const [list, isBuiltin] of [
+    [els.filterRulesList, false],
+    [els.filterBuiltinList, true],
+  ]) {
     if (!list) continue;
-    for (const el of list.querySelectorAll('button, input[type="checkbox"]')) el.disabled = busy;
+    for (const el of list.querySelectorAll('button, input[type="checkbox"]')) {
+      // The built-in rows' own switches are the ones gated on the pack; their delete buttons
+      // do not exist (built-ins are never deletable), so a checkbox-only rule is enough.
+      const gatedByPack = isBuiltin && packOff && el.type === 'checkbox';
+      el.disabled = busy || gatedByPack;
+    }
   }
 }
 

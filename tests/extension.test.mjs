@@ -629,6 +629,24 @@ const dedupedFeeds = await storageMod.getStorageState();
 assert.deepEqual(dedupedFeeds.feeds.map((feed) => feed.title), ['Nine'], 'the first row of a duplicated id wins');
 memStore.set('feeds', [{ id: 'f9', url: 'https://nine.example.com/rss', title: 'Nine' }]);
 
+// Article ids are a 32-bit FNV hash, so two rows can legitimately collide (birthday bound near
+// 5% at the 20 000-row ceiling). Two rows sharing an id share one `articleFlags` entry and one
+// `body:<id>` slot: without a guard, two unrelated articles silently inherit each other's
+// read/star state and full text. The read path keeps the first row and drops the rest.
+memStore.set('articles', [
+  { id: 'art_dup', feedId: 'f9', title: 'From one feed', link: 'https://nine.example.com/1', publishedAt: 2 },
+  { id: 'art_dup', feedId: 'f9', title: 'From another', link: 'https://nine.example.com/2', publishedAt: 1 },
+]);
+memStore.set('articleFlags', { art_dup: 2 });
+const dupArticles = await storageMod.getStorageState();
+assert.equal(dupArticles.articles.length, 1, 'a colliding article id yields one row, not two');
+assert.equal(dupArticles.articles[0].title, 'From one feed', 'the first stored row wins');
+assert.equal(dupArticles.articles[0].starred, true, 'and it owns the single flag entry');
+memStore.set('articles', [
+  { id: 'ok', feedId: 'f9', title: 'Valid', link: 'https://nine.example.com/ok', publishedAt: 3 },
+]);
+memStore.set('articleFlags', {});
+
 // 17. Manifest contracts (permissions are additive, background keys stay browser-correct)
 const chromiumManifest = JSON.parse(fs.readFileSync(path.join(ROOT, 'manifests/chromium.json'), 'utf8'));
 const firefoxManifest = JSON.parse(fs.readFileSync(path.join(ROOT, 'manifests/firefox.json'), 'utf8'));
@@ -1271,6 +1289,11 @@ assert.equal(await storageMod.trimBodyStorage(trimArticles), 0, 'nothing is evic
 // Just over the budget, by exactly what the read tier frees: unread and pinned bodies stay.
 mockBytesPerBody = 1000;
 mockBytesInUse = Math.floor(200 * 1024 * 1024 * 0.8) + 1000;
+// Rows advertise their cached body through `bodyKey`, and the merge treats a matching
+// fingerprint as "the cached body is current". Evicting the body without clearing that key
+// therefore made the article permanently un-refetchable: it fell back to its 140-character
+// excerpt for good, and starring it later did not help (pinning is not retroactive).
+for (const article of trimArticles) article.bodyKey = '11:abcdef';
 const evictedReadTier = await storageMod.trimBodyStorage(trimArticles);
 assert.equal(evictedReadTier, 2, 'only the two read bodies are evicted');
 assert.equal(memStore.has('body:t-old'), false, 'oldest read body is evicted');
@@ -1278,6 +1301,21 @@ assert.equal(memStore.has('body:t-old2'), false);
 assert.equal(memStore.has('body:t-star'), true, 'starred (pinned) bodies are never evicted');
 assert.equal(memStore.has('body:t-kept'), true, 'a kept article keeps its full text too');
 assert.equal(memStore.has('body:t-unread'), true, 'the unread body survives while the read tier suffices');
+assert.equal(
+  trimArticles.find((a) => a.id === 't-old').bodyKey,
+  undefined,
+  'an evicted body loses its bodyKey, so the next merge re-fetches it instead of assuming it is cached'
+);
+assert.ok(
+  trimArticles.find((a) => a.id === 't-star').bodyKey,
+  'a surviving body keeps its bodyKey'
+);
+assert.equal(
+  memStore.get('articles')?.find((row) => row.id === 't-old')?.bodyKey,
+  undefined,
+  'and the cleared key is persisted, not just dropped in memory'
+);
+for (const article of trimArticles) delete article.bodyKey;
 
 // Far over the budget: the unread tier follows, so a library nobody reads cannot fill the disk.
 reseedBodies();
@@ -1336,7 +1374,6 @@ assert.deepEqual(storageMod.sanitizeSettings({}), {
   autoMarkRead: true,
   maxArticlesPerFeed: 50,
   autoPruneDays: 0,
-  defaultsVersion: 2,
   rightClickOriginal: true,
 });
 
@@ -1359,11 +1396,14 @@ assert.equal(
   20,
   'and bottoms out at 20'
 );
-assert.equal(storageMod.sanitizeSettings({}).defaultsVersion, 2);
+// There is deliberately no `defaultsVersion` stamp: `sanitizeSettings` can only ever write the
+// *current* constant, so a stored value never describes the data it sits next to and no
+// migration could be gated on it. The field was removed rather than left looking like a
+// migration mechanism that does not exist.
 assert.equal(
-  storageMod.sanitizeSettings({ maxArticlesPerFeed: 80 }).defaultsVersion,
-  2,
-  'the settings stamp the current defaults version'
+  'defaultsVersion' in storageMod.sanitizeSettings({}),
+  false,
+  'settings carry no migration stamp that could never be read'
 );
 
 // Age-based cleanup is opt-in and only accepts the windows the UI offers.
@@ -2575,6 +2615,43 @@ try {
   else delete globalThis.chrome.scripting;
 }
 
+// 58b. Two rapid "open reader" calls open ONE tab. The lookup has to run before the create, so
+// a double-click (or Enter plus click) runs both lookups before either has created anything:
+// both saw "no reader tab yet" and opened one each, leaving two readers whose optimistic flag
+// queues and auto-read batches knew nothing about each other.
+{
+  const { openReaderPage } = await import('../src/lib/browser-api.js');
+  const tabsBackup2 = globalThis.chrome.tabs;
+  const windowsBackup = globalThis.chrome.windows;
+  const runtimeBackup = globalThis.chrome.runtime;
+  try {
+    // `openReaderPage` resolves the page URL through `runtime.getURL` first; without it the
+    // function correctly degrades to null (the extension context is gone), which is not what
+    // this test is about.
+    globalThis.chrome.runtime = { ...runtimeBackup, getURL: (p) => `chrome-extension://test/${p}` };
+    let createCalls = 0;
+    globalThis.chrome.tabs = {
+      // Yield to the event loop, exactly like the real API — that is the window a second
+      // click slips through.
+      query: async () => { await new Promise((r) => setTimeout(r, 5)); return []; },
+      create: async ({ url }) => { createCalls += 1; return { id: createCalls, url }; },
+      update: async () => ({}),
+      sendMessage: async () => ({ ok: true }),
+    };
+    globalThis.chrome.windows = { update: async () => ({}) };
+    const [first, second] = await Promise.all([openReaderPage('a1'), openReaderPage('a1')]);
+    assert.equal(createCalls, 1, 'a double-click opens one reader tab, not two');
+    assert.ok(first && second, 'both callers still get the tab they asked for');
+    // The guard must release: a later, separate open still works.
+    await openReaderPage('a2');
+    assert.equal(createCalls, 2, 'the in-flight guard releases once the open finishes');
+  } finally {
+    globalThis.chrome.tabs = tabsBackup2;
+    globalThis.chrome.runtime = runtimeBackup;
+    if (windowsBackup) globalThis.chrome.windows = windowsBackup;
+  }
+}
+
 // 59. An unchanged rule set keeps its compiled identity: the per-article hidden verdict is
 // cached against that identity, so handing out a fresh object per storage reload recomputed
 // every verdict on every read toggle (three full passes over the library instead of one).
@@ -2924,4 +3001,4 @@ assert.equal(
   'a relative URL with slashes is resolved, not truncated'
 );
 
-console.log('ALL TESTS PASSED: parser (root-element format detection, item cap, type coercion, position- and clock-independent item ids, CDATA boundaries, Unix epoch window), HTML discovery, strict XSS sanitizer (comment-split tags, glued attributes, lazy-image promotion, click beacons, quoted ">", slash-separated attributes, class-stripping, leftover CDATA), bounded excerpts, filter rules (ReDoS and quantified-alternation guard, /path/ fallback, deterministic ids), reader view derivation (filter/count/change signatures, bounded list window, pane fitting at narrow windows, J/K neighbour selection), HTTP charset + byte-ceiling helpers, storage (cleanup tombstones and their recency cap, pinned-article retention, quota recovery with tombstones (both stages), flag-only writes + hydration, legacy stores, badge dedupe, row normalisation, duplicated feed ids, tag-safe body cap, per-write body budget, global budget eviction, usage readout), feed cap, refresh back-off, shared refresh summary, rule-set memo identity, feed-id collision suffixes, tombstone-map fast path, layout preferences, collapsed-header summary, OPML (feed:// schemes, duplicate collapsing, flat round trip), i18n, CSS regression (reading-pane containment), localised errors, JS syntax, CSP/i18n/a11y wiring, bilingual README + Chinese release notes, settings wiring, dark-palette drift, article-width CSS, manifest contract, single-sourced version, build validation, CI runtime, and build stamping verified.');
+console.log('ALL TESTS PASSED: parser (root-element format detection, item cap, type coercion, position- and clock-independent item ids, CDATA boundaries, Unix epoch window), HTML discovery, strict XSS sanitizer (comment-split tags, glued attributes, lazy-image promotion, click beacons, quoted ">", slash-separated attributes, class-stripping, leftover CDATA), bounded excerpts, filter rules (ReDoS and quantified-alternation guard, /path/ fallback, deterministic ids), reader view derivation (filter/count/change signatures, bounded list window, pane fitting at narrow windows, J/K neighbour selection), HTTP charset + byte-ceiling helpers, storage (cleanup tombstones and their recency cap, pinned-article retention, quota recovery with tombstones (both stages), flag-only writes + hydration, legacy stores, badge dedupe, row normalisation, duplicated feed and article ids, tag-safe body cap, per-write body budget, global budget eviction with body-key invalidation, usage readout), feed cap, refresh back-off, shared refresh summary, rule-set memo identity, feed-id collision suffixes, tombstone-map fast path, layout preferences, collapsed-header summary, OPML (feed:// schemes, duplicate collapsing, flat round trip), i18n, CSS regression (reading-pane containment), localised errors, JS syntax, CSP/i18n/a11y wiring, bilingual README + Chinese release notes, settings wiring, dark-palette drift, article-width CSS, manifest contract, single-sourced version, build validation, CI runtime, and build stamping verified.');

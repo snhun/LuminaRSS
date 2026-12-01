@@ -11,6 +11,10 @@ import assert from 'node:assert/strict';
 // ---------------------------------------------------------------- chrome mock
 const store = new Map();
 let storageWrites = 0;
+// Ordered log of which top-level key each write touched, so a test can assert write *order*
+// (a delete that removes the feed before clearing its tombstones loses data if the worker is
+// evicted in between — MV3 does that routinely).
+const writeLog = [];
 const alarms = new Map();
 const notifications = [];
 const clearedNotifications = [];
@@ -42,6 +46,7 @@ globalThis.chrome = {
       },
       async set(obj) {
         storageWrites += 1;
+        writeLog.push(Object.keys(obj));
         for (const [key, value] of Object.entries(obj)) store.set(key, value);
       },
       async remove(keys) {
@@ -780,12 +785,31 @@ assert.equal(res.newCount, 1, 'new content is unaffected by the tombstone list')
 assert.deepEqual(titlesOf(resurrectFeed.id), ['Brand new']);
 
 // Unsubscribing forgets the feed's tombstones, so a later re-subscribe shows the full list.
+const writesBeforeDelete = storageWrites;
 await send({ type: 'DELETE_FEED', feedId: resurrectFeed.id });
+const deleteWrites = storageWrites - writesBeforeDelete;
 assert.equal(
   Object.values(snapshot().articleGraves || {}).includes(resurrectFeed.id),
   false,
   'the feed\'s tombstones are dropped with it'
 );
+// …and the tombstones must be cleared *before* the feed record is removed. Both are separate
+// writes, and MV3 can evict the worker between them; writing the removal first left a feed that
+// was gone while its tombstones stayed, so re-subscribing showed an almost-empty feed and
+// nothing ever cleared them.
+{
+  // Only the writes this DELETE made: the log spans the whole suite.
+  const since = writeLog.length - deleteWrites;
+  const window = writeLog.slice(since);
+  const gravesAt = window.findIndex((keys) => keys.includes('articleGraves'));
+  const feedsAt = window.findIndex((keys) => keys.includes('feeds'));
+  assert.ok(gravesAt !== -1, 'the delete wrote the tombstone map');
+  assert.ok(feedsAt !== -1, 'the delete wrote the feed list');
+  assert.ok(
+    gravesAt < feedsAt,
+    `tombstones are cleared before the feed is dropped (graves@${gravesAt}, feeds@${feedsAt})`
+  );
+}
 routes.set(resurrectUrl, feedResponse(rss('Resurrect', resurrectItems)));
 res = await send({ type: 'ADD_FEED', payload: { url: resurrectUrl } });
 assert.equal(res.newCount, 2, 're-subscribing starts from a clean slate');

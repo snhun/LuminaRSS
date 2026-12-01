@@ -2,6 +2,8 @@
  * Cross-browser WebExtension API wrapper (Chromium MV3 & Firefox MV3)
  * and shared UI helpers (theme auto-sync, toast).
  */
+import { FEED_MIME_TYPES } from './parser.js';
+
 export const extApi = typeof globalThis.browser !== 'undefined'
   ? globalThis.browser
   : globalThis.chrome;
@@ -88,11 +90,31 @@ async function findReaderTab(baseUrl) {
 }
 
 /**
+ * An open/focus in flight.
+ *
+ * `openReaderPage` has to *look* for a reader tab before it can create one, and a double-click
+ * (or Enter plus click) runs both lookups before either has created anything: both see "no
+ * reader tab yet" and both open one, leaving two readers whose optimistic flag queues and
+ * auto-read batches know nothing about each other. A second call while one is in flight joins
+ * it instead of repeating the work.
+ */
+let openingReader = null;
+
+/**
  * Open (or focus) the full reader page, optionally jumping straight to one article.
  * Never throws: any tab/window API failure degrades to opening a fresh tab, because a
  * throw here would abort the popup's `window.close()` and leave the popup stuck open.
  */
-export async function openReaderPage(articleId = '') {
+export function openReaderPage(articleId = '') {
+  if (openingReader) return openingReader;
+  const job = openReaderPageOnce(articleId).finally(() => {
+    openingReader = null;
+  });
+  openingReader = job;
+  return job;
+}
+
+async function openReaderPageOnce(articleId = '') {
   // `runtime.getURL` sits outside the tab-API try below and throws once the extension has been
   // reloaded or updated underneath an open page. The popup calls this right before
   // `window.close()`, so a throw there was an unhandled rejection: a dead click with the popup
@@ -161,12 +183,12 @@ export async function detectActiveTabFeeds() {
     }
     const results = await extApi.scripting.executeScript({
       target: { tabId: tab.id },
-      func: () => {
-        const FEED_TYPES = new Set([
-          'application/rss+xml',
-          'application/atom+xml',
-          'application/feed+json',
-        ]);
+      // `func` is serialised and runs in the *page's* context, so it cannot close over module
+      // scope: the type list is passed in as an argument instead of being copied inline. The
+      // inline copy had already drifted from `parser.js` (it was missing the RDF/XML labels).
+      args: [FEED_MIME_TYPES],
+      func: (feedMimeTypes) => {
+        const FEED_TYPES = new Set(feedMimeTypes);
         // Anything else is only a guess, so it has to look like a feed by path as well.
         const FEED_PATH_RE = /(^|\/)(feed|rss|atom|index\.xml|feed\.xml|rss\.xml|atom\.xml|feed\.json)\/?$/i;
         const MAX = 8;

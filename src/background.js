@@ -348,9 +348,11 @@ async function addFeedOnce({ url, title, folder }) {
   return await enqueueStateMutation(async () => {
     const freshState = await getStorageState();
     const canonicalUrl = canonicalUrlOf(res, cleanUrl);
-    const targetLower = cleanUrl.toLowerCase();
-    const finalLower = canonicalUrl.toLowerCase();
-    if (freshState.feeds.some((f) => isSameFeedUrl(f, targetLower) || isSameFeedUrl(f, finalLower))) {
+    // No `.toLowerCase()` here: `feedDedupeKey` already lower-cases the *host* and deliberately
+    // keeps the path's case, because `/RSS` and `/rss` are different addresses on a
+    // case-sensitive server. Lower-casing the whole URL made a genuinely different feed look
+    // like a duplicate and refused the subscription.
+    if (freshState.feeds.some((f) => isSameFeedUrl(f, cleanUrl) || isSameFeedUrl(f, canonicalUrl))) {
       throw new Error('ALREADY_EXISTS');
     }
     if (freshState.feeds.length >= MAX_FEEDS) {
@@ -1212,14 +1214,42 @@ function deleteFeed(feedId) {
     const state = await getStorageState();
     const nextFeeds = state.feeds.filter((f) => f.id !== feedId);
     const nextArticles = state.articles.filter((a) => a.feedId !== feedId || isPinnedArticle(a));
+    // A user rule scoped to the feed has nothing left to scope to.
     const nextRules = state.filterRules.filter((r) => r.feedId !== feedId);
+    // A *built-in* rule's feed override outlives the feed otherwise: the edit still carries
+    // the dead id, the rule matches nothing, and the panel relabels it "all feeds".
+    const builtinEdits = state.settings.builtinRuleEdits;
+    // Built fresh rather than mutated in place: `sanitizeSettings` hands back a copy, so
+    // editing that object would never reach the store.
+    const nextBuiltinEdits = {};
+    let settingsChanged = false;
+    if (builtinEdits && typeof builtinEdits === 'object') {
+      for (const [ruleId, edit] of Object.entries(builtinEdits)) {
+        if (edit && edit.feedId === feedId) {
+          nextBuiltinEdits[ruleId] = { ...edit, feedId: '' };
+          settingsChanged = true;
+        } else {
+          nextBuiltinEdits[ruleId] = edit;
+        }
+      }
+    }
+
+    // The tombstones are cleared *before* the feed is dropped, and in the same queued job.
+    // The order matters because MV3 can evict the worker between two writes, and this file
+    // ships keep-alives precisely because that happens: the old code wrote the feed removal
+    // first and forgot the tombstones second, so an eviction in between left a feed that was
+    // gone while its tombstones stayed — re-subscribing then showed an almost empty feed and
+    // nothing ever cleared them (the second delete+re-add was the only way out).
+    if (nextFeeds.length < state.feeds.length) {
+      await forgetFeedGraves(feedId);
+    }
     if (nextRules.length !== state.filterRules.length) {
       await saveFilterRules(nextRules);
     }
+    if (settingsChanged) {
+      await saveSettings({ builtinRuleEdits: nextBuiltinEdits });
+    }
     await saveFeedsAndArticles(nextFeeds, nextArticles, null, true, nextRules);
-    // Unsubscribing forgets what was cleaned up in that feed: re-subscribing later should
-    // show its current list, not the leftovers of an earlier decision.
-    await forgetFeedGraves(feedId);
     return { deleted: nextFeeds.length < state.feeds.length };
   });
 }
