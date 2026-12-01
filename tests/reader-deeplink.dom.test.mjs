@@ -141,4 +141,44 @@ await tick(20);
 assert.deepEqual(missing, { ok: false }, 'an unknown id is reported, not swallowed');
 assert.equal(byId('currentViewTitle').textContent, before, 'and the current section stays put');
 
-console.log('DEEP LINK SMOKE PASSED: ?article= boot, SELECT_ARTICLE jumps (visible + rule-hidden), unknown ids.');
+// ---------------------------------------------------------------- opening view on a reused tab
+// `applyOpeningView` is one-shot: it runs at the page's first load and never again. A reader tab
+// that was already open therefore ignored the "start on unread" preference, so the popup's
+// "打开完整阅读器" only focused it and left it wherever the user had navigated — the setting
+// looked broken as soon as a reader tab existed. The popup now sends SHOW_OPENING_VIEW when it
+// reuses a tab; a fresh tab still gets the view from its own first load.
+{
+  const setOpenUnread = async (on) => {
+    store.set('settings', { ...store.get('settings'), openUnread: on });
+    for (const fn of storageListeners) fn({ settings: { newValue: store.get('settings') } }, 'local');
+    await tick(150);
+  };
+  // Earlier sections moved the reader around, so compare against whatever it shows now rather
+  // than assuming a starting section.
+  const beforeEnable = byId('currentViewTitle').textContent;
+  await setOpenUnread(true);
+  assert.equal(
+    byId('currentViewTitle').textContent,
+    beforeEnable,
+    'enabling the preference does not yank an already-open tab'
+  );
+
+  const applied = await deliver({ type: 'SHOW_OPENING_VIEW' });
+  await tick(60);
+  assert.deepEqual(applied, { ok: true, view: 'unread', switched: true }, 'the reused tab switches');
+  assert.equal(byId('currentViewTitle').textContent, '未读文章', 'and lands on the unread section');
+
+  // Already there: reported as a no-op rather than repainted.
+  const again = await deliver({ type: 'SHOW_OPENING_VIEW' });
+  assert.equal(again.switched, false, 'a second request is a no-op');
+
+  // With the preference OFF the request must not move the user at all.
+  await setOpenUnread(false);
+  const before = byId('currentViewTitle').textContent;
+  const off = await deliver({ type: 'SHOW_OPENING_VIEW' });
+  await tick(60);
+  assert.equal(off.switched, false, 'an off preference never switches the view');
+  assert.equal(byId('currentViewTitle').textContent, before, 'and the user stays where they were');
+}
+
+console.log('DEEP LINK SMOKE PASSED: ?article= boot, SELECT_ARTICLE jumps (visible + rule-hidden), unknown ids, opening view on a reused tab.');

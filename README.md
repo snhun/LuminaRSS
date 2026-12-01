@@ -47,7 +47,8 @@ Chromium 需 110+：更早的版本不会因扩展 API 调用而续命 service w
   订阅源上限是 100，而失效的订阅不会自动消失；因此触顶时提示会告诉你**其中有多少个长期加载失败**，
   删掉它们就能继续添加——否则用久了会变成"怎么加都加不进去"。
 - **可配置的点击行为**：工具栏图标既可打开弹窗（默认），也可直接进入完整阅读器；
-  反之也可以设置**打开阅读器时直接进入「未读」**，不必每次先看全部文章。
+  反之也可以设置**打开阅读器时直接进入「未读」**，不必每次先看全部文章——**从弹窗点「打开完整阅读器」
+  同样生效**（复用已经开着的阅读器标签页时也会切过去，而不是只把它聚焦到前台）。
 - **中英文双语**：界面默认简体中文，弹窗与阅读器内一键切换 `中文 / EN`。
 - **OPML 导入导出**：与其它阅读器互通的迁移方式。
 
@@ -124,7 +125,9 @@ It is built for subscribing: no account, no server, no recommendation feed — e
   and **a cleaned-up article stays gone**: its id is remembered so the next refresh does not
   download it again — a long-lived install cannot grow without bound.
 - **Configurable click action**: the toolbar icon opens the popup (default) or goes straight to the full reader —
-  and the reader itself can be set to **open on the unread view** instead of All Articles.
+  and the reader itself can be set to **open on the unread view** instead of All Articles —
+  **including when it is opened from the popup** (a reader tab that is already open is switched
+  too, not merely focused).
 - **Bilingual UI**: Simplified Chinese by default, one-click switch to English.
 - **OPML import & export** for moving subscriptions in and out.
 

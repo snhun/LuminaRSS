@@ -164,8 +164,18 @@ globalThis.chrome.tabs.query = async () => ([
   { id: 9, url: 'chrome-extension://test/reader.html', windowId: 1 },
 ]);
 const tabsBeforeReuse = createdTabs;
+// Record what the popup asks the reused tab to do.
+const tabMessages = [];
+globalThis.chrome.tabs.sendMessage = async (id, msg) => { tabMessages.push({ id, msg }); return { ok: true }; };
 byId('openReaderBtn').dispatchEvent({ type: 'click' });
 await tick(20);
+// A reused tab already ran `applyOpeningView` at its own first load, so the "start on unread"
+// preference has to be re-applied now — otherwise the setting silently stopped working as soon
+// as a reader tab existed (the popup merely focused it).
+assert.ok(
+  tabMessages.some((m) => m.msg?.type === 'SHOW_OPENING_VIEW'),
+  'reusing a reader tab asks it to apply the opening view'
+);
 assert.equal(createdTabs, tabsBeforeReuse, 'an existing reader tab must be reused, not duplicated');
 const reuseCall = tabUpdates.filter((call) => call.id === 9).pop();
 assert.ok(reuseCall, 'the open reader tab is the one that gets focused');
@@ -187,4 +197,4 @@ assert.ok(deepCall, 'a reader that did not confirm the jump is navigated to the 
 assert.match(deepCall.props.url, /reader\.html\?article=/, 'the deep link carries the article id');
 assert.equal(createdTabs, tabsBeforeReuse, 'the jump still happens in the existing tab');
 
-console.log(`POPUP DOM SMOKE PASSED: render, theme/language toggles, refresh, quick add (${sent.length} background messages).`);
+console.log(`POPUP DOM SMOKE PASSED: render, theme/language toggles, refresh, quick add, opening-view request on tab reuse (${sent.length} background messages).`);

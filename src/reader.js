@@ -1642,6 +1642,26 @@ function applyOpeningView() {
   if (state.settings.openUnread === true) ui.view = 'unread';
 }
 
+/**
+ * Apply the "start on unread" preference to an *already open* reader.
+ *
+ * `applyOpeningView` is one-shot, so it only fires when the page loads. A reader tab that was
+ * already open never sees it again — which meant "打开完整阅读器" from the popup focused that
+ * tab and left it wherever the user had last navigated, so the setting appeared to do nothing
+ * once a reader tab existed. The popup now asks for this when it reuses a tab.
+ *
+ * Deliberately does nothing when the preference is off: a user who is reading on the All view
+ * must not be yanked to another section just because a popup clicked "open reader".
+ *
+ * @returns {{ok: true, view: string, switched: boolean}}
+ */
+function showOpeningView() {
+  const wanted = state.settings.openUnread === true ? 'unread' : '';
+  if (!wanted || ui.view === wanted) return { ok: true, view: ui.view, switched: false };
+  setView(wanted);
+  return { ok: true, view: ui.view, switched: true };
+}
+
 function reloadState() {
   if (reloadInFlight) {
     // A storage change landed mid-read: guarantee one more pass so it is not lost.
@@ -3341,6 +3361,17 @@ async function jumpToArticle(articleId) {
 
 // Handle instant article switching from Popup without reloading reader.html
 extApi.runtime.onMessage.addListener((message, _sender, sendResponse) => {
+  // A popup that reused an existing reader tab asks for the "start on unread" preference to be
+  // applied now; a fresh load already got it from `applyOpeningView`.
+  if (message?.type === 'SHOW_OPENING_VIEW') {
+    try {
+      sendResponse(showOpeningView());
+    } catch (err) {
+      console.error('[Lumina RSS]', err);
+      sendResponse({ ok: false });
+    }
+    return false;
+  }
   if (message?.type === 'SELECT_ARTICLE' && message.articleId) {
     (async () => {
       try {

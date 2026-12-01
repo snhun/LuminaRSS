@@ -179,6 +179,18 @@ async function openReaderPageOnce(articleId = '') {
         } catch (_) {
           switched = false;
         }
+      } else {
+        // No article to jump to: this is the popup's plain "open full reader". A reader tab
+        // that is already open already ran `applyOpeningView` at *its* first load, so without
+        // this it stayed wherever the user had last navigated and the "start on unread"
+        // preference looked broken. A fresh tab below gets the view from its own first load,
+        // so this message is only needed on the reuse path. Best-effort: a reader that is
+        // still booting simply answers later or not at all.
+        try {
+          await extApi.tabs.sendMessage(existing.id, { type: 'SHOW_OPENING_VIEW' });
+        } catch (_) {
+          // Reader not reachable yet; it will land on the right view when it finishes loading.
+        }
       }
       // `switched` is false when the reader did not confirm the jump (still booting, or
       // reloaded underneath us): only then does a navigation help. With no article id at
