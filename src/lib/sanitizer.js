@@ -120,8 +120,18 @@ const CHAR_GT = 62;
 const CHAR_SLASH = 47;
 const CHAR_BANG = 33;
 const CHAR_QUESTION = 63;
-/** A tag that never closes within this distance is dropped instead of scanned to the document end. */
-const MAX_TAG_SCAN = 16_384;
+/**
+ * How far the tag scan may run before it gives up on a tag.
+ *
+ * The bound exists so a truncated body (`<div a0="v0" a1="v1" …` and no `>`) cannot be
+ * scanned to the end of the document at every `<`. It must be large enough for real markup,
+ * though: a legitimate inline image is a *single* tag whose `src` is a base64 data URI, and
+ * those run to hundreds of kilobytes. At 16 KB this dropped every inline image above ~12 KB
+ * of payload — a regression the pre-existing tests did not catch, because they only exercise
+ * data URIs of a few KB. 1 MB covers any realistic inline image (and the 150 KB body cap)
+ * while still bounding the pathological case.
+ */
+const MAX_TAG_SCAN = 1_048_576;
 
 /**
  * Unwrap XML CDATA so its contents are evaluated as the markup they claim to be instead of

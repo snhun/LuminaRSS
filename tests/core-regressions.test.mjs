@@ -116,6 +116,28 @@ for (const tag of ['script', 'style', 'noscript']) {
   assert.ok(out.includes('<p>a</p>'), `an unclosed <${tag}> keeps the article before it`);
 }
 
+/* ---------------------------------------------------- sanitizer: big-but-legitimate markup */
+
+// The tag scan is bounded so a truncated tag cannot be scanned to the end of the document. The
+// bound has to clear real markup too: an inline image is ONE tag whose `src` is a base64 data
+// URI, and those are routinely tens to hundreds of kilobytes. A 16 KB bound dropped every
+// inline image above ~12 KB of payload while the existing tests (which only used a few KB)
+// stayed green — the body silently lost the image.
+for (const kb of [1, 16, 64, 256]) {
+  const payload = 'A'.repeat(kb * 1024);
+  const out = sanitizeHtml(`<p>before</p><img src="data:image/png;base64,${payload}" alt="x"><p>after</p>`, BASE);
+  assert.ok(out.includes('<img'), `a ${kb} KB inline data-URI image is kept, not dropped by the tag-scan bound`);
+  assert.ok(out.includes('src="data:image/png;base64,'), `and its src survives intact (${kb} KB)`);
+  assert.ok(out.includes('<p>after</p>'), `and the markup after it is unaffected (${kb} KB)`);
+}
+// …while the bound still does its job: an unparseable run is dropped, not passed through.
+const oversizeRun = 'a'.repeat(1_100_000);
+assert.equal(
+  /<(?:script|iframe|style|plaintext)\b/i.test(sanitizeHtml(`<p>x</p><script ${oversizeRun}>alert(1)</script>`, BASE)),
+  false,
+  'a run past the scan bound is still dropped rather than emitted raw'
+);
+
 /* ------------------------------------------------------------------ sanitizer: linear scans */
 
 /** Assert a pass is roughly linear by doubling the input and comparing the cost. */
@@ -338,7 +360,7 @@ assert.equal(
 );
 
 console.log('CORE REGRESSIONS PASSED: quoted values are data (10 corruption cases + 2 handler cases + sloppy spacing), '
-  + 'bounded scans fail closed (6 over-long runs + the scan-window tail), raw-text closed/unclosed split, '
+  + 'bounded scans fail closed (6 over-long runs + the scan-window tail) while a multi-KB inline data-URI image still renders, raw-text closed/unclosed split, '
   + 'linear comment and CDATA scans in all four passes, CDATA cannot hijack titles/links in RSS or Atom, '
   + 'Atom rel token matching, Atom content-type defaults, item ids stable across a channel-link move, '
   + 'truncated JSON Feed localised, prefixed Atom/RSS roots, item-cap ceiling, named entities, '
