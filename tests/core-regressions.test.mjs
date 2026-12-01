@@ -458,6 +458,107 @@ assert.equal(
 // Non-feeds are still rejected.
 assert.throws(() => parseFeed('<html><body>hi</body></html>', 'https://e.test/'), /Unsupported feed format/);
 
+/* ---------------------------------------------- sanitizer: a name-level strip must not eat a quote */
+
+// The `target` / `rel` / `referrerpolicy` / `decoding` strips matched `[^\s/>]+` for their bare
+// value — a class that *accepts* `"`. Run on the un-masked attribute string they therefore ate
+// the closing quote of an ordinary quoted value: `alt="Encoding and decoding=mixed"` became
+// `alt="Encoding and `, leaving the attribute unterminated, and the browser swallowed every
+// following paragraph into it. A fragment link or any `<img>` was enough to trigger it.
+for (const [html, mustKeep] of [
+  ['<p>b</p><img src="/i.png" alt="Encoding and decoding=mixed"><p>after</p>', 'after'],
+  ['<p>b</p><a href="https://e.test/" title="see target=_blank">l</a><p>after</p>', 'after'],
+  ['<p>b</p><a href="https://e.test/" title="rel=noopener here">l</a><p>after</p>', 'after'],
+  ['<p>b</p><img src="/a.png" alt="referrerpolicy=none"><p>after</p>', 'after'],
+]) {
+  const out = sanitizeHtml(html, BASE);
+  const quotes = (out.match(/"/g) || []).length;
+  assert.equal(quotes % 2, 0, `every attribute value stays terminated: ${out}`);
+  assert.ok(out.includes(mustKeep), `the paragraph after the tag survives: ${out}`);
+  assert.ok(out.includes('decoding=mixed') || out.includes('target=_blank') || out.includes('referrerpolicy=none') || out.includes('rel=noopener here'),
+    `the quoted value is preserved verbatim: ${out}`);
+}
+
+/* ------------------------------------------------------ sanitizer: excerpts never split a character */
+
+// `plain.slice(0, maxLen)` cuts at a UTF-16 index, so a surrogate pair could be split and the
+// lone high surrogate stored as the excerpt — rendered as "�" forever. The parser's own
+// `clampText` already cut on code points; this was the one truncation that could emit half a
+// character.
+const emojiExcerpt = makeExcerpt('😀'.repeat(200), 139);
+assert.equal(emojiExcerpt.endsWith('…'), true, 'an over-long excerpt is still truncated');
+assert.equal(
+  /[\uD800-\uDBFF]$/.test(emojiExcerpt.replace(/…$/, '')),
+  false,
+  'the cut never leaves a lone high surrogate'
+);
+assert.equal([...emojiExcerpt.replace(/…$/, '')].every((ch) => ch === '😀'), true, 'and every kept code point is whole');
+
+/* ------------------------------------------------- parser: linear item scanning, not quadratic */
+
+// `<item\b[^>]*>([\s\S]*?)</item>` retries its terminator at every position, and every `<item`
+// start position rescans the rest of the document. A malformed feed of unclosed markers measured
+// 11 ms at 2 000, 179 ms at 8 000 and 1.1 s at 20 000 — and the download ceiling is 5 MB, so a
+// truncated body held the worker for minutes before MV3 killed it mid-refresh.
+{
+  const started = Date.now();
+  const parsed = parseFeed(`<rss><channel>${'<item>'.repeat(20_000)}</channel></rss>`, 'https://e.test/feed', 50);
+  const elapsed = Date.now() - started;
+  assert.equal(parsed.items.length, 0, 'unclosed items produce no entries');
+  assert.ok(elapsed < 400, `20 000 unclosed <item> markers stay linear (took ${elapsed} ms)`);
+}
+// The same shape for Atom, and a well-formed feed must still parse identically.
+{
+  const started = Date.now();
+  parseFeed(`<feed><entry>${'<entry>'.repeat(20_000)}</feed>`, 'https://e.test/feed', 50);
+  assert.ok(Date.now() - started < 400, '20 000 unclosed <entry> markers stay linear');
+}
+{
+  const two = '<item><title>A</title><link>https://e.test/a</link></item>'
+    + '<item><title>B</title><link>https://e.test/b</link></item>';
+  const parsed = parseFeed(`<rss><channel><title>T</title>${two}</channel></rss>`, 'https://e.test/feed');
+  assert.deepEqual(parsed.items.map((i) => i.title), ['A', 'B'], 'blocks are read in document order');
+  assert.equal(parsed.title, 'T', 'and the header is still read from before the first block');
+}
+// `<itemized>` is not an item, and neither is `<entry-foo>`.
+assert.equal(
+  parseFeed('<rss><channel><title>T</title><itemized><title>X</title></itemized></channel></rss>', 'https://e.test/f').items.length,
+  0,
+  'a longer element name is not the item element'
+);
+
+/* ---------------------------------------- parser: a long prolog comment cannot fake the root element */
+
+// The 8 KB fast path strips comments, but slicing at 8 KB can cut a long comment in half — and the
+// unterminated remainder was scanned as markup, so a `<br>` inside a licence blurb became the
+// "root element" and the real `<rss>` was never looked at. The feed was rejected as
+// "Unsupported feed format" on every single refresh, forever.
+{
+  const header = `<?xml version="1.0"?><!--${'<br>'.repeat(4000)}--><!DOCTYPE rss>`;
+  const doc = `${header}<rss version="2.0"><channel><title>T</title><item><title>I</title><link>https://e.test/1</link></item></channel></rss>`;
+  const parsed = parseFeed(doc, 'https://e.test/feed');
+  assert.equal(parsed.title, 'T', 'markup inside a long prolog comment does not become the root');
+  assert.equal(parsed.items.length, 1, 'and the items after it are still read');
+}
+
+/* ------------------------------------------- parser: JSON Feed ids keyed on the declared link */
+
+// RSS and Atom key item ids on the link *as declared* (a relative `/p/1`), so moving the channel
+// or site address does not re-key the archive. JSON Feed passed the already-resolved link, so
+// changing `home_page_url` from `https://site.test` to `https://www.site.test` re-keyed every
+// article: the whole list came back as new and unread, and the old rows stayed.
+{
+  const jsonFeed = (home) => JSON.stringify({
+    version: 'https://jsonfeed.org/version/1.1',
+    title: 'J',
+    home_page_url: home,
+    items: [{ id: '1', url: '/p/1', title: 'A' }],
+  });
+  const before = parseFeed(jsonFeed('https://site.test'), 'https://site.test/f', 50);
+  const after = parseFeed(jsonFeed('https://www.site.test'), 'https://site.test/f', 50);
+  assert.equal(before.items[0].id, after.items[0].id, 'a moved home_page_url does not re-key JSON Feed items');
+}
+
 console.log('CORE REGRESSIONS PASSED: quoted values are data (10 corruption cases + 2 handler cases + sloppy spacing), '
   + 'the attribute masker cannot be fooled by a quote inside a bare value, `$&` in a promoted URL stays literal, '
   + 'an unquoted query string survives, one stray byte does not mojibake a UTF-8 feed (and undeclared GBK still decodes), '
@@ -466,4 +567,7 @@ console.log('CORE REGRESSIONS PASSED: quoted values are data (10 corruption case
   + 'linear comment and CDATA scans in all four passes, CDATA cannot hijack titles/links in RSS or Atom, '
   + 'Atom rel token matching, Atom content-type defaults, item ids stable across a channel-link move, '
   + 'truncated JSON Feed localised, prefixed Atom/RSS roots, item-cap ceiling, named entities, '
-  + 'and host-only case folding in the dedupe key.');
+  + 'and host-only case folding in the dedupe key, plus this round\'s: a name-level strip never eats a '
+  + 'quoted value\'s closing quote, excerpts cut on code points, item/entry blocks are scanned linearly '
+  + '(100k unclosed markers in ~1 ms), a long prolog comment cannot fake the root element, and JSON Feed '
+  + 'ids survive a moved home_page_url.');

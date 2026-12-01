@@ -56,7 +56,9 @@ export function parseOpml(xmlText, defaultFolder = '') {
   // that follows it. `<` is excluded from the unquoted run because a tag body never contains
   // one: without that, a malformed file full of unclosed `<outline ` elements rescanned the
   // whole remainder per occurrence (4.2 s for 20k of them) — a hang on an import.
-  const tokenRe = /<(\/?)outline\b((?:[^>"'<]|"[^"]*"|'[^']*')*)>/gi;
+  // `(?=[\s/>])`, not `\b`: `-` counts as a word boundary, so `<outline-foo>` was read as
+// an outline and its attributes imported as a subscription.
+  const tokenRe = /<(\/?)outline(?=[\s/>])((?:[^>"'<]|"[^"]*"|'[^']*')*)>/gi;
   const folderStack = [];
   let m;
   while ((m = tokenRe.exec(cleaned)) !== null) {

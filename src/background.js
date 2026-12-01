@@ -54,7 +54,12 @@ import {
 } from './lib/storage.js';
 
 const ALARM_NAME = 'lumina_rss_refresh';
-const FETCH_TIMEOUT_MS = 15_000;
+// Headers must arrive quickly; the *body* may legitimately be 5 MB (`MAX_FEED_BYTES`) and takes
+// far longer than 15 s on a slow link. One flat 15 s ceiling aborted those downloads mid-read,
+// which surfaced as "Timeout", pushed `failCount` up and — after five cycles — put a perfectly
+// healthy feed into a 90-minute cool-down.
+const FETCH_CONNECT_TIMEOUT_MS = 15_000;
+const FETCH_BODY_TIMEOUT_MS = 90_000;
 const MAX_CONCURRENCY = 4;
 const MAX_DISCOVER_CANDIDATES = 3;
 // Stop starting new requests after this long so a huge subscription list can still
@@ -106,8 +111,6 @@ async function applyClickAction(clickAction) {
   }
 }
 
-let appliedAlarmMinutes = null;
-
 async function configureAlarm(intervalMinutes) {
   const mins = Number(intervalMinutes);
   // Same range `sanitizeSettings` enforces: a period the alarm could never reach is treated as
@@ -116,33 +119,34 @@ async function configureAlarm(intervalMinutes) {
     && mins >= REFRESH_INTERVAL_LIMITS.min
     && mins <= REFRESH_INTERVAL_LIMITS.max;
   const desired = valid ? Math.round(mins) : 0;
-  // The cached value is only a hint, never a reason to skip the existence check.
+  // The stored alarm is the source of truth, never a module-level cache.
   //
-  // Returning early on `desired === appliedAlarmMinutes` meant that once the cache matched, a
-  // *missing* alarm was never restored: clearing it externally (or losing it with the worker's
-  // module state surviving) left the setting reading "on" with nothing scheduled, and only
-  // changing the interval to a different number brought it back. `alarms.get` is cheap.
+  // A `desired === appliedAlarmMinutes` early return meant that once the cache matched, a
+  // *missing* alarm was never restored: clearing it externally (or losing it while the worker's
+  // module state survived) left the setting reading "on" with nothing scheduled, and only
+  // changing the interval to a different number brought it back. `alarms.get` is cheap, and the
+  // cache itself is gone so the shortcut cannot be reintroduced by accident.
   const existing = await extApi.alarms.get?.(ALARM_NAME);
   if (!valid) {
     if (existing) await extApi.alarms.clear(ALARM_NAME);
-    appliedAlarmMinutes = 0;
     return;
   }
   // Compare against the rounded value that is actually created: a stored `7.5` minute
   // interval used to never match the 8 minute alarm, so every worker boot cleared and
   // re-created it (and reset the countdown with it).
-  if (existing && existing.periodInMinutes === desired) {
-    appliedAlarmMinutes = desired;
-    return;
-  }
+  if (existing && existing.periodInMinutes === desired) return;
   await extApi.alarms.clear(ALARM_NAME);
   await extApi.alarms.create(ALARM_NAME, { periodInMinutes: desired });
-  appliedAlarmMinutes = desired;
 }
 
 async function fetchFeedRaw(url, { etag, lastModified } = {}) {
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), FETCH_TIMEOUT_MS);
+  // Re-armed once the headers are in: see FETCH_BODY_TIMEOUT_MS.
+  let timer = setTimeout(() => controller.abort(), FETCH_CONNECT_TIMEOUT_MS);
+  const rearm = (ms) => {
+    clearTimeout(timer);
+    timer = setTimeout(() => controller.abort(), ms);
+  };
   try {
     const headers = {
       Accept: 'application/rss+xml, application/atom+xml, application/feed+json, application/xml, text/xml;q=0.9, text/html;q=0.5, */*;q=0.4',
@@ -156,6 +160,8 @@ async function fetchFeedRaw(url, { etag, lastModified } = {}) {
       credentials: 'omit',
       redirect: 'follow',
     });
+    // Headers are in: the clock restarts for the body.
+    rearm(FETCH_BODY_TIMEOUT_MS);
     if (res.status === 304) {
       return {
         notModified: true,
@@ -206,6 +212,18 @@ function limitError(feeds) {
   const dead = (Array.isArray(feeds) ? feeds : [])
     .filter((feed) => (Number(feed.failCount) || 0) >= FAIL_COOLDOWN_THRESHOLD).length;
   return dead > 0 ? `FEED_LIMIT:${dead}` : 'FEED_LIMIT';
+}
+
+/**
+ * `value.trim()` when `value` really is a string, `''` otherwise.
+ *
+ * A message payload is untrusted input: `{ title: 42 }` from a page, a script or a malformed
+ * OPML entry reached `.trim()` and threw `"(title || \"\").trim is not a function"` — an English
+ * engine error shown verbatim to the user. On the import path one bad row aborted the whole
+ * file, losing every other subscription in it.
+ */
+function textOrEmpty(value) {
+  return typeof value === 'string' ? value.trim() : '';
 }
 
 function isSameFeedUrl(feed, url) {
@@ -381,11 +399,18 @@ async function addFeedOnce({ url, title, folder }) {
       url: canonicalUrl,
       // Item ids are salted with this and never rewritten, so a later redirect cannot
       // re-key (and duplicate) the whole back catalogue.
-      idBase: canonicalUrl,
-      title: (title || '').trim() || parsed.title || cleanUrl,
-      customTitle: Boolean((title || '').trim()),
+      //
+      // It is the address the user *asked for*, not the post-redirect one. `url` follows the
+      // redirect so later fetches go straight to the real location; `idBase` is an identity, and
+      // storing the redirect target here meant the popup's "已订阅" comparison (which looks at
+      // `url` and `idBase` only) could not see the address the page actually advertises — the
+      // row offered 订阅 again, re-downloaded the feed and then answered "该订阅源已在列表中".
+      // The OPML importer has always stored the requested address for the same reason.
+      idBase: cleanUrl,
+      title: textOrEmpty(title) || parsed.title || cleanUrl,
+      customTitle: Boolean(textOrEmpty(title)),
       siteUrl: parsed.siteUrl || '',
-      folder: (folder || '').trim(),
+      folder: textOrEmpty(folder),
       icon: getFaviconUrl(parsed.siteUrl, canonicalUrl, parsed.icon),
       etag: res.etag || '',
       lastModified: res.lastModified || '',
@@ -842,7 +867,11 @@ function mergeFeedResults(fetchResults, { final = true } = {}) {
       );
       // `saveFeedsAndArticles` returns what it actually persisted, which is fewer rows than it
       // was handed whenever a quota-recovery stage had to drop some.
-      const savedIds = Array.isArray(saved) ? new Set(saved.map((a) => a.id)) : null;
+      // Only worth building the id set when a recovery stage actually dropped rows: on the
+      // normal path `saved` is the same array that was handed in.
+      const savedIds = saved.length < finalArticles.length
+        ? new Set(saved.map((a) => a.id))
+        : null;
       for (const art of newArticlesKept) {
         if (savedIds && !savedIds.has(art.id)) continue;
         newCount += 1;
@@ -851,16 +880,11 @@ function mergeFeedResults(fetchResults, { final = true } = {}) {
       maintained = final;
     } else if (feedsMutated) {
       await saveFeedsOnly(finalFeeds);
-      for (const art of newArticlesKept) {
-        newCount += 1;
-        if (!art.read && !isArticleHidden(art, compiledRules)) visibleNewCount += 1;
-      }
-    } else {
-      // Nothing was written, so nothing it collected can have been persisted either.
-      for (const art of newArticlesKept) {
-        newCount += 1;
-        if (!art.read && !isArticleHidden(art, compiledRules)) visibleNewCount += 1;
-      }
+      // `newArticlesKept` is filled from `newIds`, and every `newIds` insert also sets
+      // `articlesMutated` — so by the time control reaches here the array is always empty. The
+      // two loops that used to sit in this branch and in the `else` below could never run; they
+      // were removed rather than left as a false impression that some articles are counted
+      // without being stored.
     }
 
     return { totalNew: newCount, visibleNewCount, maintained };
@@ -957,10 +981,10 @@ async function refreshFeedsJob(targetFeedId = null, isBackground = false, option
       // write a body that this sweep then deleted as an orphan, and painted a badge from rows
       // the store no longer had.
       const maintained = await maintainStorage();
-      // Reuse the rows `maintainStorage` already read: passing them avoids a second full
-      // deserialise + re-hydrate of the store just to recount the badge (measured 2 extra
-      // reads and ~3 MB of parsing on an idle 4 800-article refresh).
-      await updateUnreadBadge(maintained.articles || undefined);
+      // Reuse *both* values `maintainStorage` already read. Passing only the rows still cost a
+      // full `getStorageState()` inside `updateUnreadBadge` (it re-reads everything when either
+      // argument is missing), which measured as 2 extra whole-store reads per idle refresh.
+      await updateUnreadBadge(maintained.articles || undefined, maintained.filterRules || undefined);
     } catch (_) {
       // Housekeeping is best-effort; the next run tries again.
     }
@@ -1022,6 +1046,11 @@ function refreshFeeds(targetFeedId = null, isBackground = false, options = {}) {
   if (targetFeedId && !force) {
     const running = activeFeedRefreshes.get(targetFeedId);
     if (running) return running;
+    // A whole-list run already covers this feed, so starting a second job would download the
+    // same URL twice and have the two merges race for the same rows (the loser reports
+    // `newCount: 0` and rewrites the entire store for one feed). Ride along instead — the
+    // caller still gets an answer once that run finishes.
+    if (activeFullRefresh) return activeFullRefresh;
   } else if (!targetFeedId && activeFullRefresh) {
     if (!isBackground) return activeFullRefresh;
     // A scheduled run that lands on an in-flight manual run still owes its notification;
@@ -1061,6 +1090,10 @@ async function importFeedList(entries) {
     }
     let count = 0;
     let limitSkipped = 0;
+    // Entries that were valid but already subscribed. Counted separately so the UI can tell
+    // "this file had nothing in it" apart from "you already have all of these" — the reply used
+    // to be `added: 0` for both, and re-importing your own OPML was reported as an empty file.
+    let skippedDuplicates = 0;
     // Ids of the subscriptions this import created, so they can be fetched individually.
     const addedFeedIds = [];
 
@@ -1074,7 +1107,11 @@ async function importFeedList(entries) {
       // One key per address: `/rss` and `/rss/` are the same subscription here as they already
       // are in the OPML parser, so a file that lists both imports once.
       const dedupeKey = feedDedupeKey(cleanUrl);
-      if (!dedupeKey || existingUrls.has(dedupeKey)) continue;
+      if (!dedupeKey) continue;
+      if (existingUrls.has(dedupeKey)) {
+        skippedDuplicates += 1;
+        continue;
+      }
       // A 5 MB OPML can hold tens of thousands of outlines; stop at the cap and report it.
       if (state.feeds.length >= MAX_FEEDS) {
         limitSkipped += 1;
@@ -1089,10 +1126,10 @@ async function importFeedList(entries) {
         url: cleanUrl,
         // Salt for item ids; pinned now so a later redirect cannot re-key the articles.
         idBase: cleanUrl,
-        title: (entry.title || cleanUrl).trim(),
-        customTitle: Boolean(entry.title),
+        title: textOrEmpty(entry.title) || cleanUrl,
+        customTitle: Boolean(textOrEmpty(entry.title)),
         siteUrl: entry.siteUrl || '',
-        folder: (entry.folder || '').trim(),
+        folder: textOrEmpty(entry.folder),
         icon: getFaviconUrl(entry.siteUrl, cleanUrl, ''),
         etag: '',
         lastModified: '',
@@ -1106,7 +1143,7 @@ async function importFeedList(entries) {
     if (count > 0) {
       await saveFeedsOnly(state.feeds);
     }
-    return { added: count, limitSkipped, addedFeedIds };
+    return { added: count, limitSkipped, skippedDuplicates, addedFeedIds };
   });
 
   // Refresh the *imported* feeds, not the whole list.
@@ -1123,7 +1160,14 @@ async function importFeedList(entries) {
   if (addedIds.length > 0) {
     refreshFeeds(null, false, { onlyFeedIds: addedIds }).catch(() => {});
   }
-  return { added: result.added, limitSkipped: result.limitSkipped, max: MAX_FEEDS };
+  return {
+    added: result.added,
+    limitSkipped: result.limitSkipped,
+    // Passed through so the UI can tell "the file was empty" from "you already have all of
+    // these": both used to arrive as `added: 0` and were reported as an empty file.
+    skippedDuplicates: result.skippedDuplicates,
+    max: MAX_FEEDS,
+  };
 }
 
 /** Drop articles older than `days`; shared by the settings switch and the boot sweep. */
@@ -1164,7 +1208,11 @@ function setArticleFlags({ articleId, read, starred, filterExempt }) {
   return enqueueStateMutation(async () => {
     const { articles, filterRules } = await getArticlesOnly();
     const art = articles.find((a) => a.id === articleId);
-    if (!art) return { changed: false };
+    // `found` is what lets a caller tell the two `changed: false` cases apart. The store
+    // already holding the requested value is a *successful* no-op (another tab, or a refresh,
+    // got there first); the article being gone is not. Reporting both as one flag made the
+    // reader roll its star back and toast an error for a write that had in fact taken effect.
+    if (!art) return { changed: false, found: false };
     let changed = false;
     if (typeof read === 'boolean' && art.read !== read) {
       art.read = read;
@@ -1185,7 +1233,7 @@ function setArticleFlags({ articleId, read, starred, filterExempt }) {
     if (changed) {
       await saveArticleFlags(articles, filterRules);
     }
-    return { changed };
+    return { changed, found: true };
   });
 }
 
@@ -1200,8 +1248,13 @@ function markArticlesRead(articleIds, read = true) {
     const wantRead = read !== false;
     const { articles, filterRules } = await getArticlesOnly();
     let changed = 0;
+    // How many of the requested ids are actually in the store: `changed: 0` alone cannot tell
+    // "already read" (fine) from "those articles are gone" (worth reporting).
+    let found = 0;
     for (const a of articles) {
-      if (idSet.has(a.id) && a.read !== wantRead) {
+      if (!idSet.has(a.id)) continue;
+      found += 1;
+      if (a.read !== wantRead) {
         a.read = wantRead;
         changed += 1;
       }
@@ -1209,7 +1262,7 @@ function markArticlesRead(articleIds, read = true) {
     if (changed > 0) {
       await saveArticleFlags(articles, filterRules);
     }
-    return { changed };
+    return { changed, found };
   });
 }
 
@@ -1245,6 +1298,12 @@ function updateFeedMeta({ feedId, title, folder }) {
 function deleteFeed(feedId) {
   return enqueueStateMutation(async () => {
     const state = await getStorageState();
+    // A stale row (double-click on the same 删除, a UI that had not reloaded yet) used to fall
+    // through to the unconditional save at the bottom: that serialises the whole article array,
+    // rebuilds the flags table and runs the orphan sweep plus the badge pass to delete nothing.
+    if (!state.feeds.some((feed) => feed.id === feedId)) {
+      return { deleted: false, removedArticles: 0 };
+    }
     const nextFeeds = state.feeds.filter((f) => f.id !== feedId);
     const nextArticles = state.articles.filter((a) => a.feedId !== feedId || isPinnedArticle(a));
     // A user rule scoped to the feed has nothing left to scope to.
@@ -1386,20 +1445,24 @@ async function initBackground() {
     ]);
     await configureAlarm(settings.refreshInterval);
     await applyClickAction(settings.clickAction);
-    // Body sweep and badge run in the mutation queue against a fresh read: a startup alarm
-    // refresh can be merging into the store at the same time, and a snapshot taken before it
-    // would sweep bodies the merge just wrote and paint a pre-refresh count.
+    // Body sweep and badge run in the *storage* queue against a fresh read.
+    //
+    // `trimBodyStorage` writes the article array itself, so it has to hold the same lock every
+    // other writer holds — running it from the mutation queue alone let a queued
+    // `saveFeedsAndArticles` interleave and have its rows (or a just-written `bodyKey`)
+    // clobbered by this pass's older snapshot. `maintainStorage()` re-reads the list *inside*
+    // the queued job and hands both the rows and the rules back, so the badge needs no further
+    // read either.
+    const maintained = await maintainStorage();
     await enqueueStateMutation(async () => {
-      // Read the articles back *through* the flags table: stored rows no longer carry
-      // `read`/`starred`, so the raw rows would mark every article unread (a badge showing
-      // the total count) and leave nothing evictable for the body sweep.
-      const { articles } = await getArticlesOnly();
-      // Sweep oversized body caches left behind by earlier versions or long-lived installs.
-      await trimBodyStorage(articles);
       // `settings` is handed over explicitly: the repair above may have validated the stored
       // object without writing it, and a badge computed from defaults would count articles
       // the user's built-in pack hides.
-      await updateUnreadBadge(articles, filterRules, settings);
+      await updateUnreadBadge(
+        maintained.articles || undefined,
+        maintained.filterRules || filterRules,
+        settings
+      );
     });
     if (settings.autoPruneDays > 0) {
       await pruneArticlesNow(settings.autoPruneDays).catch(() => {});

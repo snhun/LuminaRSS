@@ -295,7 +295,13 @@ export function validateHtmlAssets(dir) {
     const ref = (rawRef || '').trim();
     if (!ref || ref.startsWith('#')) return;
     const target = resolveLocalRef(dir, baseDir, ref);
-    if (!target || fs.existsSync(target)) return;
+    if (!target) return;
+    // A reference that resolves *outside* the package is just as broken as a missing one: the
+    // file exists on the build machine, so `existsSync` alone accepted `../../lib/x.js` — which
+    // the browser can never load from inside the extension.
+    const inside = path.relative(dir, target);
+    const escapes = !inside || inside.startsWith('..') || path.isAbsolute(inside);
+    if (!escapes && fs.existsSync(target)) return;
     const problem = `${relFile} -> ${ref}`;
     if (reported.has(problem)) return;
     reported.add(problem);
@@ -340,7 +346,12 @@ export function validateModuleImports(dir) {
     const code = fs.readFileSync(full, 'utf8');
     for (const pattern of MODULE_IMPORT_PATTERNS) {
       for (const match of code.matchAll(pattern)) {
-        if (!fs.existsSync(path.resolve(path.dirname(full), match[1]))) problems.add(`${rel} -> ${match[1]}`);
+        const target = path.resolve(path.dirname(full), match[1]);
+        const inside = path.relative(dir, target);
+        // An import that resolves outside the package is unreachable in the browser even when
+        // the file happens to exist on the build machine.
+        const escapes = !inside || inside.startsWith('..') || path.isAbsolute(inside);
+        if (escapes || !fs.existsSync(target)) problems.add(`${rel} -> ${match[1]}`);
       }
     }
   }

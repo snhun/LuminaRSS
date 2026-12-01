@@ -139,18 +139,47 @@ function hasUnsafeQuantifiers(body) {
   }
 
   // Shape 3: three or more unbounded quantifiers in a row with nothing required between them.
+  //
+  // The gap is measured with `requiredCharsBetween`, not by its raw length. Group syntax is
+  // *not* text: `(?:)` and `(?i)` are zero-width, so `a+(?:)a+(?:)a+b` has no required character
+  // between the three quantifiers — but a raw length count read `(?:)` as three of them and let
+  // the pattern compile as a regex. Measured on a 200-character title that pattern took 586 ms,
+  // and the four-group spelling took 23 s: the guard's own worst case, reachable from one stored
+  // rule, which is exactly what this function exists to prevent.
   const singles = sites.filter((site) => site.kind === 'single');
   let run = 1;
   for (let i = 1; i < singles.length; i += 1) {
-    const required = body
-      .slice(singles[i - 1].quantEnd, singles[i].atomStart)
-      .replace(/\?/g, '')
-      .length;
+    const required = requiredCharsBetween(
+      body.slice(singles[i - 1].quantEnd, singles[i].atomStart)
+    );
     run = required === 0 ? run + 1 : 1;
     if (run >= UNSAFE_FLAT_RUN) return true;
   }
 
   return false;
+}
+
+// Group syntax that consumes nothing: `(?:)`, `()` and the `(?i:` prefix of an inline-flag
+// group. Stripped before anything else, so a parenthesised group cannot look like required text.
+const ZERO_WIDTH_GROUP = /\(\?[^()]*[):]|\(\)/g;
+// Every character that is regex structure rather than text: group and class punctuation,
+// quantifiers, the lazy modifier, alternation, anchors, escapes' backslash, and whitespace.
+// Whatever survives is a literal the pattern requires the input to contain.
+const STRUCTURAL_CHAR = /[()[\]{}?:|^$*+\\\s]/g;
+
+/**
+ * How many characters the gap between two quantifiers *requires* the input to contain.
+ *
+ * Only consuming literals count. `(?:)` and `(?i:` are group syntax (zero width), `?` is a
+ * modifier, and whitespace / `|` / `^` / `$` never force a character to be matched. Escape
+ * sequences (`\d`, `\.`) and character classes (`[ab]`) are one required character each, which
+ * is why only the punctuation is stripped and their contents are kept.
+ *
+ * Measuring raw length instead let `a+(?:)a+(?:)a+b` compile as a regex — `(?:)` contributed
+ * three "required" characters — and that pattern takes 586 ms on a 200-character title.
+ */
+function requiredCharsBetween(gap) {
+  return gap.replace(ZERO_WIDTH_GROUP, '').replace(STRUCTURAL_CHAR, '').length;
 }
 
 // --- built-in pack vocabulary ----------------------------------------------
@@ -245,6 +274,8 @@ const lowerFieldCache = new WeakMap();
 // still letting the sidebar, the article list and incremental count updates share one
 // evaluation per article instead of three.
 const hiddenCache = new WeakMap();
+/** Rule-sets whose verdict is remembered per article: the main set plus the panel's probes. */
+const HIDDEN_CACHE_PER_ARTICLE = 4;
 /**
  * Detection only — deliberately NON-global, so `.test()` is a pure predicate.
  *
@@ -508,7 +539,9 @@ export function countBuiltinRuleMatches(articles, settings, sampleLimit = 3) {
     counts.set(rule.id, entry);
     if (!masterOn) continue;
 
-    const compiled = compileFilterRules([{ ...rule, enabled: true }]);
+    // Uncached on purpose: one throwaway set per built-in rule would otherwise push the reader's
+    // own set (and every verdict cached against it) out of the shared LRU.
+    const compiled = compileFilterRules([{ ...rule, enabled: true }], null, { cache: false });
     const actionRules = compiled.byAction[rule.action] || [];
     for (const article of list) {
       if (!article) continue;
@@ -644,10 +677,10 @@ function compilePattern(pattern) {
  * identity on each reload and threw away one cached verdict per stored article (three
  * passes over a 20k-article library per read toggle instead of one).
  */
-export function compileFilterRules(rules, settings = null) {
+export function compileFilterRules(rules, settings = null, { cache = true } = {}) {
   const source = settings ? resolveFilterRules(rules, settings) : rules;
   const key = compileKey(source);
-  const cached = compileCache.get(key);
+  const cached = cache ? compileCache.get(key) : null;
   if (cached) {
     // Re-insert to keep the most recently requested set at the back of the queue.
     compileCache.delete(key);
@@ -707,10 +740,12 @@ export function compileFilterRules(rules, settings = null) {
     hasIngestionRules: byAction.markRead.length > 0 || byAction.star.length > 0,
   };
 
-  if (compileCache.size >= COMPILE_CACHE_LIMIT) {
-    compileCache.delete(compileCache.keys().next().value);
+  if (cache) {
+    if (compileCache.size >= COMPILE_CACHE_LIMIT) {
+      compileCache.delete(compileCache.keys().next().value);
+    }
+    compileCache.set(key, result);
   }
-  compileCache.set(key, result);
   return result;
 }
 
@@ -758,8 +793,19 @@ export function isArticleHidden(article, compiledRules) {
   // "Keep this one" wins over every rule, including the built-in pack.
   if (article && article.filterExempt) return false;
   if (!compiledRules || !compiledRules.hasHide) return false;
-  const cached = hiddenCache.get(article);
-  if (cached && cached.rules === compiledRules) return cached.hidden;
+  // Keyed by rule-set identity, with room for more than one set.
+  //
+  // The rule panel compiles one set per built-in rule to count its hits, and those went through
+  // the same 8-entry LRU the reader's main set lives in. Once the main set was evicted, the next
+  // compile produced a *new* object identity, so every cached verdict missed at once — a full
+  // re-scan of the whole library on the next render. A small per-article map keeps the main set
+  // warm through a panel refresh, and an alternating pair cannot thrash a single slot.
+  let cached = hiddenCache.get(article);
+  if (!cached) {
+    cached = new Map();
+    hiddenCache.set(article, cached);
+  }
+  if (cached.has(compiledRules)) return cached.get(compiledRules);
   let hidden = false;
   for (const rule of compiledRules.byAction.hide) {
     if (matchesRule(rule, article)) {
@@ -767,7 +813,11 @@ export function isArticleHidden(article, compiledRules) {
       break;
     }
   }
-  hiddenCache.set(article, { rules: compiledRules, hidden });
+  // Bounded: the oldest entry goes once a third rule-set has been seen for this article.
+  if (cached.size >= HIDDEN_CACHE_PER_ARTICLE) {
+    cached.delete(cached.keys().next().value);
+  }
+  cached.set(compiledRules, hidden);
   return hidden;
 }
 

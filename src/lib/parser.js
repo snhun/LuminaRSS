@@ -65,8 +65,14 @@ const TAG_REGEX_CACHE = new Map();
 // Entity names may carry digits (`&frac12;`, `&sup2;`), so the name branch is `[a-zA-Z][a-zA-Z0-9]*`
 // rather than letters only — the old class silently left those spellings on screen.
 const ENTITY_RE = /&(#x[0-9a-fA-F]+|#\d+|[a-zA-Z][a-zA-Z0-9]*);/g;
-const ATTR_RE = /([a-zA-Z0-9_:-]+)\s*=\s*(?:"([^"]*)"|'([^']*)')/g;
-const CDATA_SPLIT_RE = /(<!\[CDATA\[[\s\S]*?\]\]>)/g;
+// The name is a bounded run: an unbounded `+` before a mandatory `=` backtracks over the whole
+// run at every start position, which made `parseAttributes` quadratic (40 000 bare characters
+// cost 608 ms) — and the OPML parser feeds it raw `outline` attribute strings.
+//
+// Unquoted values are accepted too. A well-formed OPML always quotes them, but requiring quotes
+// meant a readable file (`<outline text=Tech xmlUrl=http://a.test/f>`) imported as an empty list
+// with no error at all.
+const ATTR_RE = /([a-zA-Z0-9_:-]{1,64})[ \t\n\r\f]{0,16}=[ \t\n\r\f]{0,16}(?:"([^"]*)"|'([^']*)'|([^\s>"'=]+))/g;
 /**
  * MIME types that identify a feed.
  *
@@ -164,22 +170,18 @@ function escapePlainText(str) {
     .replace(/>/g, '&gt;');
 }
 
+/**
+ * Entity-decode the text of an already-extracted tag.
+ *
+ * There is deliberately no CDATA handling here. Both callers read tags from `maskCdata()`
+ * output, where every `<![CDATA[` has already been replaced by a placeholder — so the old
+ * `includes('<![CDATA[')` branch was unreachable, and it also hid a latent quadratic
+ * (`split` with a lazy-star pattern rescans on every unterminated marker) that a future caller
+ * could have re-exposed by passing raw markup.
+ */
 function stripCdata(raw) {
   if (!raw) return '';
-  const trimmed = raw.trim();
-  if (!trimmed.includes('<![CDATA[')) {
-    return decodeXmlEntities(trimmed);
-  }
-  return trimmed
-    .split(CDATA_SPLIT_RE)
-    .map((part) => {
-      if (part.startsWith('<![CDATA[') && part.endsWith(']]>')) {
-        return part.slice(9, -3);
-      }
-      return decodeXmlEntities(part);
-    })
-    .join('')
-    .trim();
+  return decodeXmlEntities(raw.trim());
 }
 
 /**
@@ -237,7 +239,8 @@ export function parseAttributes(attrStr) {
   ATTR_RE.lastIndex = 0;
   let m;
   while ((m = ATTR_RE.exec(attrStr)) !== null) {
-    attrs[m[1].toLowerCase()] = decodeXmlEntities(m[2] ?? m[3] ?? '');
+    // `m[4]` is the unquoted form (see ATTR_RE).
+    attrs[m[1].toLowerCase()] = decodeXmlEntities(m[2] ?? m[3] ?? m[4] ?? '');
   }
   return attrs;
 }
@@ -256,13 +259,59 @@ function getTagRegex(tagName) {
     // a document full of unclosed `<title ` elements made every occurrence rescan the whole
     // remainder (1.8 s for 20k of them) — a hang on a malformed feed, inside the parser.
     re = new RegExp(
-      `<${escaped}(?:\\s+((?:[^>"'<]|"[^"]*"|'[^']*')*?))?(?:\\/>|>([\\s\\S]*?)<\\/${escaped}\\s*>)`,
+      `<${escaped}(?:\\s+((?:[^>"'<]|"[^"]*"|'[^']*')*?))?(?:\\/>|>([\\s\\S]{0,1000000}?)<\\/${escaped}\\s*>)`,
       'gi'
     );
     TAG_REGEX_CACHE.set(tagName, re);
   }
   re.lastIndex = 0;
   return re;
+}
+
+/**
+ * Walk the item/entry blocks of a feed with `indexOf`, not a lazy-star regex.
+ *
+ * `<item\b[^>]*>([\s\S]*?)</item>` is quadratic on a malformed feed: the lazy body retries its
+ * terminator at every position, and every `<item` start position rescans the rest of the
+ * document. A document of unclosed `<item>` markers measured 11 ms at 2 000, 179 ms at 8 000 and
+ * 1.1 s at 20 000 — and `MAX_FEED_BYTES` is 5 MB, so a truncated download would hold the worker
+ * for minutes before MV3 killed it mid-refresh. `indexOf` from an advancing cursor is linear in
+ * every case and cannot be made to rescan.
+ *
+ * @param {string} xml document (already CDATA-masked)
+ * @param {string} name element name, `item` or `entry`
+ * @param {number} limit stop after this many blocks
+ * @param {(block: string) => void} onBlock receives each block body in document order
+ */
+function forEachBlock(xml, name, limit, onBlock) {
+  // Case-insensitive like the `gi` regexes this replaced: feed XML is normally lower-case, but
+  // the old patterns accepted `<ITEM>`, and a feed that spelled it that way would otherwise stop
+  // yielding items entirely.
+  const lower = xml.toLowerCase();
+  const openToken = `<${name}`;
+  const closeToken = `</${name}>`;
+  let count = 0;
+  let cursor = 0;
+  while (count < limit) {
+    const start = lower.indexOf(openToken, cursor);
+    if (start < 0) return;
+    // The name must end at a boundary: `<itemized>` is not an item.
+    const after = lower.charCodeAt(start + openToken.length);
+    const isBoundary = Number.isNaN(after) || after === 0x3e || after === 0x20
+      || after === 0x09 || after === 0x0a || after === 0x0d || after === 0x2f;
+    if (!isBoundary) {
+      cursor = start + openToken.length;
+      continue;
+    }
+    const bodyStart = lower.indexOf('>', start);
+    if (bodyStart < 0) return;
+    const end = lower.indexOf(closeToken, bodyStart + 1);
+    // No closing tag left: the rest of the document is not a usable block.
+    if (end < 0) return;
+    onBlock(xml.slice(bodyStart + 1, end));
+    count += 1;
+    cursor = end + closeToken.length;
+  }
 }
 
 function extractTags(xml, tagName) {
@@ -393,7 +442,10 @@ function makeFallbackKeyer() {
  * stored for the feeds that dominate in practice.
  */
 function buildItemId(idBase, guid, link, fallbackKey) {
-  const stable = asText(guid || link).trim();
+  // `guid || link` picked the guid whenever it was *truthy*, and a CDATA-wrapped whitespace guid
+  // (`<![CDATA[  ]]>`) is truthy but trims to nothing — so the usable link was thrown away and
+  // the title-based fallback key was used instead. Editing the title then re-added the article.
+  const stable = asText(guid).trim() || asText(link).trim();
   const key = stable || fallbackKey;
   let hash = 2166136261;
   const full = `${idBase}::${key}`;
@@ -527,7 +579,8 @@ function parseJsonFeed(text, feedUrl, maxItems, idBase) {
     description: asText(data.description).trim(),
     icon: resolveUrl(data.icon || data.favicon || '', siteUrl || feedUrl),
     items: items.slice(0, maxItems).map((item) => {
-      const link = resolveUrl(item.url || item.external_url || '', siteUrl || feedUrl);
+      const rawLink = item.url || item.external_url || '';
+      const link = resolveUrl(rawLink, siteUrl || feedUrl);
       const title = clampText(asText(item.title || link || 'Untitled').trim(), MAX_TITLE_CHARS);
       const summary = asText(item.summary).trim();
       const content = asText(item.content_html)
@@ -543,7 +596,10 @@ function parseJsonFeed(text, feedUrl, maxItems, idBase) {
         id: buildItemId(
           idBase || feedUrl,
           item.id,
-          link,
+          // Same rule as RSS/Atom: key on the link as declared, not as resolved, so moving
+          // `home_page_url` (http -> https, adding `www`) does not re-key every article and
+          // re-insert the whole list as new and unread.
+          idLinkFor(rawLink, link),
           fallbackKey(title, publishedAt, dateInfo.dated)
         ),
         title,
@@ -597,7 +653,12 @@ function formatAtomContent(tag, restore = (text) => text) {
  */
 function pickAlternateLink(links) {
   if (!Array.isArray(links) || links.length === 0) return null;
-  const NON_ARTICLE_RELS = new Set(['self', 'enclosure', 'replies', 'edit', 'edit-media', 'hub']);
+  // `via` / `related` / `alternate`-adjacent relations point at *other* pages (the source a post
+  // cites, a related article). Treating them as the article link made every item point at the
+  // feed's own site when those were the only links a feed carried.
+  const NON_ARTICLE_RELS = new Set([
+    'self', 'enclosure', 'replies', 'edit', 'edit-media', 'hub', 'via', 'related', 'prev', 'next',
+  ]);
   const relsOf = (link) => String(link?.attrs?.rel || '').toLowerCase().split(/\s+/).filter(Boolean);
   const isAlternate = (link) => {
     const rels = relsOf(link);
@@ -610,7 +671,7 @@ function pickAlternateLink(links) {
 
 function parseAtom(xml, feedUrl, maxItems, idBase) {
   const { masked, restore } = maskCdata(stripXmlComments(xml));
-  const firstEntryIdx = masked.search(/<entry\b/i);
+  const firstEntryIdx = masked.search(/<entry(?=[\s/>])/i);
   // Kept *masked* while tags are read: a `<link>`/`<title>` inside a CDATA subtitle is text,
   // and restoring the region first made it overwrite the feed's own fields (see `maskCdata`).
   const headerXml = firstEntryIdx >= 0 ? masked.slice(0, firstEntryIdx) : masked;
@@ -621,13 +682,10 @@ function parseAtom(xml, feedUrl, maxItems, idBase) {
   const siteUrl = resolveUrl(restore(altLink?.attrs?.href || ''), feedUrl);
   const icon = resolveUrl(restore(firstTagText(headerXml, ['icon', 'logo'])), siteUrl || feedUrl);
 
-  const entryRe = /<entry\b[^>]*>([\s\S]*?)<\/entry>/gi;
   const items = [];
   const fallbackKey = makeFallbackKeyer();
-  let m;
-  while (items.length < maxItems && (m = entryRe.exec(masked)) !== null) {
+  forEachBlock(masked, 'entry', maxItems, (block) => {
     // Same rule as the header: read tags from the masked block, restore only the values.
-    const block = m[1];
     const title = clampText(restore(firstTagText(block, ['title'])) || 'Untitled', MAX_TITLE_CHARS);
     const guid = restore(firstTagText(block, ['id']));
     const links = extractTags(block, 'link');
@@ -661,14 +719,14 @@ function parseAtom(xml, feedUrl, maxItems, idBase) {
       author,
       publishedAt,
     });
-  }
+  });
 
   return { title: feedTitle, siteUrl, description, icon, items };
 }
 
 function parseRss(xml, feedUrl, maxItems, idBase) {
   const { masked, restore } = maskCdata(stripXmlComments(xml));
-  const firstItemIdx = masked.search(/<item\b/i);
+  const firstItemIdx = masked.search(/<item(?=[\s/>])/i);
   // Masked, not restored: markup inside a CDATA `<description>` is text, and restoring the
   // region before reading tags let it hijack `<title>`/`<link>` (see `maskCdata`).
   const headerXml = firstItemIdx >= 0 ? masked.slice(0, firstItemIdx) : masked;
@@ -679,13 +737,10 @@ function parseRss(xml, feedUrl, maxItems, idBase) {
   const imageBlock = extractTags(headerXml, 'image')[0]?.inner || '';
   const icon = resolveUrl(restore(firstTagText(imageBlock, ['url'])), siteUrl || feedUrl);
 
-  const itemRe = /<item\b[^>]*>([\s\S]*?)<\/item>/gi;
   const items = [];
   const fallbackKey = makeFallbackKeyer();
-  let m;
-  while (items.length < maxItems && (m = itemRe.exec(masked)) !== null) {
+  forEachBlock(masked, 'item', maxItems, (block) => {
     // Read tags from the masked block, restore only the values that are kept.
-    const block = m[1];
     const title = clampText(restore(firstTagText(block, ['title'])) || 'Untitled', MAX_TITLE_CHARS);
     const guid = restore(firstTagText(block, ['guid']));
     const rawLink = restore(firstTagText(block, ['link'])) || (/^https?:\/\//i.test(guid) ? guid : '');
@@ -714,7 +769,7 @@ function parseRss(xml, feedUrl, maxItems, idBase) {
       author,
       publishedAt,
     });
-  }
+  });
 
   return { title: feedTitle, siteUrl, description, icon, items };
 }
@@ -732,8 +787,19 @@ function detectFeedFormat(xml) {
   // XSLT preamble) had no root element left inside it: `parseFeed` then threw "Unsupported feed
   // format" on every single refresh, forever. The window is now only a fast path — when it
   // yields nothing, the scan continues over the prolog until the real root element shows up.
-  let root = findRootElement(xml.slice(0, 8192).replace(/<!--[\s\S]*?-->/g, ''));
-  if (!root) root = findRootElement(xml);
+  //
+  // The fast path is also *fallible*: slicing at 8 KB can cut a long comment in half, leaving an
+  // unterminated `<!--` whose body is then scanned as markup — and `<br>` inside a licence blurb
+  // became the "root element", so the real `<rss>` was never looked at. The retry below therefore
+  // triggers whenever the fast path does not yield a *recognised* root, not merely when it yields
+  // no root at all.
+  const fast = classifyRoot(findRootElement(xml.slice(0, 8192).replace(/<!--[\s\S]*?-->/g, '')));
+  if (fast.format) return fast;
+  return classifyRoot(findRootElement(xml));
+}
+
+/** Map a root element name (possibly namespace-prefixed) to a parser. */
+function classifyRoot(root) {
   if (!root) return { format: '', prefix: '' };
   // Compare the *local* name: a namespace prefix is a serialisation detail, not a format
   // signal, and `<atom:feed xmlns:atom="…Atom">` is a perfectly ordinary Atom document. RSS
@@ -756,8 +822,13 @@ function detectFeedFormat(xml) {
  */
 function findRootElement(text) {
   if (!text) return '';
-  const prolog = /^\s*(?:<\?[\s\S]*?\?>|<!DOCTYPE[^>[]*(?:\[[\s\S]*?\])?\s*>|<!--[\s\S]*?-->)/gi;
-  let from = 0;
+  // No `^` anchor. With it the pattern could only ever match at index 0, so the loop below ran
+  // exactly once and a prolog with two constructs (`<?xml?><!-- … --><!DOCTYPE …>`) stopped the
+  // scan on the second one — leaving a comment's own text as the "root element". A feed whose
+  // licence blurb contains `<br>` was then rejected as "Unsupported feed format" forever.
+  const prolog = /<\?[\s\S]*?\?>|<!DOCTYPE[^>[]*(?:\[[\s\S]*?\])?\s*>|<!--[\s\S]*?-->/gi;
+  // The leading whitespace `^` used to absorb is skipped once, here.
+  let from = /^\s*/.exec(text)[0].length;
   for (;;) {
     prolog.lastIndex = from;
     const skipped = prolog.exec(text);

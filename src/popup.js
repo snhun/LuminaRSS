@@ -10,6 +10,7 @@ import {
 } from './lib/browser-api.js';
 import {
   getStorageState,
+  getSettings,
   applyFlagsTable,
   feedDedupeKey,
   normalizeFeedInputUrl,
@@ -68,6 +69,15 @@ let loadFailure = null;
 // A successful read sees the store directly and clears this; after a failed read it is the only
 // thing that keeps that row in its 已订阅 state instead of turning clickable again.
 const confirmedSubscribed = new Set();
+/**
+ * Detected feeds with an ADD_FEED in flight.
+ *
+ * `renderAll()` rebuilds the whole list from the store, so without this a repaint triggered by
+ * anything else (a flags write, a settings change) repainted the row as a clickable 订阅 while
+ * its request was still running — and a second click posted a duplicate ADD_FEED, which came
+ * back `ALREADY_EXISTS` right after the first one had toasted "已成功订阅".
+ */
+const subscribingKeys = new Set();
 let quickAddInFlight = false;
 
 /**
@@ -230,7 +240,12 @@ function renderAllUnsafe() {
       const btn = document.createElement('button');
       btn.dataset.detectedIndex = String(idx);
       const dedupeKey = feedDedupeKey(df.url);
-      paintDetectedButton(btn, Boolean(dedupeKey) && subscribedKeys.has(dedupeKey));
+      if (dedupeKey && subscribingKeys.has(dedupeKey)) {
+        btn.disabled = true;
+        btn.textContent = t('subscribing');
+      } else {
+        paintDetectedButton(btn, Boolean(dedupeKey) && subscribedKeys.has(dedupeKey));
+      }
 
       row.append(info, btn);
       frag.appendChild(row);
@@ -259,6 +274,9 @@ function renderAllUnsafe() {
   els.retryLoadBtn.hidden = !loadFailed;
   if (topUnread.length === 0) {
     els.articleList.replaceChildren();
+    // The row that had focus is gone with the list. Put focus somewhere real instead of letting
+    // it fall to <body>, where Tab restarts from the top of the popup.
+    if (focusedArticleId) els.openReaderBtn.focus?.({ preventScroll: true });
     els.emptyState.hidden = false;
     // "The store could not be read" is not the same message as "you have no subscriptions":
     // rendering the empty-account copy for a failed read tells the user their data is gone.
@@ -337,6 +355,8 @@ els.detectedList.addEventListener('click', async (e) => {
   if (!df) return;
   btn.disabled = true;
   btn.textContent = t('subscribing');
+  const subscribingKey = feedDedupeKey(df.url);
+  if (subscribingKey) subscribingKeys.add(subscribingKey);
   const res = await sendMessage({
     type: 'ADD_FEED',
     // No title on purpose: the detected title is the *page's* (often "Example Blog — Home")
@@ -350,6 +370,7 @@ els.detectedList.addEventListener('click', async (e) => {
   // ALREADY_EXISTS this is also the answer the reply asks for — the background may have matched
   // a redirect target or an `idBase` identity the local comparison cannot see, so the store's
   // verdict wins over ours whichever way our own comparison went.
+  if (subscribingKey) subscribingKeys.delete(subscribingKey);
   if (res?.ok || res?.error === 'ALREADY_EXISTS') {
     if (res.ok) showToast(t('feedAddedSuccess', { title: res.feed?.title || df.url }));
     else showToast(t('feedAlreadyExists'));
@@ -514,7 +535,24 @@ els.retryLoadBtn.addEventListener('click', () => {
 
 // `articleFlags` is a separate key (read/star/kept live there), so a change made in another
 // tab has to trigger a reload here as well or the unread badge and list go stale.
-const POPUP_CHANGE_KEYS = [...STORAGE_DATA_KEYS, 'settings'];
+/**
+ * Repaint for a settings-only change.
+ *
+ * `state.settings` is the only thing that moved, so reading the whole store back — every
+ * article row, the flags table and the tombstone map — would be paid for a property that
+ * affects none of them.
+ */
+async function reloadSettingsOnly() {
+  try {
+    state.settings = await getSettings();
+    setLanguage(state.settings.lang);
+    applyTheme(state.settings.theme);
+    renderAll();
+  } catch (err) {
+    console.error('[Lumina RSS]', err);
+    noteLoadFailure(err);
+  }
+}
 
 extApi.storage.onChanged.addListener((changes, area) => {
   if (area !== 'local') return;
@@ -531,7 +569,12 @@ extApi.storage.onChanged.addListener((changes, area) => {
     renderAll();
     return;
   }
-  if (POPUP_CHANGE_KEYS.some((key) => changes[key])) reloadState();
+  // A settings write (theme / language / font) affects no article, so it must not pull the whole
+  // library back through `getStorageState()`: that reads and re-hydrates every row, the flags
+  // table and the tombstone map. The reader has had the same split for a while.
+  const dataChanged = STORAGE_DATA_KEYS.some((key) => changes[key]);
+  if (dataChanged) reloadState();
+  else if (changes.settings) reloadSettingsOnly();
 });
 
 (async () => {

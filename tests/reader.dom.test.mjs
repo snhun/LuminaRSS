@@ -642,6 +642,30 @@ assert.equal(toast.textContent, '已恢复默认规则');
 toast.textContent = '';
 byId('filterModal').querySelector('[data-close="filterModal"]').dispatchEvent({ type: 'click' });
 
+// Cancelling an edit resets the feed scope too.
+//
+// `startRuleEdit` writes the edited rule's `feedId` into the scope control, and `cancelRuleEdit`
+// reset the pattern / field / action but not the scope. "cancel edit → type a new keyword → 添加
+// 规则" therefore created a rule silently bound to the *previous* rule's feed, which never matched
+// anything else and showed no hint about why.
+{
+  byId('filterRulesBtn').dispatchEvent({ type: 'click' });
+  await tick(10);
+  // The scope control is seeded from the *current view* when the panel opens; the edit path then
+  // writes the edited rule's own `feedId` into it, which is what must be reset on cancel.
+  byId('filterScopeSelect').value = 'f1';
+  const scopedRow = byId('filterBuiltinList').querySelector('[data-rule-id="builtinSpamTag"]');
+  scopedRow.dispatchEvent({ type: 'click' });
+  await tick(10);
+  assert.equal(byId('filterEditBanner').hidden, false, 'premise: the row is being edited');
+  byId('filterCancelEditBtn').dispatchEvent({ type: 'click' });
+  await tick(10);
+  assert.equal(byId('filterEditBanner').hidden, true, 'the form returns to create mode');
+  assert.equal(byId('filterScopeSelect').value, '', 'and the feed scope is reset with the other fields');
+  assert.equal(byId('filterPatternInput').value, '', 'the pattern is cleared');
+  byId('filterModal').querySelector('[data-close="filterModal"]').dispatchEvent({ type: 'click' });
+}
+
 // Hidden view: the full loop — see what was filtered, keep one, undo the keep
 // Clear the search left behind by the earlier search test: the hidden view still honours it.
 byId('searchInput').value = '';

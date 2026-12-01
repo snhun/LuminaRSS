@@ -22,8 +22,10 @@ permissions:
 
 # 按版本号串行：不同 ref 上的同版本运行会抢同一个 v<version> tag，必须排队，
 # 而不是各建一个（tag 是仓库级唯一的，第二个运行只会失败或推错提交）。
+# `v` is stripped here too (the build job strips it as well): the raw input would put `v1.2.3`
+# and `1.2.3` in different groups while both go on to create the same `v1.2.3` tag.
 concurrency:
-  group: ${{ github.workflow }}-v${{ inputs.version }}
+  group: ${{ github.workflow }}-v${{ replace(inputs.version, 'v', '') }}
   cancel-in-progress: false
 
 jobs:
@@ -62,11 +64,9 @@ jobs:
           echo "version=$VER" >> "$GITHUB_OUTPUT"
           echo "### Lumina RSS v$VER" >> "$GITHUB_STEP_SUMMARY"
 
+      # `npm test` runs all 17 suites, `tests/build.test.mjs` included (it is in the package
+      # script), so a separate build-test step only ran the same suite a second time.
       - run: npm test
-
-      # 打包/清单验证单列一步：它自己建到临时目录（不碰 dist），也就不依赖 npm test 的
-      # 脚本清单，避免打包测试只在本地跑到、CI 却漏跑。
-      - run: node tests/build.test.mjs
 
       # 版本号已被 Resolve 步收紧成「纯数字 + 点」，没有 shell 元字符可注入，直接内插即可；
       # 若要改成 env 间接传参，请在同一次提交里同步更新 tests/extension.test.mjs 的断言。
@@ -80,7 +80,10 @@ jobs:
       # would execute arbitrary just-published npm code in the build job. Bump this
       # deliberately, with the lint output checked.
       - name: Lint the Firefox package
-        run: npx --yes web-ext@9.2.0 lint -s dist/firefox
+        # `--warnings-as-errors`: the point of this step is to fail here rather than after AMO
+        # review, and an unnecessary-permission warning is exactly the kind of manifest problem
+        # that used to keep the job green.
+        run: npx --yes web-ext@9.2.0 lint -s dist/firefox --warnings-as-errors
 
       # ZIP 也是产物：解出来的文件必须与 dist/<target> 完全一致（unzip 顺带校验 CRC）。
       - name: Verify ZIP integrity

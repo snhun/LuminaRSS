@@ -146,6 +146,7 @@ export const MESSAGES = {
     exportOpml: '导出 OPML',
     opmlImportSuccess: '成功导入 {count} 个订阅源',
     opmlImportEmpty: '未在 OPML 文件中找到新的订阅源',
+    opmlImportAllDuplicates: '文件里的 {count} 个订阅源都已经订阅过了',
     opmlImportTruncated: '已导入 {count} 个订阅源，另有 {skipped} 个超出上限（最多 {max} 个）',
     opmlImportTruncatedNoMax: '已导入 {count} 个订阅源，另有 {skipped} 个超出上限',
     feedLimitReached: '订阅源数量已达上限（{max} 个）',
@@ -380,6 +381,7 @@ export const MESSAGES = {
     exportOpml: 'Export OPML',
     opmlImportSuccess: 'Imported {count} new feed(s)',
     opmlImportEmpty: 'No new feeds found in OPML file',
+    opmlImportAllDuplicates: 'All {count} feed(s) in the file are already subscribed',
     opmlImportTruncated: 'Imported {count} feed(s); {skipped} skipped (limit {max})',
     opmlImportTruncatedNoMax: 'Imported {count} feed(s); {skipped} skipped over the limit',
     feedLimitReached: 'Feed limit reached ({max} feeds)',
@@ -546,6 +548,15 @@ export function describeFeedError(error) {
   if (/unsupported feed format|invalid json feed|empty feed content/i.test(raw)) {
     return t('errorUnsupported');
   }
+  // Internal protocol codes. These are ours, not the network's: `INVALID_URL`,
+  // `INVALID_ENTRIES`, `Unknown message type` and friends were passed through verbatim, so the
+  // Chinese UI showed a raw English identifier (reachable from the OPML failure path, among
+  // others). Anything shaped like a screaming-snake code that we do not recognise is an
+  // internal detail with no user-facing meaning — say something true instead.
+  if (/^[A-Z][A-Z0-9_]*$/.test(raw) || /^unknown message type$/i.test(raw)) {
+    if (/INVALID_URL|INVALID_ENTRIES/.test(raw)) return t('errorInvalidUrl');
+    return t('genericError');
+  }
   return raw;
 }
 
@@ -629,7 +640,12 @@ export function importResultMessage(result) {
       ? t('opmlImportTruncated', { count: added, skipped, max })
       : t('opmlImportTruncatedNoMax', { count: added, skipped });
   }
-  return added > 0 ? t('opmlImportSuccess', { count: added }) : t('opmlImportEmpty');
+  if (added > 0) return t('opmlImportSuccess', { count: added });
+  // "Nothing new" and "you already have all of these" are different answers, and only the second
+  // one is actionable ("your subscriptions are already up to date"). Both used to read as an
+  // empty file, which is alarming when the file plainly lists forty feeds.
+  const duplicates = Number(result.skippedDuplicates) || 0;
+  return duplicates > 0 ? t('opmlImportAllDuplicates', { count: duplicates }) : t('opmlImportEmpty');
 }
 
 export function applyI18nToDOM(root = document) {

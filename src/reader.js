@@ -301,6 +301,14 @@ const pendingReadIds = new Set();
  */
 const inflightReadIds = new Set();
 /**
+ * Ids the user explicitly marked unread, so a failed auto-read batch cannot re-mark them.
+ *
+ * `flushPendingReads` re-queues a failed batch wholesale. Pressing `m` to undo an auto-mark used
+ * to be silently overridden by that retry a few seconds later, with the overlay making the UI
+ * agree with it. An id leaves the set once its own write settles, or is rolled back.
+ */
+const explicitlyUnreadIds = new Set();
+/**
  * Flag writes that are in flight: `id -> { read?, starred?, filterExempt? }`.
  *
  * A read/star toggle patches the article and the card immediately, but the write reaches the
@@ -319,7 +327,12 @@ let reloadDirty = false;
 let renderBodyToken = 0;
 let lastI18nLang = '';
 let feedSignature = '';
+// Two signatures, because they answer different questions and are compared against different
+// things. `listStructureSignature` decides *which* cards exist; `listSignature` adds each card's
+// own flags. Comparing a structure signature against the full one (as a single variable did)
+// never matches, so every flag write rebuilt the whole window.
 let listSignature = '';
+let listStructureSignature = '';
 let lastListContextKey = '';
 let resizing = false;
 /**
@@ -721,7 +734,9 @@ async function flushPendingReads() {
   // The worker may be restarting: keep the optimistic marks and retry on the flush timer
   // instead of dropping them until the next article is opened. The retry count is bounded
   // so a dead extension context does not spin forever.
-  for (const id of ids) pendingReadIds.add(id);
+  for (const id of ids) {
+    if (!explicitlyUnreadIds.has(id)) pendingReadIds.add(id);
+  }
   if (readFlushRetries >= READ_FLUSH_MAX_RETRIES) {
     // Giving up silently left the sidebar claiming "0 unread" while the stored flags — and
     // the toolbar badge the background computes from them — still said otherwise.
@@ -1114,6 +1129,10 @@ function buildArticleCard(art, highlighted) {
   timeSpan.dataset.cardTime = '1';
   timeSpan.textContent = formatRelativeTime(art.publishedAt);
   timeSpan.title = formatFullDateTime(art.publishedAt);
+  // An undated article gets an empty string, and the CSS-drawn "·" before it would then be a
+  // stray separator with nothing after it. Hide the node instead of painting the dot.
+  if (!timeSpan.textContent) timeSpan.hidden = true;
+  trackCardTimeNode(timeSpan, art.id, art.publishedAt);
   // The "·" separator is drawn by CSS on the time element: one node fewer per card.
   meta.append(feedSpan, timeSpan);
 
@@ -1129,6 +1148,9 @@ function buildArticleCard(art, highlighted) {
   }
 
   const starBtn = document.createElement('button');
+  // Explicit: a `<button>` defaults to `type="submit"`. The card is not inside a form today,
+  // but every other button in this file sets it and a future wrapper would submit the page.
+  starBtn.type = 'button';
   starBtn.className = `card-star-btn${art.starred ? ' starred' : ''}`;
   starBtn.dataset.cardAction = 'star';
   setIcon(starBtn, 'star');
@@ -1208,7 +1230,27 @@ function renderArticleList() {
   // Evaluate highlight rules once per visible article and reuse the result for both
   // the change signature and the cards themselves.
   const highlightIds = highlightIdsFor(visible, compiledRules);
-  const signature = buildListSignature({
+  // Two signatures, in increasing cost.
+  //
+  // `structureSignature` covers everything that decides *which* cards exist; when it matches,
+  // the only thing that can still differ is a card's own read/star/kept state — and that is
+  // patched in place below instead of replacing the whole window. The full signature is built
+  // only after that, so a read toggle on a 1000-card window no longer rebuilds 1000 cards
+  // (about 10 000 nodes) to change one class name.
+  const structureSignature = buildListSignature({
+    lang: getLanguage(),
+    ui,
+    visible,
+    highlightIds,
+    total: filtered.length,
+    sectionSize,
+    hiddenCount,
+    selectedId: ui.selectedArticleId,
+    feedTitleOf: (feedId) => feedById.get(feedId)?.title || '',
+    rulesKey: String(rulesGeneration),
+    structureOnly: true,
+  });
+  const fullSignature = () => buildListSignature({
     lang: getLanguage(),
     ui,
     visible,
@@ -1220,8 +1262,15 @@ function renderArticleList() {
     feedTitleOf: (feedId) => feedById.get(feedId)?.title || '',
     rulesKey: String(rulesGeneration),
   });
-  if (signature === listSignature) return;
-  listSignature = signature;
+  if (structureSignature === listStructureSignature) {
+    const nextSignature = fullSignature();
+    if (nextSignature === listSignature) return;
+    listSignature = nextSignature;
+    patchRenderedCardFlags(visible);
+    return;
+  }
+  listStructureSignature = structureSignature;
+  listSignature = fullSignature();
 
   const contextKey = listContextKey(ui);
   const keepScroll = contextKey === lastListContextKey;
@@ -1229,6 +1278,7 @@ function renderArticleList() {
   const prevScroll = els.articleList.scrollTop;
 
   const frag = document.createDocumentFragment();
+  resetCardTimeNodes();
 
   if (filtered.length === 0) {
     const empty = document.createElement('div');
@@ -1293,18 +1343,68 @@ function renderArticleList() {
   // repaints on any change to a card's read/star/kept state, so merely *opening* an article made
   // a keyboard or screen-reader user lose their place in the list. Mirror what `renderSidebar`
   // already does: remember the focused card and put focus back on the rebuilt one.
+  // The list also contains non-card buttons ("load more", "show all", the hidden notice), and
+  // they are the ones a keyboard user presses repeatedly. Restoring only card focus dropped
+  // focus onto <body> after every page of "load more", so Tab restarted from the top of the
+  // page. Remember whichever control had focus and put it back by its stable identity.
   const active = document.activeElement;
   const focusedArticleId = active && active.closest
     ? (active.closest('.article-card[data-article-id]')?.dataset.articleId || '')
     : '';
+  const focusedAction = active && active.closest
+    ? (active.closest('[data-list-action]')?.dataset.listAction || '')
+    : '';
+  const focusedCardAction = active && active.closest
+    ? (active.closest('.article-card[data-article-id] [data-card-action]')?.dataset.cardAction || '')
+    : '';
   els.articleList.replaceChildren(frag);
   if (focusedArticleId) {
+    const card = els.articleList
+      .querySelector(`[data-article-id="${CSS.escape(focusedArticleId)}"]`);
+    if (card) {
+      const inner = focusedCardAction
+        ? card.querySelector(`[data-card-action="${CSS.escape(focusedCardAction)}"]`)
+        : null;
+      (inner || card).focus?.({ preventScroll: true });
+    }
+  } else if (focusedAction) {
     els.articleList
-      .querySelector(`[data-article-id="${CSS.escape(focusedArticleId)}"]`)
+      .querySelector(`[data-list-action="${CSS.escape(focusedAction)}"]`)
       ?.focus?.({ preventScroll: true });
   }
   if (keepScroll) els.articleList.scrollTop = prevScroll;
   else els.articleList.scrollTop = 0;
+}
+
+/**
+ * Bring the already-rendered cards in line with `visible` without rebuilding them.
+ *
+ * Only reached when the list's structure is unchanged, so every card in `visible` has a node in
+ * the same place; the differences can only be the flags a card paints.
+ */
+function patchRenderedCardFlags(visible) {
+  for (const art of visible) {
+    const card = els.articleList.querySelector(`[data-article-id="${CSS.escape(art.id)}"]`);
+    if (!card) continue;
+    card.classList.toggle('is-read', Boolean(art.read));
+    const dot = card.querySelector('.unread-dot');
+    if (art.read && dot) dot.remove();
+    else if (!art.read && !dot) {
+      const meta = card.querySelector('.card-meta');
+      if (meta) {
+        const next = document.createElement('span');
+        next.className = 'unread-dot';
+        meta.prepend(next);
+      }
+    }
+    const starBtn = card.querySelector('[data-card-action="star"]');
+    if (starBtn) {
+      starBtn.classList.toggle('starred', Boolean(art.starred));
+      setLabel(starBtn, art.starred ? t('unstar') : t('star'));
+    }
+    card.classList.toggle('selected', art.id === ui.selectedArticleId);
+    refreshCardLabel(art.id);
+  }
 }
 
 async function renderReaderPane(forceBodyRefresh = false) {
@@ -1398,13 +1498,29 @@ async function renderReaderPane(forceBodyRefresh = false) {
 }
 
 /** Rewrite "3 minutes ago" labels in place after the tab was in the background. */
+/**
+ * The timestamp spans of the cards currently in the list.
+ *
+ * Rebuilt with the list instead of being queried per minute: the old pass ran a subtree
+ * `querySelector` for every rendered card, so a 1000-card window paid 1000 queries and 2000
+ * `Intl` formats every single minute, even with the reader scrolled away from them.
+ */
+let cardTimeNodes = [];
+
+function resetCardTimeNodes() {
+  cardTimeNodes = [];
+}
+
+function trackCardTimeNode(el, articleId, publishedAt) {
+  cardTimeNodes.push({ el, articleId, publishedAt });
+}
+
 function refreshRelativeTimes() {
-  for (const card of els.articleList.querySelectorAll('.article-card[data-article-id]')) {
-    const art = articleById.get(card.dataset.articleId);
-    const timeSpan = card.querySelector('[data-card-time]');
-    if (!art || !timeSpan) continue;
-    timeSpan.textContent = formatRelativeTime(art.publishedAt);
-    timeSpan.title = formatFullDateTime(art.publishedAt);
+  for (const entry of cardTimeNodes) {
+    const art = articleById.get(entry.articleId);
+    if (!art) continue;
+    entry.el.textContent = formatRelativeTime(art.publishedAt);
+    entry.el.title = formatFullDateTime(art.publishedAt);
   }
 }
 
@@ -1439,6 +1555,11 @@ function renderAllUnsafe(forceBodyRefresh) {
 }
 
 async function selectArticle(articleId) {
+  // An id that is not in the store (a card removed by a refresh that landed mid-click, a deep
+  // link to an article that has since been deleted) used to be adopted anyway: the reading pane
+  // emptied, and `m`/`s`/`o` then did nothing at all — silently, until another article was
+  // picked. Refusing it keeps the previous selection and leaves the shortcuts working.
+  if (!articleById.has(articleId)) return;
   const prevId = ui.selectedArticleId;
   ui.selectedArticleId = articleId;
   const art = articleById.get(articleId);
@@ -1509,7 +1630,11 @@ async function persistArticleFlags(articleId, patch) {
   // feed was deleted, or a refresh evicted the row, between the click and the write). Treating
   // that as success painted the star and toasted nothing, then the value silently reverted on
   // the next reload — the exact divergence this function exists to prevent.
-  if (res?.ok && res.changed !== false) return true;
+  // `changed: false` on its own is *not* a failure: `setArticleFlags` reports it both when the
+  // article is gone and when the store already holds the requested value. Only `found: false`
+  // is a real refusal — treating the no-op as one rolled the star back and toasted an error for
+  // a write that had taken effect, leaving the UI permanently opposite to the store.
+  if (res?.ok && res.found !== false) return true;
   showToast(isExtensionAlive() ? t('genericError') : t('contextInvalidated'));
   return false;
 }
@@ -1570,12 +1695,21 @@ async function toggleArticleRead(articleId) {
   // …including one that is already in flight: the write it carries was sent before this toggle,
   // so this toggle is what lands last, and the overlay must not resurrect the earlier mark.
   inflightReadIds.delete(articleId);
+  // A failed auto-read batch is re-queued wholesale (`flushPendingReads`), and that used to
+  // include this id — so pressing `m` to undo an auto-mark was silently overridden by the retry
+  // a few seconds later, and the overlay made the UI agree with it.
+  explicitlyUnreadIds.add(articleId);
   const next = !art.read;
   art.read = next;
   paintReadState(articleId, next);
   updateSidebarCounts();
   renderReaderPane(false).catch(() => {});
-  if (await persistArticleFlags(articleId, { read: next })) return;
+  if (await persistArticleFlags(articleId, { read: next })) {
+    if (next) explicitlyUnreadIds.delete(articleId);
+    return;
+  }
+  // Rolled back, so the explicit decision no longer stands either.
+  explicitlyUnreadIds.delete(articleId);
   art.read = !next;
   paintReadState(articleId, !next);
   updateSidebarCounts();
@@ -1988,16 +2122,28 @@ function startRuleEdit(rule, isBuiltin) {
   els.filterPatternInput.focus();
 }
 
-function cancelRuleEdit() {
+/**
+ * Leave "edit this rule" mode and blank the form.
+ *
+ * @param {boolean} [resetScope=false] also reset the feed scope. `startRuleEdit` writes the
+ *   edited rule's `feedId` into that control, and the cancel paths used to reset the other
+ *   three fields but not this one — so "cancel edit → type a new keyword → 添加规则" silently
+ *   created a rule scoped to the *previous* rule's feed, which then never matched anything
+ *   else and showed no hint about why. The modal *opening* path must not pass `true`: it seeds
+ *   the scope from the current view right before calling this.
+ */
+function cancelRuleEdit(resetScope = false) {
   const wasEditing = ui.editingRule !== null;
   ui.editingRule = null;
   if (!wasEditing) {
+    if (resetScope) els.filterScopeSelect.value = '';
     updateFilterFormMode();
     return;
   }
   els.filterPatternInput.value = '';
   els.filterFieldSelect.value = 'all';
   els.filterActionSelect.value = 'hide';
+  if (resetScope) els.filterScopeSelect.value = '';
   updateFilterFormMode();
 }
 
@@ -2185,7 +2331,7 @@ function closeModal(id) {
   if (id === 'feedModal' && submittingFeed) return;
   hideModal(id);
   if (id === 'settingsModal') restoreSettingsPreview();
-  if (id === 'filterModal') cancelRuleEdit();
+  if (id === 'filterModal') cancelRuleEdit(true);
 }
 
 /**
@@ -2297,13 +2443,24 @@ async function markFeedRead(feedId) {
     return;
   }
   for (const art of targets) art.read = true;
+  const ids = targets.map((art) => art.id);
+  // Register the ids as in flight before painting. `overlayOptimisticMarks` only protects ids
+  // in these two sets, so without this a `articleFlags` echo landing in the window between the
+  // repaint and the reply (another reader tab, a finishing refresh) put every row straight back
+  // to unread — the sidebar badge and the list then contradicted each other.
+  for (const id of ids) inflightReadIds.add(id);
+  const release = () => { for (const id of ids) inflightReadIds.delete(id); };
   updateSidebarCounts();
   renderArticleList();
   renderReaderPane(false).catch(() => {});
-  const res = await sendMessage({
-    type: 'MARK_ARTICLES_READ',
-    articleIds: targets.map((art) => art.id),
-  });
+  let res;
+  try {
+    res = await sendMessage({ type: 'MARK_ARTICLES_READ', articleIds: ids });
+  } finally {
+    // Released *before* any rollback: `reportWriteFailure` reloads the store, and the overlay
+    // would otherwise re-apply the marks this write just failed to save.
+    release();
+  }
   if (!res?.ok) {
     await reportWriteFailure();
     return;
@@ -2751,7 +2908,7 @@ on(els.filterBuiltinToggle, 'click', () => {
   setBuiltinExpanded(state.settings.builtinRulesExpanded !== true).catch(() => {});
 });
 
-on(els.filterCancelEditBtn, 'click', () => cancelRuleEdit());
+on(els.filterCancelEditBtn, 'click', () => cancelRuleEdit(true));
 
 on(els.filterResetBtn, 'click', async () => {
   const editing = ui.editingRule;
@@ -2900,6 +3057,9 @@ on(els.markAllReadBtn, 'click', async () => {
     }
   }
   if (unreadIds.length > 0) {
+    // Same in-flight registration as `markFeedRead`: this repaint happens before the reply, and
+    // a flags echo in that window would otherwise revert every row it just marked.
+    for (const id of unreadIds) inflightReadIds.add(id);
     updateSidebarCounts();
     renderArticleList();
     renderReaderPane(false).catch(() => {});
@@ -2907,10 +3067,17 @@ on(els.markAllReadBtn, 'click', async () => {
     // an empty string in an empty section — so the only live region goes silent and a screen
     // reader user gets no confirmation that the action happened at all.
     showToast(t('markAllReadDone', { n: unreadIds.length }));
-    const res = await sendMessage({ type: 'MARK_ARTICLES_READ', articleIds: unreadIds });
-    // `changed: 0` means none of those ids exist in the store any more, so the optimistic
-    // repaint above is showing a state the store does not have — reload instead of leaving it.
-    if (!res?.ok || res.changed === 0) await reportWriteFailure();
+    let res;
+    try {
+      res = await sendMessage({ type: 'MARK_ARTICLES_READ', articleIds: unreadIds });
+    } finally {
+      // Released before the rollback below, or the overlay re-applies the failed marks.
+      for (const id of unreadIds) inflightReadIds.delete(id);
+    }
+    // `changed: 0` alone is not a failure — it also means every one of those rows was already
+    // read, which is a no-op, not a refusal. Only "none of the ids exist any more" leaves the
+    // optimistic repaint above showing a state the store does not have.
+    if (!res?.ok || res.found === 0) await reportWriteFailure();
   }
 });
 

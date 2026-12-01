@@ -464,6 +464,68 @@ function detectedButton(doc) {
   readsFail = false;
 }
 
+// ---------------------------------------------------------------- settings-only change
+// `POPUP_CHANGE_KEYS` included `settings`, so a theme/language/font write pulled the whole library
+// back through `getStorageState()` — every article row, the flags table and the tombstone map —
+// for a property that affects none of them. The reader has had the same split for a while.
+{
+  const doc = await bootPopup({
+    feeds: [feedRow('f1', 'https://blog.test/rss')],
+    articles: [article('f1'), article('f1')],
+  });
+  // Count how many article-bearing reads happen after the change.
+  const realGet = globalThis.chrome.storage.local.get;
+  const readKeys = [];
+  globalThis.chrome.storage.local.get = async (keys) => {
+    readKeys.push(keys === null || keys === undefined ? '*' : (Array.isArray(keys) ? keys.join(',') : keys));
+    return realGet(keys);
+  };
+  store.set('settings', { ...baseSettings, theme: 'dark' });
+  for (const fn of changeListeners) fn({ settings: { newValue: store.get('settings') } }, 'local');
+  await tick(40);
+  globalThis.chrome.storage.local.get = realGet;
+  assert.equal(
+    readKeys.some((keys) => keys === '*' || String(keys).includes('articles')),
+    false,
+    `a settings-only change must not re-read the article library (reads: ${readKeys.join(' | ')})`
+  );
+  assert.ok(readKeys.length > 0, 'premise: the change did trigger a read of the settings');
+}
+
+// ---------------------------------------------------------------- in-flight subscribe state
+// `renderAll()` rebuilds the detected list from the store, so a repaint during an ADD_FEED repainted
+// the row as a clickable 订阅 while its request was still running; a second click then posted a
+// duplicate ADD_FEED and the user saw "该订阅源已在列表中" right after "已成功订阅".
+{
+  const doc = await bootPopup({ detected: [{ url: 'https://slow.test/feed', title: 'Slow', type: '' }] });
+  let release;
+  const gate = new Promise((resolve) => { release = resolve; });
+  replyFor = async (message) => {
+    if (message.type === 'ADD_FEED') {
+      await gate;
+      return { ok: true, feed: { title: '慢订阅源' } };
+    }
+    return { ok: true };
+  };
+  const btn = detectedButton(doc);
+  btn.dispatchEvent({ type: 'click', target: btn });
+  await tick(20);
+  assert.equal(btn.disabled, true, 'premise: the row is disabled while the request is in flight');
+  // Any unrelated repaint while the request is still running.
+  for (const fn of changeListeners) {
+    fn({ articleFlags: { newValue: {} } }, 'local');
+  }
+  await tick(20);
+  const repainted = detectedButton(doc);
+  assert.equal(repainted.disabled, true,
+    'a repaint during an in-flight subscribe keeps the row disabled');
+  assert.match(repainted.textContent, /正在订阅/,
+    'and keeps it on 正在订阅 instead of offering a second 订阅 click');
+  release();
+  await tick(40);
+  assert.equal(addFeedMessages().length, 1, 'exactly one ADD_FEED was sent');
+}
+
 assert.deepEqual(failures, [], `no popup handler may reject: ${failures.map(String).join(' | ')}`);
 assert.ok(logged.length > 0, 'a failed store read is still logged to the console, not swallowed');
 assert.deepEqual(

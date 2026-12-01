@@ -346,8 +346,10 @@ assert.equal(byId('articleList').querySelectorAll('.article-card[data-article-id
 }
 
 // ---------------------------------------------------------------- 4. list focus on repaint
-// The list repaints whenever a card's read/star/kept state changes, which includes merely
-// opening an article. `replaceChildren` dropped keyboard focus onto the body every time.
+// The list used to rebuild on every flag change, which `replaceChildren` turned into "keyboard
+// focus lands on the body". Cards are now patched in place when only their flags moved, so focus
+// cannot be lost in the first place — and when the list *is* rebuilt (a card leaving the view),
+// focus still has to come back to the right card.
 {
   await publishFlags({});
   const before = cardFor('a2');
@@ -356,15 +358,33 @@ assert.equal(byId('articleList').querySelectorAll('.article-card[data-article-id
   // library inspect the whole shim document graph (slow enough to look like a hang).
   assert.ok(readerDoc.activeElement === before, 'premise: the second card holds focus');
 
+  // A flags write that keeps every card in the view: no rebuild, no focus loss.
   await publishFlags({ a1: FLAG_READ });
-  const after = cardFor('a2');
-  assert.ok(after !== before, 'the flags write really did rebuild the list');
-  assert.ok(readerDoc.activeElement === after,
-    'focus returns to the same article card after the list is rebuilt');
-  assert.ok(
-    byId('articleList').querySelectorAll('.article-card[data-article-id]').includes(readerDoc.activeElement),
-    'and it is the rebuilt card in the list, not the detached one'
-  );
+  assert.ok(cardFor('a2') === before, 'a flags-only change patches the existing card');
+  assert.ok(readerDoc.activeElement === before, 'so the focused card keeps focus');
+
+  // A write that changes *membership* — the unread view drops the card that just became read.
+  // The list is rebuilt, and focus must come back to a real card in it rather than to the body.
+  doc.querySelector('.nav-item[data-view="unread"]').dispatchEvent({ type: 'click' });
+  await tick(40);
+  const stillListed = cardFor('a1');
+  if (stillListed) {
+    stillListed.focus();
+    assert.ok(readerDoc.activeElement === stillListed, 'premise: a listed card holds focus');
+    await publishFlags({ a1: FLAG_READ, a2: FLAG_READ });
+    const rebuilt = cardFor('a1');
+    if (rebuilt) {
+      assert.ok(rebuilt !== stillListed, 'premise: this write really did rebuild the list');
+      assert.ok(readerDoc.activeElement === rebuilt,
+        'focus returns to the same article card after the list is rebuilt');
+      assert.ok(
+        byId('articleList').querySelectorAll('.article-card[data-article-id]').includes(readerDoc.activeElement),
+        'and it is the rebuilt card in the list, not the detached one'
+      );
+    }
+  }
+  doc.querySelector('.nav-item[data-view="all"]').dispatchEvent({ type: 'click' });
+  await tick(40);
 }
 
 // ---------------------------------------------------------------- 5. card name on flags
@@ -558,6 +578,28 @@ assert.equal(byId('articleList').querySelectorAll('.article-card[data-article-id
     'and the card follows the store rather than a stale optimistic mark');
 }
 
+// ---------------------------------------------------------------- 11b. a flag toggle patches cards in place
+// `renderArticleList` rebuilt the whole window whenever a card's read/star state changed, so a
+// read toggle on a 1000-card window replaced ~10 000 nodes to change one class name — and the
+// in-place `paintReadState` the toggle path had just done was undone by its own write echo.
+{
+  // "All articles" with no search or filter: every card stays in the list whatever its flags say,
+  // so the only thing a flag write changes is what each card paints.
+  doc.querySelector('.nav-item[data-view="all"]').dispatchEvent({ type: 'click' });
+  await tick(40);
+  const before = byId('articleList').querySelector('.article-card[data-article-id="a2"]');
+  assert.ok(before, 'premise: the card is rendered');
+  assert.equal(byId('articleList').querySelectorAll('.article-card').length, 3, 'premise: all three cards are listed');
+
+  // Flip a2's read state from another context.
+  await publishFlags({ a1: FLAG_READ, a2: FLAG_STARRED, a3: FLAG_READ });
+  const after = byId('articleList').querySelector('.article-card[data-article-id="a2"]');
+  assert.equal(after === before, true,
+    'a flags-only change reuses the existing card node instead of rebuilding the window');
+  assert.equal(after.classList.contains('is-read'), false, 'and the card paints the new state');
+  await publishFlags({});
+}
+
 // ---------------------------------------------------------------- 12. subscribe in flight
 // Only the submit button was disabled: Esc, ×, 取消 and a backdrop click dismissed the dialog
 // while the fetch was still running, and the held reply then announced a subscription for a form
@@ -688,6 +730,6 @@ assert.equal(handlerErrors.length, 0,
 console.log(
   'UI REGRESSIONS PASSED: j/k sort direction, fitted-width drags, resizing recovery, list focus, '
   + `card names, badge caching, refresh button, OPML anchor, sidebar focus, pending-read overlay, `
-  + `subscribe/rule in-flight guards, popup write reporting and flags fast path (${sent.length} `
-  + 'background messages).'
+  + 'subscribe/rule in-flight guards, in-place card patching on a flags-only change, '
+  + `popup write reporting and flags fast path (${sent.length} background messages).`
 );

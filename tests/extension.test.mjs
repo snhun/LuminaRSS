@@ -436,6 +436,45 @@ assert.deepEqual(
 );
 quotaFailures = 0;
 
+// 8d. A quota stage that prunes a body and then *fails to write* must not leave a row claiming a
+// body that no longer exists.
+//
+// The recovery prunes orphan bodies before the write that decides which rows survive. When that
+// write failed again, the old rows stayed on disk with their `bodyKey` intact while the bodies
+// were already gone — and the merge treats a matching fingerprint as "the cached body is
+// current", so the article was never re-fetched and rendered a body that did not exist.
+{
+  const pruneArticles = [
+    { id: 'p1', feedId: 'f1', title: 'P1', excerpt: '', author: '', publishedAt: 30, read: false, starred: false },
+    { id: 'p2', feedId: 'f1', title: 'P2', excerpt: '', author: '', publishedAt: 20, read: true, starred: false },
+    { id: 'p3', feedId: 'f1', title: 'P3', excerpt: '', author: '', publishedAt: 10, read: true, starred: false },
+  ];
+  // A stale body for an article that is about to be dropped by stage 1.
+  memStore.set('body:p3', '<p>stale</p>');
+  memStore.set('body:orphan-x', '<p>orphan</p>');
+  // Every write in the recovery fails, including the tombstone write after it. The rejection is
+  // expected here (there is nothing left to try), so it is caught rather than thrown at the test.
+  quotaFailures = 4;
+  await storageMod.saveFeedsAndArticles(
+    [{ id: 'f1', url: 'https://example.com/rss', title: 'Ex' }],
+    pruneArticles,
+    { p1: '<p>one</p>' },
+    true,
+    []
+  ).catch(() => {});
+  quotaFailures = 0;
+  assert.equal(memStore.has('body:orphan-x'), false, 'the orphan body was pruned');
+  // Whatever rows survived, none of them may point at a body key that is gone.
+  for (const row of memStore.get('articles') || []) {
+    if (!row.bodyKey) continue;
+    assert.equal(
+      memStore.has(`body:${row.id}`),
+      true,
+      `row ${row.id} keeps a bodyKey only while its body is still stored`
+    );
+  }
+}
+
 // 9. i18n parity & default Chinese check
 assert.equal(DEFAULT_LANG, 'zh_CN');
 assert.deepEqual(Object.keys(MESSAGES.zh_CN).sort(), Object.keys(MESSAGES.en).sort());
@@ -2348,6 +2387,62 @@ assert.equal(
 );
 assert.equal(cappedTable[`bulk-grave-${storageMod.MAX_ARTICLE_GRAVES + 4}`], undefined, 'the oldest is forgotten');
 
+// 8e. Machine-generated tombstones are *low* priority: when the map is at its cap they are the
+// entries the cap discards, never the user's own deletions.
+//
+// A quota event used to append its tombstones at the *tail*, i.e. at high priority. At the cap
+// that evicted the oldest 20 000/N user tombstones — and the articles they stood for came back as
+// brand-new unread items, with notifications, which is the exact regression tombstones prevent.
+{
+  const graves = {};
+  for (let i = 0; i < storageMod.MAX_ARTICLE_GRAVES; i += 1) graves[`user-${i}`] = 'f1';
+  memStore.set('articleGraves', graves);
+  // One failure: stage 1's write fails, stage 2's succeeds — so the tombstone pass runs while the
+  // map is already at its cap.
+  quotaFailures = 1;
+  await storageMod.saveFeedsAndArticles(
+    [{ id: 'f1', url: 'https://example.com/rss', title: 'Ex' }],
+    [
+      { id: 'drop-me', feedId: 'f1', title: 'D', excerpt: '', author: '', publishedAt: 1, read: true, starred: false },
+      { id: 'keep-me', feedId: 'f1', title: 'K', excerpt: '', author: '', publishedAt: 2, read: false, starred: false },
+    ],
+    null,
+    true,
+    []
+  );
+  quotaFailures = 0;
+  const after = memStore.get('articleGraves') || {};
+  assert.equal(
+    Object.keys(after).filter((id) => id.startsWith('user-')).length,
+    storageMod.MAX_ARTICLE_GRAVES,
+    'every user tombstone survives a machine-generated one arriving at the cap'
+  );
+  assert.equal(after['user-0'], 'f1', 'including the oldest');
+  assert.ok(Object.keys(after).length <= storageMod.MAX_ARTICLE_GRAVES, 'and the cap still holds');
+}
+
+// Below the cap the machine-generated tombstone is recorded normally, so the article still does
+// not come back as new.
+{
+  memStore.set('articleGraves', { 'user-a': 'f1' });
+  await storageMod.addArticleGraves([{ id: 'auto-drop', feedId: 'f1' }], { lowPriority: true });
+  const after = memStore.get('articleGraves') || {};
+  assert.equal(after['auto-drop'], 'f1', 'a low-priority tombstone is stored while there is room');
+  assert.equal(after['user-a'], 'f1', 'and the user tombstone is untouched');
+}
+// A tombstone id spelled like an Object.prototype member is not treated as already present.
+{
+  memStore.set('articleGraves', {});
+  await storageMod.addArticleGraves([{ id: 'toString', feedId: 'f1' }], { lowPriority: true });
+  const after = memStore.get('articleGraves') || {};
+  assert.equal(
+    Object.prototype.hasOwnProperty.call(after, 'toString'),
+    true,
+    'an id equal to a prototype member is still recorded'
+  );
+}
+
+
 // 46i. Article images: a lazy-loaded source is promoted to `src`, and click beacons are gone.
 const lazyBase = 'https://site.test/post/1';
 assert.ok(
@@ -3087,4 +3182,4 @@ assert.equal(
   'a relative URL with slashes is resolved, not truncated'
 );
 
-console.log('ALL TESTS PASSED: parser (root-element format detection, item cap, type coercion, position- and clock-independent item ids, CDATA boundaries, Unix epoch window), HTML discovery, strict XSS sanitizer (comment-split tags, glued attributes, lazy-image promotion, click beacons, quoted ">", slash-separated attributes, class-stripping, leftover CDATA), bounded excerpts, filter rules (ReDoS and quantified-alternation guard, /path/ fallback, deterministic ids), reader view derivation (filter/count/change signatures, bounded list window, pane fitting at narrow windows, J/K neighbour selection), HTTP charset + byte-ceiling helpers, storage (cleanup tombstones and their recency cap, pinned-article retention, quota recovery with tombstones (both stages), flag-only writes + hydration, legacy stores, badge dedupe, row normalisation, duplicated feed and article ids, tag-safe body cap, per-write body budget, global budget eviction with body-key invalidation, usage readout with a no-API estimate), feed cap, refresh back-off, shared refresh summary, rule-set memo identity, feed-id collision suffixes, tombstone-map fast path, layout preferences, collapsed-header summary, OPML (feed:// schemes, duplicate collapsing, flat round trip), i18n, CSS regression (reading-pane containment), localised errors, JS syntax, CSP/i18n/a11y wiring, bilingual README + Chinese release notes, settings wiring, dark-palette drift, article-width CSS, manifest contract, single-sourced version, build validation, CI runtime, and build stamping verified.');
+console.log('ALL TESTS PASSED: parser (root-element format detection, item cap, type coercion, position- and clock-independent item ids, CDATA boundaries, Unix epoch window), HTML discovery, strict XSS sanitizer (comment-split tags, glued attributes, lazy-image promotion, click beacons, quoted ">", slash-separated attributes, class-stripping, leftover CDATA), bounded excerpts, filter rules (ReDoS and quantified-alternation guard, /path/ fallback, deterministic ids), reader view derivation (filter/count/change signatures, bounded list window, pane fitting at narrow windows, J/K neighbour selection), HTTP charset + byte-ceiling helpers, storage (cleanup tombstones and their recency cap, pinned-article retention, quota recovery with tombstones (both stages), flag-only writes + hydration, legacy stores, badge dedupe, row normalisation, duplicated feed and article ids, tag-safe body cap, per-write body budget, global budget eviction with body-key invalidation, usage readout with a no-API estimate), feed cap, refresh back-off, shared refresh summary, rule-set memo identity, feed-id collision suffixes, tombstone-map fast path, layout preferences, collapsed-header summary, OPML (feed:// schemes, duplicate collapsing, flat round trip), i18n, CSS regression (reading-pane containment), localised errors, JS syntax, CSP/i18n/a11y wiring, bilingual README + Chinese release notes, settings wiring, dark-palette drift, article-width CSS, manifest contract, single-sourced version, build validation, CI runtime, build stamping verified, a quota stage never leaves a bodyKey without its body, and machine-generated tombstones never evict a user\'s own.');

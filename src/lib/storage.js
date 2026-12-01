@@ -165,10 +165,16 @@ export function addArticleGraves(articles, { lowPriority = false } = {}) {
     }
     let next;
     if (lowPriority) {
-      // Front of the map: `capArticleGraves` keeps the tail, so these go first.
+      // Front of the map: `capArticleGraves` keeps the tail, so these go first. At the cap this
+      // means a machine-generated tombstone can itself be discarded immediately — which is the
+      // intended trade: the user's own deletions are the ones that must survive, and the worst
+      // case for a dropped one is that the article reappears once.
       next = { ...added };
       for (const [id, feedId] of Object.entries(graves)) {
-        if (!(id in next)) next[id] = feedId;
+        // `hasOwnProperty`, not `in`: an id spelled `toString` would otherwise be treated as
+        // already present and silently dropped (the same prototype-chain hazard
+        // `GRAVE_UNSAFE_KEYS` guards on the read side).
+        if (!Object.prototype.hasOwnProperty.call(next, id)) next[id] = feedId;
       }
     } else {
       // Re-inserting moves the id to the end, so the map stays ordered by recency.
@@ -747,20 +753,24 @@ async function getAllStorageKeys() {
 
 /**
  * Remove orphaned `body:<id>` entries (and any legacy `articleBodies` key).
+ *
+ * @returns {Promise<Set<string>>} the storage keys that were removed, so a caller that prunes
+ *   before writing can clear the matching `bodyKey` in the same payload. (Returning a count left
+ *   the rows pointing at bodies that no longer exist.)
  */
 async function pruneOrphanBodies(articles) {
   const validKeys = new Set(articles.map((a) => bodyKey(a.id)));
   const allKeys = await getAllStorageKeys();
   // A store too large to enumerate stays as it is: the bodies are a cache, and the budget
   // pass in `trimBodyStorage` still bounds the total.
-  if (!allKeys) return 0;
+  if (!allKeys) return new Set();
   const stale = allKeys.filter(
     (k) => (k.startsWith(BODY_KEY_PREFIX) && !validKeys.has(k)) || k === 'articleBodies'
   );
   if (stale.length > 0) {
     await extApi.storage.local.remove(stale);
   }
-  return stale.length;
+  return new Set(stale);
 }
 
 function buildPayload(
@@ -784,6 +794,7 @@ function buildPayload(
   // budget keeps the freshest bodies and simply skips the rest.
   const rowsById = new Map(payload.articles.map((row) => [row.id, row]));
   let budget = totalBodyBudget;
+  const written = new Set();
   for (const article of articles) {
     if (budget <= 0) break;
     const html = newBodies[article.id];
@@ -792,7 +803,20 @@ function buildPayload(
     payload[bodyKey(article.id)] = body;
     const row = rowsById.get(article.id);
     if (row) row.bodyKey = bodyFingerprint(body);
+    written.add(article.id);
     budget -= body.length;
+  }
+
+  // A body the budget skipped keeps whatever `bodyKey` it had. That is a permanent staleness:
+  // the merge compares the *new* content's fingerprint with the stored one, so it re-queues the
+  // body on every refresh, and the budget — consumed newest-first every run — skips it again.
+  // The article would show its old cached body forever while each refresh re-attempted the same
+  // write. Dropping the key makes it degrade honestly to the excerpt and converge once there is
+  // room, which is what the budget's "newest first" policy is meant to express.
+  for (const article of articles) {
+    if (!newBodies[article.id] || written.has(article.id)) continue;
+    const row = rowsById.get(article.id);
+    if (row) delete row.bodyKey;
   }
   return payload;
 }
@@ -809,12 +833,21 @@ async function graveDroppedRows(rows) {
   try {
     const data = await extApi.storage.local.get('articleGraves');
     const graves = sanitizeArticleGraves(data.articleGraves);
+    // These tombstones are machine-generated (a quota stage dropped the rows), so they go to the
+    // *front* of the map exactly like the retention/cleanup ones in `addArticleGraves`. Appending
+    // them at the tail made a quota event evict the oldest entries — which are the user's own
+    // deletions — and those articles came back as brand-new unread items with notifications.
+    const added = {};
     for (const row of [...rows].reverse()) {
       if (!row || !isNonEmptyString(row.id)) continue;
       delete graves[row.id];
-      graves[row.id] = isNonEmptyString(row.feedId) ? row.feedId : '';
+      added[row.id] = isNonEmptyString(row.feedId) ? row.feedId : '';
     }
-    await extApi.storage.local.set({ articleGraves: capArticleGraves(graves) });
+    const next = { ...added };
+    for (const [id, owner] of Object.entries(graves)) {
+      if (!Object.prototype.hasOwnProperty.call(next, id)) next[id] = owner;
+    }
+    await extApi.storage.local.set({ articleGraves: capArticleGraves(next) });
   } catch (_) {
     // Out of quota again — nothing more can be done from here.
   }
@@ -839,6 +872,13 @@ export function saveFeedsAndArticles(
   return enqueueStorageWrite(async () => {
     let savedArticles = articles;
     let prunedAlready = false;
+    // Bodies whose `body:<id>` entry this recovery had to delete. Pruning happens *before* the
+    // write that decides which rows survive, so a retry that then fails would leave the old rows
+    // on disk still claiming a `bodyKey` — and a matching fingerprint means "the cached body is
+    // current", so the item would never be re-fetched and would render a body that does not
+    // exist. The keys are cleared on the rows *after* the write succeeds (see below): doing it
+    // before would lose the information the retry needs.
+    const prunedBodies = new Set();
 
     try {
       await extApi.storage.local.set(buildPayload(feeds, savedArticles, newBodies, MAX_BODY_CHARS));
@@ -847,7 +887,7 @@ export function saveFeedsAndArticles(
 
       // Stage 1: drop read, unpinned articles + prune orphan bodies + tighter body cap
       savedArticles = articles.filter((a) => !a.read || isPinnedArticle(a));
-      await pruneOrphanBodies(savedArticles);
+      for (const id of await pruneOrphanBodies(savedArticles)) prunedBodies.add(id);
       prunedAlready = true;
 
       try {
@@ -862,8 +902,29 @@ export function saveFeedsAndArticles(
         const unread = savedArticles.filter((a) => !isPinnedArticle(a));
         savedArticles = [...pinned, ...unread.slice(0, Math.max(20, Math.floor(unread.length / 2)))]
           .sort((a, b) => (b.publishedAt || 0) - (a.publishedAt || 0));
-        await pruneOrphanBodies(savedArticles);
+        for (const id of await pruneOrphanBodies(savedArticles)) prunedBodies.add(id);
         await extApi.storage.local.set(buildPayload(feeds, savedArticles, null));
+      }
+    }
+
+    // Clear the `bodyKey` of every row whose cached body this recovery deleted, *after* the
+    // write that stored those rows has succeeded. Clearing it before would be wrong when that
+    // write then fails (the old rows, with their keys, are still on disk); never clearing it
+    // leaves the row claiming a body that no longer exists, and the merge treats a matching
+    // fingerprint as "cached", so the article is never re-fetched. This second write is cheap
+    // next to the bodies it just freed, and it is skipped entirely when nothing was pruned.
+    if (prunedBodies.size > 0) {
+      const cleared = savedArticles.filter(
+        (article) => article && article.bodyKey && prunedBodies.has(bodyKey(article.id))
+      );
+      if (cleared.length > 0) {
+        for (const article of cleared) delete article.bodyKey;
+        try {
+          await extApi.storage.local.set({ articles: savedArticles.map(toArticleRow) });
+        } catch (_) {
+          // Best effort: the bodies are gone either way, and the next merge re-fetches them once
+          // the fingerprints no longer match.
+        }
       }
     }
 
@@ -901,12 +962,12 @@ export async function updateUnreadBadge(articlesArg = null, filterRulesArg = nul
     let articles = articlesArg;
     let filterRules = filterRulesArg;
     let settings = settingsArg && typeof settingsArg === 'object' ? settingsArg : null;
-    if (!articles || !filterRules) {
-      const state = await getStorageState();
-      if (!articles) articles = state.articles;
-      if (!filterRules) filterRules = state.filterRules;
-      settings = state.settings;
-    }
+    // Read only what is missing. Pulling the whole store for a missing `filterRules` (the shape
+    // `maintainStorage`'s caller has) deserialised and re-hydrated every article row and the
+    // tombstone map once per refresh — the exact read this function's callers were trying to
+    // avoid by handing their rows over.
+    if (!articles) articles = (await getArticlesOnly()).articles;
+    if (!filterRules) filterRules = (await extApi.storage.local.get('filterRules')).filterRules;
     const compiled = compileFilterRules(filterRules, settings || settingsCache || await getSettings());
     let unread = 0;
     for (const a of articles) {
@@ -1016,6 +1077,7 @@ export function maintainStorage(articles = null) {
     // The article list this pass actually read, handed back so the caller's badge recompute
     // does not deserialise and re-hydrate the whole store a second time for the same rows.
     let seen = null;
+    let rules = null;
     try {
       // The article list is re-read *inside* the queued job when the caller does not hold a
       // trustworthy one. `pruneOrphanBodies` deletes every `body:<id>` whose article is not in
@@ -1025,12 +1087,16 @@ export function maintainStorage(articles = null) {
       // write queue sees.
       const list = Array.isArray(articles) ? articles : (await getArticlesOnly()).articles;
       seen = list;
-      orphans = await pruneOrphanBodies(list);
+      orphans = (await pruneOrphanBodies(list)).size;
       evicted = await trimBodyStorage(list);
+      // Handed back so the caller's badge recompute does not read the store a third time just
+      // to find the rules: `updateUnreadBadge` used to re-read *everything* whenever either
+      // argument was missing, which is exactly what passing `articles` was meant to avoid.
+      rules = (await extApi.storage.local.get('filterRules')).filterRules;
     } catch (_) {
       // Housekeeping must never break the caller.
     }
-    return { orphans, evicted, articles: seen };
+    return { orphans, evicted, articles: seen, filterRules: rules };
   });
 }
 

@@ -93,10 +93,10 @@ export const UNSAFE_ATTRIBUTES = new Set([
 //
 // This only ever runs on text with quoted values masked out (see `withQuotedValuesMasked`), so
 // the `[\s/]` separator really is an attribute separator and a space inside a title is not.
-const EVENT_ATTR_RE = /(?:^|[\s/]+)on[a-z0-9_-]+(?:\s*=\s*(?:"[^"]*"|'[^']*'|[^\s><]+)?)?/gi;
+const EVENT_ATTR_RE = /(?:^|[\s/])on[a-z0-9_-]+(?:[ \t\n\r\f]{0,16}=[ \t\n\r\f]{0,16}(?:"[^"]*"|'[^']*'|[^\s><]+)?)?/gi;
 // `class` is dropped from feed markup: article HTML must not reach into the reader's own
 // class namespace (a feed could otherwise paint `.modal-backdrop` or `.toast` over the UI).
-const CLASS_ATTR_RE = /(?:^|[\s/]+)class\s*=\s*(?:"[^"]*"|'[^']*'|[^\s/>]+)/gi;
+const CLASS_ATTR_RE = /(?:^|[\s/])class[ \t\n\r\f]{0,16}=[ \t\n\r\f]{0,16}(?:"[^"]*"|'[^']*'|[^\s/>]+)/gi;
 // Value is optional so valueless boolean attributes such as <video autoplay> are dropped
 // too; the lookahead keeps longer names (e.g. `background-position`) from being truncated.
 //
@@ -104,9 +104,18 @@ const CLASS_ATTR_RE = /(?:^|[\s/]+)class\s*=\s*(?:"[^"]*"|'[^']*'|[^\s/>]+)/gi;
 // on its own and left `=/submit` behind as an orphan token on the rebuilt tag. Only `>` ends a
 // value, exactly as in the scanner.
 const UNSAFE_ATTR_RE = new RegExp(
-  `(?:^|[\\s/]+)(?:${[...UNSAFE_ATTRIBUTES].join('|')})(?=\\s*=|\\s|\\/?>|$)(?:\\s*=\\s*(?:"[^"]*"|'[^']*'|[^\\s><]+))?`,
+  `(?:^|[\\s/])(?:${[...UNSAFE_ATTRIBUTES].join('|')})(?=[ \\t\\n\\r\\f]{0,16}=|[ \\t\\n\\r\\f]|\\/?>|$)(?:[ \\t\\n\\r\\f]{0,16}=[ \\t\\n\\r\\f]{0,16}(?:"[^"]*"|'[^']*'|[^\\s><]+))?`,
   'gi'
 );
+
+// Name-level strips applied to a rebuilt `<a>`/`<img>`. They are always run through
+// `withQuotedValuesMasked`, so the bare-value branch is unreachable in practice — but it still
+// has to exclude `"`, because a class that accepts a quote turns a stray pass into
+// `alt="Encoding and ` (an unterminated attribute that swallows the rest of the article).
+const TARGET_ATTR_RE = /(?:^|[\s/])target[ \t\n\r\f]{0,16}=[ \t\n\r\f]{0,16}(?:"[^"]*"|'[^']*'|[^\s/>"]+)/gi;
+const REL_ATTR_RE = /(?:^|[\s/])rel[ \t\n\r\f]{0,16}=[ \t\n\r\f]{0,16}(?:"[^"]*"|'[^']*'|[^\s/>"]+)/gi;
+const REFERRERPOLICY_ATTR_RE = /(?:^|[\s/])referrerpolicy[ \t\n\r\f]{0,16}=[ \t\n\r\f]{0,16}(?:"[^"]*"|'[^']*'|[^\s/>"]+)/gi;
+const DECODING_ATTR_RE = /(?:^|[\s/])decoding[ \t\n\r\f]{0,16}=[ \t\n\r\f]{0,16}(?:"[^"]*"|'[^']*'|[^\s/>"]+)/gi;
 
 /** Quoted attribute values, matched as a unit so the masking below can hold them aside. */
 const QUOTED_VALUE_RE = /"[^"]*"|'[^']*'/g;
@@ -590,7 +599,14 @@ export function makeExcerpt(html, maxLen = 140) {
   // A body whose first window holds no visible text (e.g. a huge data-URI image) needs a full pass.
   if (!plain && src.length > EXCERPT_SCAN_LIMIT) plain = stripHtml(src);
   if (plain.length <= maxLen) return plain;
-  return `${plain.slice(0, maxLen).trim()}…`;
+  // Cut on a code-point boundary. Slicing at a UTF-16 index can split a surrogate pair, and the
+  // lone high surrogate is then *stored* as the article's excerpt and rendered as "�" — the
+  // parser's own `clampText` already guards against this, so this was the one truncation that
+  // could emit half a character.
+  let cut = maxLen;
+  const code = plain.charCodeAt(cut - 1);
+  if (code >= 0xd800 && code <= 0xdbff) cut -= 1;
+  return `${plain.slice(0, cut).trim()}…`;
 }
 
 function isAllowedUrl(rawUrl, attrName) {
@@ -679,7 +695,7 @@ function promoteLazyImageSource(attrs, baseUrl) {
     // `$'`, `` $` `` and `$$` in it are substitution patterns. A raw `"` then landed mid-tag
     // and truncated `src`, turning the rest of the URL into junk attributes.
     return attrs.replace(
-      /(?:^|[\s/])src\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)/i,
+      /(?:^|[\s/])src[ \t\n\r\f]{0,16}=[ \t\n\r\f]{0,16}(?:"[^"]*"|'[^']*'|[^\s>]+)/i,
       () => ` ${replacement}`
     );
   }
@@ -707,6 +723,26 @@ function withQuotedValuesMasked(attrs, fn) {
   return out.replace(MASKED_VALUE_RE, (whole, index) => held[Number(index)] ?? whole);
 }
 
+/**
+ * Drop trailing whitespace without `/\s+$/`.
+ *
+ * That regex is quadratic: the engine tries the anchor at every position of a whitespace run,
+ * so 40 000 trailing spaces cost 377 ms — and a rebuilt attribute string is exactly the place
+ * where a long run can appear (`<p a="1"` followed by spaces). A backwards scan is linear and
+ * does the same thing.
+ */
+function trimTrailingSpace(text) {
+  let end = text.length;
+  while (end > 0) {
+    const code = text.charCodeAt(end - 1);
+    // 0x09 tab, 0x0a LF, 0x0b VT, 0x0c FF, 0x0d CR, 0x20 space — the same set `\s` covers for
+    // the ASCII that can appear here.
+    if (code === 0x20 || (code >= 0x09 && code <= 0x0d)) end -= 1;
+    else break;
+  }
+  return end === text.length ? text : text.slice(0, end);
+}
+
 function sanitizeTagAttributes(tagName, rawAttrs, baseUrl) {
   if (!rawAttrs) return '';
 
@@ -714,21 +750,25 @@ function sanitizeTagAttributes(tagName, rawAttrs, baseUrl) {
     // `href = "x"` is one attribute with sloppy spacing. Normalising it before the name-level
     // passes is what keeps the rebuild from emitting `href` with no value at all (the passes
     // below match `name\s*=` and would have eaten the name while leaving `= "x"` behind).
-    .replace(/([a-zA-Z_:][-a-zA-Z0-9_:.]*)\s*=\s*/g, '$1=')
+    .replace(/([a-zA-Z_:][-a-zA-Z0-9_:.]{0,64})[ \t\n\r\f]{0,16}=[ \t\n\r\f]{0,16}/g, '$1=')
     .replace(EVENT_ATTR_RE, (match) => (/=\s*$/.test(match) ? '' : ' '))
     // A `=` with no name in front of it can only be the orphan of a stripped handler or of a
     // valueless attribute: an attribute always has a name, so this cannot touch anything
     // legitimate. (A quoted value can never reach it — those are masked out.)
-    .replace(/(^|[\s/])=+\s*(?:"[^"]*"|'[^']*'|[^\s><]*)/g, '$1 ')
+    .replace(/(^|[\s/])=+[ \t\n\r\f]{0,16}(?:"[^"]*"|'[^']*'|[^\s><]*)/g, '$1 ')
     .replace(CLASS_ATTR_RE, ' ')
     .replace(UNSAFE_ATTR_RE, ' '));
 
   let isFragmentHref = false;
+  // This pass reads the values it rewrites, so it runs on the *unmasked* text; every pattern
+  // below that only strips attribute *names* runs masked. The quoted alternatives come first
+  // and the bare-value branch excludes both quote characters, so a quoted value can only ever
+  // be matched as a whole.
   attrs = attrs.replace(
     // A bare value ends at whitespace, `>`, or `<` — `=` and `&` are ordinary characters in
     // it. Excluding `=` truncated every unquoted query string (`href=?q=1&x=2` became
     // `href="?q"` plus junk attributes). The scanner above already ends the run the same way.
-    /(^|[\s/]+)(href|src|xlink:href|poster|action)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'<>`]+))/gi,
+    /(^|[\s/])(href|src|xlink:href|poster|action)[ \t\n\r\f]{0,16}=[ \t\n\r\f]{0,16}(?:"([^"]*)"|'([^']*)'|([^\s"'<>`]+))/gi,
     (_match, sep, attr, dVal, sVal, uVal) => {
       const attrLower = attr.toLowerCase();
       const rawVal = (dVal ?? sVal ?? uVal ?? '').trim();
@@ -752,24 +792,22 @@ function sanitizeTagAttributes(tagName, rawAttrs, baseUrl) {
   const lowerTag = tagName.toLowerCase();
   // `<img/onerror=…>` is parsed by browsers as a real attribute, so a `/` separator is
   // accepted above; normalise it to a space so the rebuilt tag stays well-formed.
-  attrs = attrs.replace(/^[\s/]+/, ' ').replace(/\s+$/, '');
+  attrs = trimTrailingSpace(attrs.replace(/^[\s/]+/, ' '));
   if (lowerTag === 'a') {
-    attrs = attrs
-      .replace(/(?:^|[\s/]+)target\s*=\s*(?:"[^"]*"|'[^']*'|[^\s/>]+)/gi, ' ')
-      .replace(/(?:^|[\s/]+)rel\s*=\s*(?:"[^"]*"|'[^']*'|[^\s/>]+)/gi, ' ')
-      .replace(/^[\s/]+/, ' ')
-      .replace(/\s+$/, '');
+    attrs = withQuotedValuesMasked(attrs, (masked) => masked
+      .replace(TARGET_ATTR_RE, ' ')
+      .replace(REL_ATTR_RE, ' '))
+      .replace(/^[\s/]+/, ' ');
     if (!isFragmentHref) {
       attrs = `${attrs} target="_blank" rel="noopener noreferrer"`;
     }
   } else if (lowerTag === 'img') {
     attrs = promoteLazyImageSource(attrs, baseUrl);
-    attrs = attrs
-      .replace(/(?:^|[\s/]+)referrerpolicy\s*=\s*(?:"[^"]*"|'[^']*'|[^\s/>]+)/gi, ' ')
-      .replace(/(?:^|[\s/]+)decoding\s*=\s*(?:"[^"]*"|'[^']*'|[^\s/>]+)/gi, ' ')
-      .replace(/^[\s/]+/, ' ')
-      .replace(/\s+$/, '');
-    const hasLoading = /(?:^|\s)loading\s*=/i.test(attrs);
+    attrs = withQuotedValuesMasked(attrs, (masked) => masked
+      .replace(REFERRERPOLICY_ATTR_RE, ' ')
+      .replace(DECODING_ATTR_RE, ' '))
+      .replace(/^[\s/]+/, ' ');
+    const hasLoading = /(?:^|\s)loading[ \t\n\r\f]{0,16}=/i.test(attrs);
     const extra = `${hasLoading ? '' : ' loading="lazy"'} decoding="async" referrerpolicy="no-referrer"`;
     attrs = `${extra}${attrs}`;
   }

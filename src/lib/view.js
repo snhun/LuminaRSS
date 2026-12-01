@@ -243,9 +243,15 @@ export function describeActiveFilters(ui) {
   return parts;
 }
 
-/** Query state whose change means "this is a different list" (scroll resets). */
+/**
+ * Query state whose change means "this is a different list" (scroll resets).
+ *
+ * The search text is folded the same way `selectArticles` folds it, so adding a redundant space
+ * — which matches exactly the same articles — does not reset the scroll position.
+ */
 export function listContextKey(ui) {
-  return [ui.view, ui.filter, ui.timeRange, ui.sortOrder, ui.search].join(SIGNATURE_SEP);
+  const search = String(ui.search ?? '').replace(/\s+/g, ' ').trim();
+  return [ui.view, ui.filter, ui.timeRange, ui.sortOrder, search].join(SIGNATURE_SEP);
 }
 
 /** Everything a feed row paints; an unchanged key means the DOM can be kept as-is. */
@@ -386,6 +392,9 @@ export function fitColumnsToViewport(widths, viewport, limits) {
  * @param {(feedId: string) => string} input.feedTitleOf feed title lookup
  * @param {string} [input.rulesKey] fingerprint of the active rule set: the hidden view paints
  *   which rule hid each card, so an edited rule has to repaint even when the counts match
+ * @param {boolean} [input.structureOnly] cover only what decides *which* cards exist, leaving
+ *   out the per-card flags. Two calls whose structure signature matches can be reconciled by
+ *   patching those flags in place instead of rebuilding every card.
  */
 export function buildListSignature({
   lang,
@@ -398,6 +407,7 @@ export function buildListSignature({
   selectedId,
   feedTitleOf,
   rulesKey = '',
+  structureOnly = false,
 }) {
   const parts = [
     lang,
@@ -413,14 +423,20 @@ export function buildListSignature({
     parts.push(
       article.id,
       String(article.publishedAt || 0),
-      article.read ? '1' : '0',
-      article.starred ? '1' : '0',
-      article.filterExempt ? '1' : '0',
       article.title || '',
       article.excerpt || '',
       feedTitleOf(article.feedId) || '',
       highlightIds.has(article.id) ? '1' : '0'
     );
+    // The flags are appended as one more field per card, so a structure signature and a full
+    // one still share a prefix and the separator layout cannot drift.
+    if (!structureOnly) {
+      parts.push(
+        article.read ? '1' : '0',
+        article.starred ? '1' : '0',
+        article.filterExempt ? '1' : '0'
+      );
+    }
   }
   return parts.join(SIGNATURE_SEP);
 }

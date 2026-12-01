@@ -887,4 +887,82 @@ assert.deepEqual(
   'turning the cleanup off does not bring back an article the cleanup deleted'
 );
 
-console.log(`BACKGROUND TEST PASSED: subscribe, dedupe, HTML discovery, incremental refresh, 304 fast path, redirect id stability, failure bookkeeping, import, read/delete semantics, batched read/unread, immediate retention, pinned-article survival, cleanups that stay done, honest new-article counts, merge-time cleanup tombstones, hardened messages, single-fetch de-duplication, cold-start hydration, alarm settings and background notification (${fetchCount} fetches).`);
+// ---------------------------------------------------------------- 22. `found` distinguishes a no-op from a lost row
+// `changed: false` used to mean two very different things: the store already holds the requested
+// value (a successful no-op — another tab got there first) and the article is gone (a real
+// refusal). The reader treated both as failure, so it rolled the star back and toasted an error
+// for a write that had taken effect.
+{
+  const target = snapshot().articles.find((a) => a.read) || snapshot().articles[0];
+  // Already in this state: `changed: false`, but the row exists.
+  const noop = await send({ type: 'SET_ARTICLE_FLAGS', articleId: target.id, read: Boolean(target.read) });
+  assert.equal(noop.ok, true, 'setting the value a row already has succeeds');
+  assert.equal(noop.changed, false, 'and reports no change');
+  assert.equal(noop.found, true, 'but says the article was found, so the caller must not roll back');
+
+  const missing = await send({ type: 'SET_ARTICLE_FLAGS', articleId: 'art_does-not-exist', read: true });
+  assert.equal(missing.ok, true, 'the message itself is valid');
+  assert.equal(missing.found, false, 'an unknown id is reported as not found');
+
+  // Same contract for the batched path: all-already-read is a no-op, not a refusal.
+  const readIds = snapshot().articles.filter((a) => a.read).map((a) => a.id).slice(0, 3);
+  if (readIds.length > 0) {
+    const batchNoop = await send({ type: 'MARK_ARTICLES_READ', articleIds: readIds });
+    assert.equal(batchNoop.changed, 0, 'already-read ids change nothing');
+    assert.equal(batchNoop.found, readIds.length, 'but every one of them was found');
+  }
+  const batchMissing = await send({ type: 'MARK_ARTICLES_READ', articleIds: ['art_nope_1', 'art_nope_2'] });
+  assert.equal(batchMissing.found, 0, 'ids that are all gone report found: 0');
+}
+
+// ---------------------------------------------------------------- 23. untrusted titles never throw
+// `(title || '').trim()` threw `"(title || \"\").trim is not a function"` on a non-string payload,
+// and on the import path one bad row aborted the whole file — losing every other subscription.
+{
+  const before = snapshot().feeds.length;
+  routes.set('https://blog.example/rss2', feedResponse(rss('Blog Two', twoItems)));
+  const weird = await send({ type: 'ADD_FEED', payload: { url: 'https://blog.example/rss2', title: 42, folder: 7 } });
+  assert.equal(weird.ok, true, 'a numeric title is ignored rather than thrown');
+  assert.equal(typeof weird.feed.title, 'string', 'the stored title is a string');
+  assert.equal(weird.feed.folder, '', 'and a numeric folder becomes empty');
+  assert.equal(snapshot().feeds.length, before + 1, 'the subscription is created');
+
+  const imported = await send({
+    type: 'IMPORT_FEEDS',
+    entries: [
+      { url: 'https://import.test/a', title: 7, folder: {} },
+      { url: 'https://import.test/b', title: 'B' },
+    ],
+  });
+  assert.equal(imported.ok, true, 'one malformed row does not abort the import');
+  assert.equal(imported.added, 2, 'and every valid feed in the file is still imported');
+}
+
+// ---------------------------------------------------------------- 24. import replies distinguish duplicates from an empty file
+// Re-importing your own OPML used to answer `added: 0`, which the UI reported as "no feeds in
+// this file".
+{
+  const again = await send({
+    type: 'IMPORT_FEEDS',
+    entries: [{ url: 'https://import.test/a' }, { url: 'https://import.test/b' }],
+  });
+  assert.equal(again.added, 0, 'nothing new is added');
+  assert.equal(again.skippedDuplicates, 2, 'and the duplicates are counted, not silently dropped');
+
+  const empty = await send({ type: 'IMPORT_FEEDS', entries: [] });
+  assert.equal(empty.added, 0);
+  assert.equal(empty.skippedDuplicates, 0, 'an empty file reports no duplicates either');
+}
+
+// ---------------------------------------------------------------- 25. deleting a feed that is already gone writes nothing
+{
+  const before = snapshot().feeds.length;
+  const snapshotBefore = JSON.stringify(store.get('articles') || []);
+  const gone = await send({ type: 'DELETE_FEED', feedId: 'feed_never_existed' });
+  assert.equal(gone.ok, true, 'the message is accepted');
+  assert.equal(gone.deleted, false, 'but nothing was deleted');
+  assert.equal(snapshot().feeds.length, before, 'the feed list is untouched');
+  assert.equal(JSON.stringify(store.get('articles') || []), snapshotBefore, 'and the article array is not rewritten');
+}
+
+console.log(`BACKGROUND TEST PASSED: subscribe, dedupe, HTML discovery, incremental refresh, 304 fast path, redirect id stability, failure bookkeeping, import, read/delete semantics, batched read/unread, immediate retention, pinned-article survival, cleanups that stay done, honest new-article counts, merge-time cleanup tombstones, hardened messages (including non-string titles), found-vs-changed flag replies, duplicate-aware import replies, no-op deletes that write nothing, single-fetch de-duplication, cold-start hydration, alarm settings and background notification (${fetchCount} fetches).`);

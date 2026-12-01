@@ -77,6 +77,41 @@ for (const pattern of ['/^Rust|Go$/', '/(ab){2}/', '/\\d{4}-\\d{2}/', '/广告|�
   assert.deepEqual(compiled.problems, [], `${pattern} must not be reported as a problem`);
 }
 
+// 1b. Zero-width group syntax cannot launder a flat run past the guard.
+//
+// The run counter measured the *raw length* of the gap between two quantifiers, so `(?:)` — three
+// characters that consume nothing — counted as required text and reset it. Measured on a
+// 200-character title: `/a+(?:)a+(?:)a+b/` took 586 ms as a regex, and the four-group spelling
+// took 23 s. Both were accepted; both freeze the reader and the worker, which is the exact
+// failure this guard exists to prevent.
+for (const pattern of [
+  '/a+(?:)a+(?:)a+b/',
+  '/a+(?:)a+(?:)a+(?:)a+b/',
+  '/(?:a+)(?:a+)(?:a+)b/',
+  '/a+()a+()a+b/',
+  '/a+\\s*a+\\s*a+b/',
+]) {
+  const compiled = ruleFor(pattern);
+  assert.equal(
+    compiled.all[0]?.matcher.type,
+    'substring',
+    `${pattern} is a flat quantifier run disguised with zero-width syntax and must be refused`
+  );
+  assert.equal(compiled.problems[0]?.reason, 'unsafe', `${pattern} must be reported as unsafe`);
+  const started = Date.now();
+  isArticleHidden(article('a'.repeat(200)), compiled);
+  assert.ok(Date.now() - started < 200, `${pattern} must not backtrack`);
+}
+
+// …while a real required character between the quantifiers still makes the pattern safe. The
+// guard cannot simply reject every run of three quantifiers: ordinary patterns look like this,
+// and the shipped digest rule contains `\s*#?\s*\d+`.
+for (const pattern of ['/a+b+c/', '/a.*b.*c/', '/\\s*#?\\s*\\d+/']) {
+  const compiled = ruleFor(pattern);
+  assert.equal(compiled.all[0]?.matcher.type, 'regex', `${pattern} must stay a regex`);
+  assert.deepEqual(compiled.problems, [], `${pattern} must not be reported`);
+}
+
 // A *bounded* outer quantifier is not a nested bomb: `(a+){2}` repeats a fixed number of times.
 // The old guard accepted `{` of any kind after a group, so this safe pattern was downgraded to
 // the literal text "/(a+){2}/", which never occurs in a title — the rule matched nothing and the
@@ -400,4 +435,4 @@ assert.equal(unknownIcon.getAttribute('data-icon-unknown'), 'nope', 'and is tagg
   );
 }
 
-console.log('FILTER REGRESSIONS PASSED: ReDoS guard on ungrouped quantifier runs (timed) + bounded-group and shipped-pack safety, unsafe/syntax/flags descriptors and flag honouring (v/y refused, g/d dropped, no forced i), already-read hit counting, compile-key/compiler agreement (feedId 0 vs "0", pattern 0), untruncated regex haystack, unchanged hide/highlight/ingestion behaviour, formatFileSize boundaries, refreshSummary/importResultMessage interpolation, one-pass t(), OPML htmlUrl gate + control-character round trip, and icon re-hydration + unknown-name fallback verified.');
+console.log('FILTER REGRESSIONS PASSED: ReDoS guard on ungrouped quantifier runs (timed) + zero-width-group disguises + bounded-group and shipped-pack safety, unsafe/syntax/flags descriptors and flag honouring (v/y refused, g/d dropped, no forced i), already-read hit counting, compile-key/compiler agreement (feedId 0 vs "0", pattern 0), untruncated regex haystack, unchanged hide/highlight/ingestion behaviour, formatFileSize boundaries, refreshSummary/importResultMessage interpolation, one-pass t(), OPML htmlUrl gate + control-character round trip, and icon re-hydration + unknown-name fallback verified.');
