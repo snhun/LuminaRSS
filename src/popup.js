@@ -11,14 +11,14 @@ import {
 import {
   getStorageState,
   applyFlagsTable,
-  normalizeFeedUrl,
+  feedDedupeKey,
   normalizeFeedInputUrl,
   STORAGE_DATA_KEYS,
   MAX_FEEDS,
 } from './lib/storage.js';
 import { compileFilterRules } from './lib/filters.js';
 import { hydrateIcons, setIcon, themeIconName } from './lib/icons.js';
-import { collectUnread } from './lib/view.js';
+import { collectUnread, formatBadgeCount } from './lib/view.js';
 import {
   setLanguage,
   getLanguage,
@@ -45,6 +45,7 @@ const els = {
   articleList: document.getElementById('articleList'),
   emptyState: document.getElementById('emptyState'),
   emptyText: document.getElementById('emptyText'),
+  retryLoadBtn: document.getElementById('retryLoadBtn'),
   toast: document.getElementById('toast'),
 };
 
@@ -57,6 +58,109 @@ let detectionRan = false;
 let reloadPending = null;
 let reloadDirty = false;
 let lastI18nLang = '';
+// Did a read ever succeed, and what did the most recent one fail with? Without the pair a failed
+// read paints the initial, empty `state` — the "you have no subscriptions" copy — and the unread
+// badge disappears with it, which is exactly how a storage failure used to be reported.
+let loadedOnce = false;
+let loadFailure = null;
+// Feed identities the store itself confirmed as already subscribed (an `ALREADY_EXISTS` reply).
+// A successful read sees the store directly and clears this; after a failed read it is the only
+// thing that keeps that row in its 已订阅 state instead of turning clickable again.
+const confirmedSubscribed = new Set();
+let quickAddInFlight = false;
+
+/**
+ * Identities the store already holds, in the form the store dedupes on.
+ *
+ * `feedDedupeKey()` — not `normalizeFeedUrl().toLowerCase()` — is what `addFeed`,
+ * `isSameFeedUrl` (the background) and the OPML importer compare with: it drops a trailing
+ * slash and lower-cases **only the host**, because a URL's path and query are case-sensitive
+ * (RFC 3986 §6.2.2.1). The popup's own looser rule disagreed with the store in both directions:
+ * a stored `…/feed.xml/` did not match an advertised `…/feed.xml`, so the row offered 订阅 and
+ * every click only produced "该订阅源已在列表中"; a stored `…/RSS` *did* match an advertised
+ * `…/rss`, so a genuinely different feed could never be subscribed from here at all.
+ *
+ * `idBase` is the identity a feed was subscribed with. It survives redirects, so a stored feed
+ * whose download URL moved still answers to the advertised address — the background checks it
+ * for the same reason.
+ */
+function collectSubscribedKeys(feeds) {
+  const keys = new Set(confirmedSubscribed);
+  for (const feed of feeds) {
+    if (!feed) continue;
+    for (const candidate of [feed.url, feed.idBase]) {
+      const key = feedDedupeKey(candidate);
+      if (key) keys.add(key);
+    }
+  }
+  return keys;
+}
+
+/**
+ * Paint a detected-feed button in one of its idle states.
+ *
+ * `subscribing` is transitional and owned by the click handler. Both idle states are re-derived
+ * from the store on every repaint, so this is the single place the label/disabled/emphasis
+ * combination is decided — the failure paths used to restore only `disabled` and left the
+ * button looking like a secondary action instead of the primary one.
+ */
+function paintDetectedButton(btn, subscribed) {
+  btn.disabled = subscribed;
+  btn.className = subscribed ? 'btn btn-sm' : 'btn btn-primary btn-sm';
+  btn.textContent = subscribed ? t('subscribed') : t('subscribe');
+}
+
+/**
+ * Identity of the focused row inside `container`, so a rebuild can put the focus back.
+ *
+ * `replaceChildren()` throws every row away and a browser then moves the focus to `<body>`. The
+ * reader page restores its sidebar row and its article card this way; the popup repaints on
+ * *every* storage change (another tab marking one article read is enough), so a keyboard user
+ * lost their place constantly. `attr` is the data attribute that identifies a row.
+ */
+function focusedRowKey(container, attr) {
+  const active = document.activeElement;
+  if (!active || typeof active.closest !== 'function') return '';
+  const row = active.closest(`[${attr}]`);
+  if (!row) return '';
+  // Only a row of *this* container: the two lists rebuild independently, so one must never hand
+  // its (stale) focus identity to the other.
+  for (let node = row; node; node = node.parentNode) {
+    if (node === container) return row.getAttribute(attr) || '';
+  }
+  return '';
+}
+
+/**
+ * Re-focus the rebuilt equivalent of the row that had the focus.
+ *
+ * A row that came back disabled (the detected feed just became 已订阅) cannot take focus in a
+ * browser, so it is skipped: a no-op `focus()` would look like success while the keyboard
+ * position is still lost.
+ */
+function restoreRowFocus(container, attr, key) {
+  if (!key) return;
+  const next = container.querySelector(`[${attr}="${CSS.escape(key)}"]`);
+  if (next && !next.disabled) next.focus?.({ preventScroll: true });
+}
+
+/**
+ * Record a failed store read and decide what the user sees.
+ *
+ * With no snapshot yet, rendering `state` would claim the account is empty; the error state
+ * (copy + retry button, see `renderAllUnsafe`) is the only honest thing to paint.
+ *
+ * With a snapshot already on screen the previous render is kept: it is still the best data
+ * available, and replacing it with an error panel would throw away what the user is reading.
+ * No toast either — a read can fail right after a successful write whose own toast is still up,
+ * and "操作失败" would then claim the add failed when it did not. The next storage event, the
+ * toolbar 刷新 button or the next popup open reads again.
+ */
+function noteLoadFailure(err) {
+  loadFailure = err || new Error('storage read failed');
+  if (loadedOnce) return;
+  renderAll();
+}
 
 function updateThemeButton() {
   const mode = state.settings.theme || 'system';
@@ -82,6 +186,10 @@ function renderAllUnsafe() {
   els.langToggleBtn.textContent = languageSwitchLabel();
   updateThemeButton();
 
+  // Captured before any list is rebuilt; see restoreRowFocus().
+  const focusedArticleId = focusedRowKey(els.articleList, 'data-article-id');
+  const focusedDetectedIndex = focusedRowKey(els.detectedList, 'data-detected-index');
+
   const feedMap = new Map(state.feeds.map((f) => [f.id, f]));
   const { unreadCount, top: topUnread } = collectUnread(
     state.articles,
@@ -89,17 +197,14 @@ function renderAllUnsafe() {
     8
   );
 
-  if (unreadCount > 0) {
-    els.unreadBadge.hidden = false;
-    els.unreadBadge.textContent = unreadCount > 99 ? '99+' : String(unreadCount);
-  } else {
-    els.unreadBadge.hidden = true;
-  }
+  // Same formatter as the toolbar badge (`updateUnreadBadge`), so one unread count cannot read
+  // as two different numbers depending on where it is shown.
+  const badgeText = formatBadgeCount(unreadCount);
+  els.unreadBadge.hidden = badgeText === '';
+  if (badgeText) els.unreadBadge.textContent = badgeText;
 
   // Render detected feeds on current tab
-  const subscribedUrls = new Set(
-    state.feeds.map((feed) => normalizeFeedUrl(feed.url).toLowerCase()).filter(Boolean)
-  );
+  const subscribedKeys = collectSubscribedKeys(state.feeds);
   if (detectedFeeds.length > 0) {
     els.detectedSection.hidden = false;
     els.detectedTitle.textContent = t('detectedFeedsTitle');
@@ -119,16 +224,15 @@ function renderAllUnsafe() {
       info.append(titleEl, urlEl);
 
       const btn = document.createElement('button');
-      const isSub = subscribedUrls.has(normalizeFeedUrl(df.url).toLowerCase());
-      btn.className = isSub ? 'btn btn-sm' : 'btn btn-primary btn-sm';
       btn.dataset.detectedIndex = String(idx);
-      btn.textContent = isSub ? t('subscribed') : t('subscribe');
-      btn.disabled = isSub;
+      const dedupeKey = feedDedupeKey(df.url);
+      paintDetectedButton(btn, Boolean(dedupeKey) && subscribedKeys.has(dedupeKey));
 
       row.append(info, btn);
       frag.appendChild(row);
     });
     els.detectedList.replaceChildren(frag);
+    restoreRowFocus(els.detectedList, 'data-detected-index', focusedDetectedIndex);
   } else if (detectionRan) {
     // The page was inspected and advertises nothing: say so, instead of leaving the user
     // wondering whether the feature exists at all.
@@ -143,10 +247,20 @@ function renderAllUnsafe() {
   }
 
   // Render latest unread articles
+  // A read that never succeeded has no snapshot to show: report the failure and offer the retry
+  // instead of the "还没有订阅源" copy, which is what the empty initial `state` looks like. The
+  // unread count is unknown in that case, so the badge stays hidden — the error copy is what
+  // replaces its silent disappearance.
+  const loadFailed = Boolean(loadFailure) && !loadedOnce;
+  els.retryLoadBtn.hidden = !loadFailed;
   if (topUnread.length === 0) {
     els.articleList.replaceChildren();
     els.emptyState.hidden = false;
-    els.emptyText.textContent = state.feeds.length === 0 ? t('noFeedsPopup') : t('noUnreadPopup');
+    // "The store could not be read" is not the same message as "you have no subscriptions":
+    // rendering the empty-account copy for a failed read tells the user their data is gone.
+    els.emptyText.textContent = loadFailed
+      ? t('loadFailed')
+      : state.feeds.length === 0 ? t('noFeedsPopup') : t('noUnreadPopup');
   } else {
     els.emptyState.hidden = true;
     const frag = document.createDocumentFragment();
@@ -176,6 +290,7 @@ function renderAllUnsafe() {
       frag.appendChild(item);
     }
     els.articleList.replaceChildren(frag);
+    restoreRowFocus(els.articleList, 'data-article-id', focusedArticleId);
   }
 }
 
@@ -189,12 +304,19 @@ function reloadState() {
       do {
         reloadDirty = false;
         state = await getStorageState();
+        loadedOnce = true;
         setLanguage(state.settings.lang);
         applyTheme(state.settings.theme);
+        // A read that succeeded is the authority on which feeds exist: the store now shows them
+        // itself, so duplicate keys confirmed by earlier replies are no longer needed (keeping
+        // them forever would refuse to re-subscribe a feed the user deleted in the reader).
+        confirmedSubscribed.clear();
+        loadFailure = null;
         renderAll();
       } while (reloadDirty);
     } catch (err) {
       console.error('[Lumina RSS]', err);
+      noteLoadFailure(err);
     }
   };
   reloadPending = run().finally(() => {
@@ -218,19 +340,29 @@ els.detectedList.addEventListener('click', async (e) => {
     // that the feed's own title may never replace. The quick-add path below does the same.
     payload: { url: df.url, title: '', folder: '' },
   });
-  if (res?.ok) {
-    showToast(t('feedAddedSuccess', { title: res.feed?.title || df.url }));
+  // Both outcomes that mean "the store holds it" converge the row to 已订阅 *before* the reload:
+  // the repaint only happens if the read succeeds, and a failed read used to leave the button
+  // stuck on 正在订阅 (disabled, and clicking it could never do anything again). For
+  // ALREADY_EXISTS this is also the answer the reply asks for — the background may have matched
+  // a redirect target or an `idBase` identity the local comparison cannot see, so the store's
+  // verdict wins over ours whichever way our own comparison went.
+  if (res?.ok || res?.error === 'ALREADY_EXISTS') {
+    if (res.ok) showToast(t('feedAddedSuccess', { title: res.feed?.title || df.url }));
+    else showToast(t('feedAlreadyExists'));
+    paintDetectedButton(btn, true);
+    const key = feedDedupeKey(df.url);
+    // Until a read proves otherwise, remember the confirmation: any repaint that cannot re-read
+    // the store (the flags fast path below) must keep this row subscribed.
+    if (key) confirmedSubscribed.add(key);
     await reloadState();
-  } else if (res?.error === 'ALREADY_EXISTS') {
-    showToast(t('feedAlreadyExists'));
-    await reloadState();
-  } else if (res?.error === 'FEED_LIMIT') {
-    btn.disabled = false;
-    btn.textContent = t('subscribe');
+    return;
+  }
+  // Every failure path restores the button to its clickable 订阅 state, or the user would be
+  // left with a disabled control that never retries.
+  paintDetectedButton(btn, false);
+  if (res?.error === 'FEED_LIMIT') {
     showToast(t('feedLimitReached', { max: MAX_FEEDS }));
   } else {
-    btn.disabled = false;
-    btn.textContent = t('subscribe');
     showToast(t('feedFetchFailed', { error: describeFeedError(res?.error) }));
   }
 });
@@ -325,17 +457,30 @@ els.quickAddForm.addEventListener('submit', async (e) => {
     showToast(t('errorInvalidUrl'));
     return;
   }
+  // Implicit submission (Enter in the field) ignores a disabled submit button in some browsers,
+  // and two overlapping ADD_FEEDs for one address are two subscriptions to wait for, not one.
+  if (quickAddInFlight) return;
+  quickAddInFlight = true;
   els.quickAddBtn.disabled = true;
   els.quickAddBtn.textContent = t('subscribing');
-  const res = await sendMessage({
-    type: 'ADD_FEED',
-    payload: { url, title: '', folder: '' },
-  });
-  els.quickAddBtn.disabled = false;
-  els.quickAddBtn.textContent = t('subscribe');
+  let res;
+  try {
+    res = await sendMessage({
+      type: 'ADD_FEED',
+      payload: { url, title: '', folder: '' },
+    });
+  } finally {
+    // Restored before anything else can await: the reply is in, so the button has to be clickable
+    // again on every path — including a thrown send, which used to leave it on 正在订阅 forever.
+    quickAddInFlight = false;
+    els.quickAddBtn.disabled = false;
+    els.quickAddBtn.textContent = t('subscribe');
+  }
   if (res?.ok) {
     els.quickAddInput.value = '';
     showToast(t('feedAddedSuccess', { title: res.feed?.title || url }));
+    // The subscription exists whatever this read does — the button above is already usable again,
+    // so a failed reload leaves a working control instead of a permanently disabled one.
     await reloadState();
   } else if (res?.error === 'ALREADY_EXISTS') {
     showToast(t('feedAlreadyExists'));
@@ -344,6 +489,21 @@ els.quickAddForm.addEventListener('submit', async (e) => {
   } else {
     showToast(t('feedFetchFailed', { error: describeFeedError(res?.error) }));
   }
+});
+
+// The way back out of the error state: re-run the read that failed. Disabled while its own read
+// is in flight so a second click cannot queue another attempt (the button is the only affordance
+// that state offers).
+els.retryLoadBtn.addEventListener('click', () => {
+  if (els.retryLoadBtn.disabled) return;
+  els.retryLoadBtn.disabled = true;
+  reloadState()
+    .catch((err) => console.error('[Lumina RSS]', err))
+    .finally(() => {
+      // A successful reload has already hidden the button with the error state; this only keeps
+      // it usable when the read failed again.
+      els.retryLoadBtn.disabled = false;
+    });
 });
 
 // `articleFlags` is a separate key (read/star/kept live there), so a change made in another

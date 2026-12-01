@@ -48,6 +48,9 @@
       <div id="articleList" class="article-list"></div>
       <div id="emptyState" class="empty-state" hidden>
         <p id="emptyText"></p>
+        <!-- Only shown when the store could not be read at all: an error state without a way
+             back is a dead end. `data-i18n` keeps it translated (the key is reused). -->
+        <button type="button" id="retryLoadBtn" class="btn btn-sm" data-i18n="retry" hidden>重试</button>
       </div>
     </section>
   </main>
