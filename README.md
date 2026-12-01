@@ -26,7 +26,10 @@
   侧栏「被过滤」视图列出被拦下的文章、标明命中哪条规则，可逐篇「保留」；保留过的文章在列表里
   带「已免过滤」标记，点一下即可恢复过滤。
   只有结尾确实是正则标志的 `/…/i` 才按正则解释，`/r/programming` 这类路径按普通关键词匹配；
-  会引起灾难性回溯的写法（`(a+)+`、`(a|aa)+`）自动降级为普通关键词，不会卡住界面。
+  会引起灾难性回溯的写法（`(a+)+`、`(a|aa)+`，以及 `a+a+a+a+b` 这种**不加括号**的连续量词）
+  自动降级为普通关键词，不会卡住界面。
+  大小写由你写的标志决定：`/ABC/` 只匹配大写，`/abc/i` 才忽略大小写（旧版一律强制 `i`）。
+  `v`/`y` 标志会被拒绝而不是悄悄丢掉——去掉它们会改变语义；`g`/`d` 可以安全忽略。
 - **三栏阅读器**：订阅源分组、未读与收藏视图、实时搜索、时间范围筛选、文章列表分页。
   三栏宽度可**拖动分配**（双击分隔条恢复默认），第二栏的搜索与筛选默认折叠、点三角展开，
   正文宽度与字号均可调，订阅源图标可一键关闭改用统一灰色 RSS 图标，深浅色可跟随系统。
@@ -94,8 +97,11 @@ It is built for subscribing: no account, no server, no recommendation feed — e
   A **Filtered** view lists what the rules removed, names the matching rule, and lets you keep individual
   articles; kept ones carry a "Kept" chip in the list and can be filtered again with one click.
   Only a `/…/i` whose tail really is a flag set is read as a regex — `/r/programming` stays a plain
-  keyword — and patterns that would backtrack catastrophically (`(a+)+`, `(a|aa)+`) fall back to a
-  literal search instead of freezing the UI.
+  keyword — and patterns that would backtrack catastrophically (`(a+)+`, `(a|aa)+`, and the
+  **un-grouped** `a+a+a+a+b` shape) fall back to a literal search instead of freezing the UI.
+  Case sensitivity is yours to choose: `/ABC/` matches upper case only, `/abc/i` ignores case (older
+  versions forced `i` on every rule). The `v`/`y` flags are refused rather than silently dropped,
+  because removing them changes what the rule means; `g`/`d` are safely ignored.
 - **Three-pane reader**: folders, unread and starred views, live search, time-range filters, a paged article list.
   Drag the dividers to rebalance the panes (double-click to reset), collapse the second pane's filters,
   tune article width and font size, and optionally replace feed icons with a neutral RSS glyph.
@@ -240,6 +246,22 @@ node scripts/build.mjs            # 产出 dist/ 下的 Chromium 与 Firefox 包
 - **刷新间隔有上限**（`REFRESH_INTERVAL_LIMITS`，5–20160 分钟）。`chrome.alarms` 接受任意正数，
   所以存成 `1e12` 分钟会创建一条永远不会触发的定时器：设置显示"开着"，阅读器却再也不刷新，
   而且没有任何地方会报错。超出范围一律按「仅手动」处理，与 `sanitizeSettings` 的判定保持一致。
+- **每一条删除路径都必须留墓碑**（`articleGraves`）。订阅源会一直重复列出它发布过的条目，所以
+  "删掉"只是删掉我们这份副本；没有墓碑，下一轮刷新就会把它当新文章重新抓回来，未读徽标跳一下、
+  桌面通知再弹一次。保留上限（`maxArticlesPerFeed`）此前是唯一不留墓碑的路径，因此把上限调小再
+  调大，已经读过的文章会以**未读**身份复活。现在裁剪与合并时的淘汰都会记录墓碑；而订阅源一次
+  给出、我们从未存过的溢出条目**不**记墓碑——否则一个高产源每轮刷新都会把 2 万条的墓碑上限刷满。
+- **正文变更用指纹判断，不是用摘要**。摘要只有 140 字，正文深处的编辑看不见，旧缓存会永远留在
+  屏幕上。行数据上记一个"长度 + 32 位哈希"的指纹（写盘时按**实际存储的**正文算），刷新时比对，
+  命中才重写正文缓存。碰撞的后果与今天的行为相同（某一篇的正文不更新），代价可以接受。
+- **`importFeedList` 逐条刷新导入的订阅源，而不是发起整表刷新**。整表刷新会去重进
+  `activeFullRefresh` 并把**已经在跑**的那个任务返回给调用方；而那个任务的订阅源列表是导入提交
+  之前快照的，永远看不到新订阅，之后也没有任何东西会重跑。手动模式下它们会一直是空的。
+- **`maintainStorage()` 在写入队列内部重新读一次文章列表**。它按传入的列表删除"孤儿"正文，
+  而列表若在队列外快照，一个并发写入刚存下的正文就会被当成孤儿删掉——而且永久删掉，因为未变更的
+  条目永远不会重新抓取。
+- **`configureAlarm` 每次都先查闹钟是否存在，再信缓存**。只按"缓存值相同"提前返回，会让一个丢失的
+  闹钟永远不被重建：设置显示"开着"，却没有任何定时器，只有改成另一个间隔才会恢复。
 
 ## 许可证 / License
 
