@@ -17,6 +17,7 @@ import {
   matchingHideRules,
   ruleMatchesArticle,
   sanitizeFilterRules,
+  getArticleSearchText,
 } from '../src/lib/filters.js';
 import {
   MESSAGES,
@@ -359,5 +360,44 @@ assert.equal(warnings.length, 1, 'one warning per unknown name, not one per rend
 assert.ok(warnings[0].includes('nope'), 'and it names the icon');
 assert.ok(unknownIcon.childNodes.length > 0, 'the fallback has geometry');
 assert.equal(unknownIcon.getAttribute('data-icon-unknown'), 'nope', 'and is tagged for the test/DOM');
+
+/* ------------------------------------------------- whitespace folding is unchanged */
+
+// The search haystack folds every whitespace run to one space. That pass is now guarded (test
+// first, replace only when there is something to fold) and the redundant `all` copy — a second
+// full lowercase pass that nothing ever read — is gone. The guard MUST be byte-identical to the
+// unconditional replace, including the non-global-vs-global trap: `replace` with a non-global
+// regex rewrites only the FIRST match, which silently left runs unfolded.
+{
+  const fold = (s) => s.replace(/\s+/g, ' ').toLowerCase();
+  const cases = [
+    'Title\nExcerpt\nAuthor',
+    'A title that\nwraps',
+    'A  double  spaced',
+    'tabs\there\tand\tthere',
+    'CRLF\r\ninside',
+    '  both  ',
+    '中文\n\n多行   内容',
+    'form\ffeed',
+    'no whitespace at all',
+    '',
+  ];
+  for (const title of cases) {
+    const article = { title, excerpt: 'a  b', author: 'x\ty' };
+    assert.equal(
+      getArticleSearchText(article),
+      fold(`${title}\na  b\nx\ty`),
+      `the folded haystack matches an unconditional replace for ${JSON.stringify(title)}`
+    );
+  }
+  // The excerpt and author are part of the haystack; a run inside either must fold too.
+  assert.equal(getArticleSearchText({ title: 't', excerpt: 'a\n\nb', author: '' }), fold('t\na\n\nb\n'));
+  // The haystack is `title\nexcerpt\nauthor`, so an empty author leaves a trailing separator
+  // that folds to a trailing space. Compare against the reference fold rather than a guess.
+  assert.equal(
+    getArticleSearchText({ title: 't', excerpt: '', author: 'A\tB' }),
+    fold('t\n\nA\tB')
+  );
+}
 
 console.log('FILTER REGRESSIONS PASSED: ReDoS guard on ungrouped quantifier runs (timed) + bounded-group and shipped-pack safety, unsafe/syntax/flags descriptors and flag honouring (v/y refused, g/d dropped, no forced i), already-read hit counting, compile-key/compiler agreement (feedId 0 vs "0", pattern 0), untruncated regex haystack, unchanged hide/highlight/ingestion behaviour, formatFileSize boundaries, refreshSummary/importResultMessage interpolation, one-pass t(), OPML htmlUrl gate + control-character round trip, and icon re-hydration + unknown-name fallback verified.');
