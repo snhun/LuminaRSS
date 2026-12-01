@@ -4,6 +4,18 @@
  * unquoted & entity-encoded javascript: URLs) and CSS UI-spoofing (inline styles and
  * `class`, which would otherwise let a feed paint the reader's own chrome), while
  * operating strictly inside tag boundaries so code snippets in <pre>/<code> stay intact.
+ *
+ * Two invariants this file is built around, both of which used to be violated:
+ *
+ *  1. **A quoted attribute value is data, never markup.** Every attribute pass below runs on
+ *     the tag with its quoted values masked out. Running the name-level passes on the raw
+ *     text made `/online-banking` look like an `on*` handler and `title="part one"` lose its
+ *     "one", so ordinary English in a title and every URL with an `on`-prefixed path segment
+ *     were silently corrupted.
+ *  2. **Nothing is passed through unexamined.** The previous version bounded its scans (for
+ *     linearity) but then emitted the unparsed remainder verbatim, so a dangerous tag whose
+ *     attribute run exceeded the bound survived the pass. The bound is still there; what it
+ *     does now is *drop* the run it could not parse.
  */
 import { decodeXmlEntities } from './parser.js';
 
@@ -24,6 +36,36 @@ export const FORBIDDEN_TAGS = new Set([
 ]);
 
 /**
+ * The subset of `FORBIDDEN_TAGS` whose content is *text* rather than markup.
+ *
+ * Dropping just the tag is enough for `<svg>` or `<template>`: what is inside them is markup,
+ * and the same walk vets it on the next iteration. For these, the content cannot be vetted at
+ * all — a browser does not parse it — so it has to be removed together with the tag.
+ */
+const RAW_TEXT_TAGS = new Set([
+  'script', 'style', 'noscript', 'plaintext', 'xmp', 'listing', 'noembed', 'noframes',
+]);
+/**
+ * Raw-text elements whose content is never readable prose.
+ *
+ * When one of these is *unclosed*, a browser runs it to the end of the document and displays
+ * nothing of it, so the sanitizer does the same — the alternative is leaking the script source
+ * into the article as visible text. The rest of the family (`<xmp>`, `<listing>`, …) is dropped
+ * tag-only so a truncated body keeps the prose that follows it.
+ */
+const CODE_RAW_TEXT_TAGS = new Set(['script', 'style', 'noscript']);
+/**
+ * Forbidden elements whose content a browser never renders, although it *is* parsed as markup.
+ *
+ * `<template>` is the only one: its children live in a document fragment that is not displayed.
+ * Dropping the tag alone left the text behind, so the excerpt read "a hidden" for
+ * `<p>a</p><template>hidden</template>` and the article body showed the template's contents —
+ * which the reader's DOM scrubber, removing the element and its subtree, then deleted. The two
+ * layers have to agree, so the content goes with the tag here as well.
+ */
+const UNRENDERED_CONTENT_TAGS = new Set(['template']);
+
+/**
  * Attributes that can execute script, pull remote styles, or hijack navigation.
  * Shared with the reader's DOM scrubber (which additionally drops every `on*` handler).
  */
@@ -35,23 +77,6 @@ export const UNSAFE_ATTRIBUTES = new Set([
   'ping', 'attributionsrc',
 ]);
 
-const TAG_ALT = [...FORBIDDEN_TAGS].join('|');
-const UNSAFE_ATTR_ALT = [...UNSAFE_ATTRIBUTES].join('|');
-// The attribute run inside a dangerous tag is bounded. Unbounded `[^>]*` on a body that never
-// closes the tag (`<script` repeated) made every occurrence scan to the end of the document,
-// which is quadratic in the very pass that runs before the sanitizer on every excerpt.
-const DANGEROUS_BLOCK_RE = new RegExp(`<\\s*(${TAG_ALT})\\b[^>]{0,4096}>[\\s\\S]*?<\\/\\s*\\1\\s*>`, 'gi');
-const DANGEROUS_SELF_RE = new RegExp(`<\\s*\\/?\\s*(?:${TAG_ALT})\\b[^>]{0,4096}\\/?>`, 'gi');
-// Value is optional so valueless boolean attributes such as <video autoplay> are dropped
-// too; the lookahead keeps longer names (e.g. `background-position`) from being truncated.
-//
-// A `/` is allowed inside a bare value (`formaction=/submit`): excluding it made the name match
-// on its own and left `=/submit` behind as an orphan token on the rebuilt tag. Only `>` ends a
-// value, exactly as in the scanner.
-const UNSAFE_ATTR_RE = new RegExp(
-  `(?:^|[\\s/]+)(?:${UNSAFE_ATTR_ALT})(?=\\s*=|\\s|\\/?>|$)(?:\\s*=\\s*(?:"[^"]*"|'[^']*'|[^\\s><]+))?`,
-  'gi'
-);
 // Event handlers, with three details the plain `on\w+="…"` form misses:
 //   * the value may be empty (`onload=`), and leaving that attribute in rebuilds the tag with a
 //     handler slot a later pass would have to trust — so the empty form is stripped too, and
@@ -65,36 +90,154 @@ const UNSAFE_ATTR_RE = new RegExp(
 // The `=` and its value are optional: `onload` with no value at all is still an attribute to
 // the browser (an empty handler), and requiring the `=` left `onload formaction=…` completely
 // untouched — the handler survived on a rebuilt tag.
+//
+// This only ever runs on text with quoted values masked out (see `withQuotedValuesMasked`), so
+// the `[\s/]` separator really is an attribute separator and a space inside a title is not.
 const EVENT_ATTR_RE = /(?:^|[\s/]+)on[a-z0-9_-]+(?:\s*=\s*(?:"[^"]*"|'[^']*'|[^\s><]+)?)?/gi;
-/**
- * Remove handler attributes, swallowing the gap a valueless one leaves behind.
- *
- * `onload` with no value consumes only the name, so the following `=value` stayed behind as a
- * bare token (`<keygen onload formaction=x>` became `<keygen =x>`). That is inert to a browser
- * but it is markup nobody wrote, so the stray `=` and its value go too.
- */
-function stripEventAttributes(attrs) {
-  return attrs
-    .replace(EVENT_ATTR_RE, (match) => (/=\s*$/.test(match) ? '' : ' '))
-    // A `=` with no name in front of it can only be the orphan of a stripped handler: an
-    // attribute always has a name, so this cannot touch anything legitimate.
-    .replace(/(^|[\s/])=+\s*(?:"[^"]*"|'[^']*'|[^\s><]*)/g, '$1 ');
-}
 // `class` is dropped from feed markup: article HTML must not reach into the reader's own
 // class namespace (a feed could otherwise paint `.modal-backdrop` or `.toast` over the UI).
 const CLASS_ATTR_RE = /(?:^|[\s/]+)class\s*=\s*(?:"[^"]*"|'[^']*'|[^\s/>]+)/gi;
-const HTML_COMMENT_RE = /<!--[\s\S]*?-->/g;
-// A CDATA section that survived the feed parser (a JSON Feed carrying XML, hand-written
-// markup). HTML has no CDATA in the body: the browser turns the marker into a bogus comment
-// that swallows everything up to the next `>`, so `<p><![CDATA[<b>x</b>]]></p>` rendered as an
-// empty paragraph. Unwrapping keeps the text, and the passes below still vet its contents.
-const CDATA_WRAPPER_RE = /<!\[CDATA\[([\s\S]*?)\]\]>/g;
-// Same bound as `DANGEROUS_BLOCK_RE` below: an unclosed `<script` must not scan to the end of
-// the body at every occurrence.
-const STRIP_BLOCK_RE = /<(script|style|noscript|iframe|object|embed|svg|math)\b[^>]{0,4096}>[\s\S]*?<\/\1>/gi;
-// Attribute values are matched with their quotes, so a legitimate `>` inside a title or a URL
-// (`<a href="…?a>b">`) does not truncate the tag and spill the rest as text.
+// Value is optional so valueless boolean attributes such as <video autoplay> are dropped
+// too; the lookahead keeps longer names (e.g. `background-position`) from being truncated.
 //
+// A `/` is allowed inside a bare value (`formaction=/submit`): excluding it made the name match
+// on its own and left `=/submit` behind as an orphan token on the rebuilt tag. Only `>` ends a
+// value, exactly as in the scanner.
+const UNSAFE_ATTR_RE = new RegExp(
+  `(?:^|[\\s/]+)(?:${[...UNSAFE_ATTRIBUTES].join('|')})(?=\\s*=|\\s|\\/?>|$)(?:\\s*=\\s*(?:"[^"]*"|'[^']*'|[^\\s><]+))?`,
+  'gi'
+);
+
+/** Quoted attribute values, matched as a unit so the masking below can hold them aside. */
+const QUOTED_VALUE_RE = /"[^"]*"|'[^']*'/g;
+// Placeholder wrapper for a masked value: control characters cannot occur in the markup we
+// scan, so a placeholder can never be confused with feed text. Same trick as `maskCdata` in
+// the parser, and for the same reason — it keeps a later pass blind to what it must not touch.
+const MASKED_VALUE_RE = /\u0000(\d+)\u0000/g;
+/** Character codes the tag scan branches on, compared as numbers to avoid per-position strings. */
+const CHAR_LT = 60;
+const CHAR_GT = 62;
+const CHAR_SLASH = 47;
+const CHAR_BANG = 33;
+const CHAR_QUESTION = 63;
+/** A tag that never closes within this distance is dropped instead of scanned to the document end. */
+const MAX_TAG_SCAN = 16_384;
+
+/**
+ * Unwrap XML CDATA so its contents are evaluated as the markup they claim to be instead of
+ * being turned into a bogus comment by the browser.
+ *
+ * Written as a cursor scan rather than `/<!\[CDATA\[([\s\S]*?)\]\]>/g`: a lazy-star pattern
+ * restarts at every unterminated marker and scans to the end of the document each time, which
+ * is quadratic — 64 KB of `<![CDATA[` took 138 ms and 5 MB (the feed ceiling) extrapolates to
+ * minutes of blocked worker. `indexOf` from an advancing position is linear for any input.
+ * An unterminated marker is dropped and its tail kept as text: the browser would otherwise
+ * swallow everything up to the next `>` as a comment and lose the article body.
+ */
+function unwrapCdataLinear(text) {
+  if (!text.includes('<![CDATA[')) return text;
+  const parts = [];
+  let i = 0;
+  for (;;) {
+    const start = text.indexOf('<![CDATA[', i);
+    if (start === -1) {
+      parts.push(text.slice(i));
+      return parts.join('');
+    }
+    const end = text.indexOf(']]>', start + 9);
+    parts.push(text.slice(i, start));
+    if (end === -1) {
+      parts.push(text.slice(start + 9));
+      return parts.join('');
+    }
+    parts.push(text.slice(start + 9, end));
+    i = end + 3;
+  }
+}
+
+/**
+ * Remove HTML comments, linearly.
+ *
+ * Same quadratic hazard as `unwrapCdataLinear`, and this one is on the ingestion path:
+ * `makeExcerpt` runs it on uncapped parser output, and 190 KB of `<!--` cost 1.3 s. An
+ * unterminated comment keeps its text (minus the marker) instead of eating the document,
+ * because a browser would treat everything after it as one comment and drop the body.
+ */
+function stripCommentsLinear(text) {
+  if (!text.includes('<!--')) return text;
+  const parts = [];
+  let i = 0;
+  for (;;) {
+    const start = text.indexOf('<!--', i);
+    if (start === -1) {
+      parts.push(text.slice(i));
+      return parts.join('');
+    }
+    const end = text.indexOf('-->', start + 4);
+    parts.push(text.slice(i, start));
+    if (end === -1) {
+      parts.push(text.slice(start + 4));
+      return parts.join('');
+    }
+    i = end + 3;
+  }
+}
+
+/**
+ * End of a raw-text element's content: the position just past its closing tag, or `null` when
+ * the document has none.
+ *
+ * `null` matters. A truncated download is exactly the case where the close tag is missing, and
+ * treating "no close tag" as "runs to EOF" threw away the rest of the article — the same
+ * swallow-the-page failure the raw-text family was removed for, just from the other side. With
+ * `null` the caller drops only the tag and re-scans the tail, which is safe because the tail is
+ * sanitised like any other markup and the tag that made it raw text is gone.
+ */
+const RAW_TEXT_END_RES = new Map();
+
+function findRawTextEnd(html, name, from) {
+  let re = RAW_TEXT_END_RES.get(name);
+  if (!re) {
+    re = new RegExp(`</${name}(?:\\s[^>]*)?>`, 'gi');
+    RAW_TEXT_END_RES.set(name, re);
+  }
+  re.lastIndex = from;
+  const match = re.exec(html);
+  return match ? match.index + match[0].length : null;
+}
+
+/**
+ * Position just past the matching close tag of an element whose content is markup, with nesting
+ * counted. Falls back to `from` when there is no close tag, so the caller drops only the tag and
+ * lets the walk continue — the content is sanitised either way.
+ */
+function skipElementSubtree(html, name, from) {
+  const re = new RegExp(`<(/?)${name}(?:\\s[^>]*)?>`, 'gi');
+  re.lastIndex = from;
+  let depth = 1;
+  let match;
+  while ((match = re.exec(html)) !== null) {
+    depth += match[1] === '/' ? -1 : 1;
+    if (depth === 0) return match.index + match[0].length;
+  }
+  return from;
+}
+
+export function escapeHtml(str) {
+  return String(str || '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+export function isSafeHttpUrl(url) {
+  if (!url) return false;
+  const decoded = decodeXmlEntities(decodeXmlEntities(String(url))).replace(/[\u0000-\u0020]+/g, '');
+  return /^https?:\/\//i.test(decoded);
+}
+
 // The tag scan is deliberately hand-written rather than one regex. The regex alternated a
 // quoted value with a bare one, which made the two overlap, and a tag that never closes
 // (`<div a0="v0" a1="v1" …` — the shape a truncated feed body takes) then had exponentially
@@ -120,33 +263,60 @@ const ATTR_VALUE_RE = /\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>"'<][^\s><]*)?/y;
 // A name glued straight onto the previous value's closing quote (`src="x"onerror=…`): the
 // browser sees a second attribute, so the scan has to reach the end of the tag to drop it.
 const GLUED_NAME_RE = /[a-zA-Z_:][-a-zA-Z0-9_:.]*/y;
-// Char codes for the three delimiters the scan branches on, compared as numbers so the inner
-// loop does not allocate a one-character string per position.
-const CHAR_LT = 60;
-const CHAR_GT = 62;
-const CHAR_SLASH = 47;
-// A tag that never closes within this distance is treated as text instead of being scanned to
-// the end of the document. Real tags are far shorter; this keeps the failure path linear.
-const MAX_TAG_SCAN = 16_384;
+
+/** True for the ASCII whitespace an end tag may carry before its `>`. */
+function isSpaceCode(code) {
+  return code === 32 || code === 9 || code === 10 || code === 13 || code === 12;
+}
 
 /**
- * Find the next `<name …>` start tag, at or after `from`.
+ * Find the next tag at or after `from`.
  *
- * The scan is a small state machine: after `<` and a name it looks for either the closing
- * `>` (end of tag) or another attribute. A quoted value is skipped as a unit, so a `>` inside
- * one stays inside it. Every position is consumed once, so the whole pass is linear.
+ * The start-tag scan is a small state machine: after `<` and a name it looks for either the
+ * closing `>` (end of tag) or another attribute. A quoted value is skipped as a unit, so a `>`
+ * inside one stays inside it. Every position is consumed once, so the whole pass is linear.
  *
  * @param {string} html
  * @param {number} from index to start looking at
- * @returns {{start: number, end: number, name: string, attrs: string, selfClose: string,
- *   suspect: boolean, gluedName: boolean}|null} `suspect` marks a tag whose markup only parses
- *   because a bare attribute value ran over a `<`, and `gluedName` one with an attribute name
- *   stuck to the previous value's closing quote. A browser reads both differently from this
- *   scan, so such a tag has to be dropped rather than rebuilt.
+ * @returns {{kind: 'start'|'end'|'drop'|'bail', start: number, end?: number, name?: string,
+ *   attrs?: string, selfClose?: string, suspect?: boolean, gluedName?: boolean}|null}
+ *   `drop` is a declaration (`<!doctype …>`, `<?xml …>`), which never belongs in article
+ *   markup. `bail` marks a start tag whose attribute run exceeded `MAX_TAG_SCAN`; the caller
+ *   drops the run rather than emitting it unexamined. `suspect` marks a tag whose markup only
+ *   parses because a bare attribute value ran over a `<`, and `gluedName` one with an attribute
+ *   name stuck to the previous value's closing quote — a browser reads both differently from
+ *   this scan, so such a tag has to be dropped rather than rebuilt.
  */
-function findStartTag(html, from) {
+function findTag(html, from) {
   let i = html.indexOf('<', from);
   while (i !== -1) {
+    if (i + 1 >= html.length) return null;
+    const next = html.charCodeAt(i + 1);
+    if (next === CHAR_BANG || next === CHAR_QUESTION) {
+      // A declaration or processing instruction. It is never article content, and the browser
+      // ignores it too, so it is consumed and dropped.
+      const close = html.indexOf('>', i);
+      if (close === -1) return null;
+      return { kind: 'drop', start: i, end: close + 1 };
+    }
+    if (next === CHAR_SLASH) {
+      // A closing tag: only its name matters, and only to decide whether it belongs to a
+      // forbidden element (a stray `</svg>` would otherwise survive as literal text).
+      TAG_NAME_RE.lastIndex = i + 2;
+      const endName = TAG_NAME_RE.exec(html);
+      if (!endName || endName.index !== i + 2) {
+        i = html.indexOf('<', i + 1);
+        continue;
+      }
+      let j = i + 2 + endName[0].length;
+      while (j < html.length && isSpaceCode(html.charCodeAt(j))) j += 1;
+      if (j >= html.length || html.charCodeAt(j) !== CHAR_GT) {
+        i = html.indexOf('<', i + 1);
+        continue;
+      }
+      return { kind: 'end', start: i, end: j + 1, name: endName[0] };
+    }
+
     TAG_NAME_RE.lastIndex = i + 1;
     const nameMatch = TAG_NAME_RE.exec(html);
     if (!nameMatch || nameMatch.index !== i + 1) {
@@ -154,7 +324,7 @@ function findStartTag(html, from) {
       continue;
     }
     let j = i + 1 + nameMatch[0].length;
-    let attrStart = j;
+    const attrStart = j;
     let suspect = false;
     // A name that began straight after a value's closing quote (`src="x"onerror=…`). The scan
     // knows this for certain, so the tag is flagged here instead of by re-parsing its attribute
@@ -167,14 +337,21 @@ function findStartTag(html, from) {
     // passes then catch. Anything else at `j` means this `<` was text (`<p>1 < 2`).
     let allowGluedName = false;
     for (;;) {
-      // Whitespace and `/` are separators; the name regex below absorbs them.
-      // Never closes (or runs absurdly long): treat this `<` as text and move on, so one
-      // truncated tag cannot swallow the rest of the document.
-      if (j >= html.length || j - i > MAX_TAG_SCAN) return null;
+      // Never closes, or runs absurdly long: the run is unparseable. It is reported as `bail`
+      // so the caller can drop it — a browser would still read it as a tag, so passing it
+      // through raw is the one option that is not allowed.
+      if (j >= html.length || j - i > MAX_TAG_SCAN) return { kind: 'bail', start: i };
       const ch = html.charCodeAt(j);
       if (ch === CHAR_GT) {
         return {
-          start: i, end: j + 1, name: nameMatch[0], attrs: html.slice(attrStart, j), selfClose: '', suspect, gluedName,
+          kind: 'start',
+          start: i,
+          end: j + 1,
+          name: nameMatch[0],
+          attrs: html.slice(attrStart, j),
+          selfClose: '',
+          suspect,
+          gluedName,
         };
       }
       // `/>` closes the tag: the slash is not an attribute separator here, and treating it as
@@ -184,7 +361,14 @@ function findStartTag(html, from) {
         // The slash is returned separately: it is markup, not an attribute, and leaving it in
         // the attribute text made the rebuilt tag end in `//>`.
         return {
-          start: i, end: j + 2, name: nameMatch[0], attrs: html.slice(attrStart, j), selfClose: '/', suspect, gluedName,
+          kind: 'start',
+          start: i,
+          end: j + 2,
+          name: nameMatch[0],
+          attrs: html.slice(attrStart, j),
+          selfClose: '/',
+          suspect,
+          gluedName,
         };
       }
       // A `<` inside an attribute run means the markup is broken. A browser ends a bare value
@@ -195,7 +379,14 @@ function findStartTag(html, from) {
         const close = html.indexOf('>', j);
         if (close === -1) return null;
         return {
-          start: i, end: close + 1, name: nameMatch[0], attrs: html.slice(attrStart, close), selfClose: '', suspect: true, gluedName,
+          kind: 'start',
+          start: i,
+          end: close + 1,
+          name: nameMatch[0],
+          attrs: html.slice(attrStart, close),
+          selfClose: '',
+          suspect: true,
+          gluedName,
         };
       }
       ATTR_NAME_RE.lastIndex = j;
@@ -206,12 +397,18 @@ function findStartTag(html, from) {
         if (!glued || glued.index !== j) {
           // Attributes this scan cannot parse. A browser would still treat `<name …>` as a tag,
           // so passing it through raw is exactly the hole that lets a handler survive; the tag
-          // is consumed to its `>` and dropped instead. If it never closes within the limit,
-          // this `<` was text after all.
+          // is consumed to its `>` and dropped instead. If it never closes, this `<` was text.
           const close = html.indexOf('>', j);
-          if (close === -1 || close - i > MAX_TAG_SCAN) return null;
+          if (close === -1 || close - i > MAX_TAG_SCAN) return { kind: 'bail', start: i };
           return {
-            start: i, end: close + 1, name: nameMatch[0], attrs: html.slice(attrStart, close), selfClose: '', suspect: true, gluedName,
+            kind: 'start',
+            start: i,
+            end: close + 1,
+            name: nameMatch[0],
+            attrs: html.slice(attrStart, close),
+            selfClose: '',
+            suspect: true,
+            gluedName,
           };
         }
         gluedName = true;
@@ -229,45 +426,99 @@ function findStartTag(html, from) {
   }
   return null;
 }
-// Excerpts never need more than a few KB of markup; cap the scan on pathological bodies.
-const EXCERPT_SCAN_LIMIT = 20_000;
-// Tag run for the plain-text excerpt: see `stripHtml`. Excluding `<` from the class is what
-// keeps it linear — a run can never contain another candidate start, so a body with no `>` at
-// all fails immediately at each `<` instead of rescanning the remainder.
-const TAG_STRIP_RE = /<[^<>]*>/g;
 
-export function escapeHtml(str) {
-  return String(str || '')
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;')
-    .replace(/'/g, '&#39;');
-}
+/**
+ * Walk every tag once, dropping forbidden elements and rebuilding the rest.
+ *
+ * One walk serves both jobs: `plainText` turns kept tags into a space (the excerpt path) while
+ * the default rebuilds them with vetted attributes (the rendering path). Sharing it is what
+ * keeps the two lists of "what is dangerous" from drifting — `stripHtml` used to carry its own
+ * nine-tag copy of `FORBIDDEN_TAGS`, and it had already fallen behind.
+ *
+ * @param {string} html comment- and CDATA-free markup
+ * @param {string} baseUrl resolves relative URLs; ignored in `plainText` mode
+ * @param {boolean} plainText emit words only
+ */
+function transformTags(html, baseUrl, plainText) {
+  // Collected into an array and joined once: a body with hundreds of tags built the result with
+  // a `+=` per tag, which is O(n²) in the number of tags for the intermediate copies.
+  const parts = [];
+  let cursor = 0;
+  let tag = findTag(html, 0);
+  while (tag) {
+    parts.push(html.slice(cursor, tag.start));
 
-export function isSafeHttpUrl(url) {
-  if (!url) return false;
-  const decoded = decodeXmlEntities(decodeXmlEntities(String(url))).replace(/[\u0000-\u0020]+/g, '');
-  return /^https?:\/\//i.test(decoded);
+    if (tag.kind === 'bail') {
+      // The run could not be parsed and a browser would still read it as a tag. Drop it whole,
+      // then resume after the next `>` (or drop the remainder when there is none) so the text
+      // that follows cannot be re-read as markup.
+      const close = html.indexOf('>', tag.start);
+      cursor = close === -1 ? html.length : close + 1;
+      tag = findTag(html, cursor);
+      continue;
+    }
+
+    const name = (tag.name || '').toLowerCase();
+    const forbidden = FORBIDDEN_TAGS.has(name);
+
+    if (forbidden && tag.kind === 'start' && RAW_TEXT_TAGS.has(name)) {
+      // Raw-text content cannot be vetted attribute by attribute because a browser does not
+      // parse it as markup at all, so a *closed* one goes with its content. An unclosed one
+      // (`<plaintext>` never has a close tag; a truncated body has none either) only loses the
+      // tag: the tail is then walked as ordinary markup and sanitised normally, which is both
+      // safe and what keeps a truncated body from losing the prose after it — except for the
+      // code-carrying members, whose tail a browser would not display anyway.
+      const rawEnd = findRawTextEnd(html, name, tag.end);
+      cursor = rawEnd === null
+        ? (CODE_RAW_TEXT_TAGS.has(name) ? html.length : tag.end)
+        : rawEnd;
+      tag = findTag(html, cursor);
+      continue;
+    }
+
+    if (forbidden && tag.kind === 'start' && UNRENDERED_CONTENT_TAGS.has(name)) {
+      // Parsed as markup but never displayed: drop the subtree so both layers agree.
+      cursor = skipElementSubtree(html, name, tag.end);
+      tag = findTag(html, cursor);
+      continue;
+    }
+
+    if (forbidden || tag.kind === 'drop') {
+      cursor = tag.end;
+      tag = findTag(html, cursor);
+      continue;
+    }
+
+    if (plainText) {
+      // Every kept tag becomes one space, so "one<br>two" reads as "one two" instead of
+      // "onetwo". An end tag is a separator too.
+      parts.push(' ');
+    } else if (tag.kind === 'end' || !tag.attrs || !tag.attrs.trim()) {
+      // A tag with no attributes at all cannot carry anything dangerous, and most tags in an
+      // article body are of that kind (`<p>`, `</div>`, `<li>`), so it is copied verbatim
+      // instead of going through the attribute passes. The self-closing slash rides along.
+      parts.push(html.slice(tag.start, tag.end));
+    } else if (tag.suspect || tag.gluedName) {
+      // dropped: a browser reads this tag's attributes differently from the scan
+    } else {
+      parts.push(`<${tag.name}${sanitizeTagAttributes(tag.name, tag.attrs, baseUrl)}${tag.selfClose}>`);
+    }
+
+    cursor = tag.end;
+    tag = findTag(html, cursor);
+  }
+  parts.push(html.slice(cursor));
+  return parts.join('');
 }
 
 function stripHtml(html) {
   if (!html) return '';
-  const noBlocks = String(html)
-    // Same reason as `sanitizeHtml`: a leftover CDATA marker would otherwise swallow text up
-    // to the next `>` and leave `]]>` in the excerpt.
-    .replace(CDATA_WRAPPER_RE, '$1')
-    // Strip comments first, exactly like `sanitizeHtml`: `<scr<!-- -->ipt>` is a script tag to
-    // the browser, and leaving the marker in made the excerpt read "scr ipt>alert(1)".
-    .replace(HTML_COMMENT_RE, '')
-    .replace(STRIP_BLOCK_RE, ' ')
-    // `<[^>]+>` looks harmless but is quadratic on a body with no `>` at all: every `<`
-    // rescans the whole remainder before failing. A truncated body of 100k `<div ` took
-    // 514 ms here — on the worker's ingestion path, for an excerpt of 140 characters. The
-    // bounded tag run below is linear and covers the same markup.
-    .replace(TAG_STRIP_RE, ' ');
-  return decodeXmlEntities(noBlocks).replace(/\s+/g, ' ').trim();
+  const text = transformTags(stripCommentsLinear(unwrapCdataLinear(String(html))), '', true);
+  return decodeXmlEntities(text).replace(/\s+/g, ' ').trim();
 }
+
+// Excerpts never need more than a few KB of markup; cap the scan on pathological bodies.
+const EXCERPT_SCAN_LIMIT = 20_000;
 
 /**
  * Cut a bounded, tag-aligned window out of an oversized body so `stripHtml` never sees
@@ -380,12 +631,42 @@ function promoteLazyImageSource(attrs, baseUrl) {
   return attrs;
 }
 
+/**
+ * Run `fn` over an attribute string with every quoted value replaced by an inert placeholder.
+ *
+ * This is the fix for the whole class of "a value was read as markup" bugs: the name-level
+ * passes (`on*`, `class`, `style`, `name = value`) only make sense between attributes, and a
+ * quoted value is one opaque datum. Without the mask, `<a href="https://ex.com/online">` was
+ * rewritten to `href="https://ex.com"` (the `/on…` looked like a handler) and
+ * `title="part one"` became `title="part "`.
+ */
+function withQuotedValuesMasked(attrs, fn) {
+  const held = [];
+  const masked = attrs.replace(QUOTED_VALUE_RE, (value) => {
+    held.push(value);
+    return `\u0000${held.length - 1}\u0000`;
+  });
+  const out = fn(masked);
+  // Nothing was masked: skip the restore pass entirely (the common case for a bare tag).
+  if (held.length === 0) return out;
+  return out.replace(MASKED_VALUE_RE, (whole, index) => held[Number(index)] ?? whole);
+}
+
 function sanitizeTagAttributes(tagName, rawAttrs, baseUrl) {
   if (!rawAttrs) return '';
 
-  let attrs = stripEventAttributes(rawAttrs)
+  let attrs = withQuotedValuesMasked(rawAttrs, (masked) => masked
+    // `href = "x"` is one attribute with sloppy spacing. Normalising it before the name-level
+    // passes is what keeps the rebuild from emitting `href` with no value at all (the passes
+    // below match `name\s*=` and would have eaten the name while leaving `= "x"` behind).
+    .replace(/([a-zA-Z_:][-a-zA-Z0-9_:.]*)\s*=\s*/g, '$1=')
+    .replace(EVENT_ATTR_RE, (match) => (/=\s*$/.test(match) ? '' : ' '))
+    // A `=` with no name in front of it can only be the orphan of a stripped handler or of a
+    // valueless attribute: an attribute always has a name, so this cannot touch anything
+    // legitimate. (A quoted value can never reach it — those are masked out.)
+    .replace(/(^|[\s/])=+\s*(?:"[^"]*"|'[^']*'|[^\s><]*)/g, '$1 ')
     .replace(CLASS_ATTR_RE, ' ')
-    .replace(UNSAFE_ATTR_RE, ' ');
+    .replace(UNSAFE_ATTR_RE, ' '));
 
   let isFragmentHref = false;
   attrs = attrs.replace(
@@ -440,57 +721,11 @@ function sanitizeTagAttributes(tagName, rawAttrs, baseUrl) {
 
 export function sanitizeHtml(rawHtml, baseUrl = '') {
   if (!rawHtml) return '';
-  let html = String(rawHtml);
-
-  // 0. Unwrap XML CDATA so its contents are evaluated as the markup they claim to be instead
-  //    of being turned into a comment by the browser.
-  html = html.replace(CDATA_WRAPPER_RE, '$1');
-
-  // 1. Remove HTML comments *first*. A comment can sit inside a tag name
-  //    (`<scr<!-- -->ipt>`): browsers join the halves and run the result, so stripping
-  //    comments afterwards re-assembled a live <script> out of a tag the pass below had
-  //    already failed to recognise.
-  html = html.replace(HTML_COMMENT_RE, '');
-
-  // 2. Remove dangerous block elements and standalone/unclosed dangerous tags
-  html = html.replace(DANGEROUS_BLOCK_RE, '');
-  html = html.replace(DANGEROUS_SELF_RE, '');
-
-  // 3. Sanitize attributes strictly inside HTML start tags (preserves text inside <pre>/<code>)
-  return rewriteStartTags(html, baseUrl);
-}
-
-/**
- * Rebuild every start tag in `html` with vetted attributes, leaving all other text alone.
- *
- * Walks tags one at a time so a tag this pass cannot parse is simply left as text rather than
- * re-scanning the rest of the document for it (which is what made the regex version
- * quadratic on input like `<div <div <div …`).
- */
-function rewriteStartTags(html, baseUrl) {
-  // Collected into an array and joined once: a body with hundreds of tags built the result with
-  // a `+=` per tag, which is O(n²) in the number of tags for the intermediate copies.
-  const parts = [];
-  let cursor = 0;
-  let tag = findStartTag(html, 0);
-  while (tag) {
-    parts.push(html.slice(cursor, tag.start));
-    // A tag whose attributes cannot be parsed is dropped whole; anything else is rebuilt. The
-    // self-closing slash is passed through so `<img …/>` stays valid markup.
-    //
-    // A tag with no attributes at all cannot carry anything dangerous, and most tags in an
-    // article body are of that kind (`<p>`, `</div>`, `<li>`), so it is copied verbatim instead
-    // of going through the attribute passes.
-    if (tag.suspect || tag.gluedName) {
-      // dropped
-    } else if (!tag.attrs.trim()) {
-      parts.push(html.slice(tag.start, tag.end));
-    } else {
-      parts.push(`<${tag.name}${sanitizeTagAttributes(tag.name, tag.attrs, baseUrl)}${tag.selfClose}>`);
-    }
-    cursor = tag.end;
-    tag = findStartTag(html, cursor);
-  }
-  parts.push(html.slice(cursor));
-  return parts.join('');
+  // Unwrap XML CDATA and strip comments *before* the tag walk, both linearly. Comments go
+  // first among the two because a comment can sit inside a tag name (`<scr<!-- -->ipt>`):
+  // browsers join the halves and run the result, so stripping comments afterwards re-assembled
+  // a live <script> out of a tag that had already been scanned past. A `>` inside a comment
+  // would also have ended the declaration run early.
+  const html = stripCommentsLinear(unwrapCdataLinear(String(rawHtml)));
+  return transformTags(html, baseUrl, false);
 }

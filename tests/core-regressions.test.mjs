@@ -1,0 +1,345 @@
+/**
+ * Regression tests for the parser / sanitizer / URL layers.
+ *
+ * Every case here is a bug that was reproduced against the shipped code and then fixed; the
+ * assertion message states the behaviour, not the implementation, so a future refactor that
+ * keeps the guarantee keeps the test. Kept in its own file so a failure names the area instead
+ * of stopping 700 unrelated checks in `extension.test.mjs`.
+ */
+import assert from 'node:assert/strict';
+
+import {
+  parseFeed,
+  decodeXmlEntities,
+  stripXmlComments,
+  MAX_ITEMS_PER_FEED,
+} from '../src/lib/parser.js';
+import { sanitizeHtml, makeExcerpt } from '../src/lib/sanitizer.js';
+import { feedDedupeKey, normalizeFeedInputUrl } from '../src/lib/url.js';
+import { describeFeedError, setLanguage } from '../src/lib/i18n.js';
+
+const BASE = 'https://article.example/post/1';
+
+/* ------------------------------------------------------------------ sanitizer: values are data */
+
+// The attribute passes used to run on the raw attribute text, so anything that looked like an
+// attribute name *inside a quoted value* was rewritten. `/online` matched the `on*` handler
+// pattern, " one" looked like a valueless attribute, and ` = ` looked like an assignment.
+const VALUE_CORRUPTION_CASES = [
+  ['<a href="https://example.com/online-banking">x</a>', 'https://example.com/online-banking'],
+  ['<a href="https://example.com/one">x</a>', 'https://example.com/one'],
+  ['<img src="https://cdn.example/only.png">', 'https://cdn.example/only.png'],
+  ['<p title="part one">x</p>', 'part one'],
+  ['<p title="see https://ex.com/one for more">x</p>', 'https://ex.com/one'],
+  ['<p title="x = y">text</p>', 'x = y'],
+  ['<p title="a class=b">text</p>', 'a class=b'],
+  ['<img alt="Pick one of them" src="/i.png">', 'Pick one of them'],
+  ['<p title="call onload=x">text</p>', 'call onload=x'],
+  ['<p data-note="on">y</p>', 'on'],
+];
+for (const [input, expected] of VALUE_CORRUPTION_CASES) {
+  const out = sanitizeHtml(input, BASE);
+  assert.ok(
+    out.includes(expected),
+    `a quoted attribute value survives verbatim (${expected}): ${JSON.stringify(input)} -> ${JSON.stringify(out)}`
+  );
+}
+// …and the corruption cannot be traded for a hole: the same shapes with real handlers.
+assert.equal(
+  sanitizeHtml('<p onclick="x()" title="part one">t</p>').includes('onclick'),
+  false,
+  'a real handler on a tag with a multi-word title is still stripped'
+);
+assert.equal(
+  sanitizeHtml('<a href="https://ex.com/one" onmouseover="x()">y</a>').includes('onmouseover'),
+  false,
+  'a handler after a value that ends in an on-word is still stripped'
+);
+// `href = "…"` is one attribute with sloppy spacing; it used to be rebuilt as a valueless
+// `href`, which silently retargeted the link.
+const sloppyHref = sanitizeHtml('<a href = "https://x.test/a">x</a>', BASE);
+assert.ok(sloppyHref.includes('href="https://x.test/a"'), `sloppy spacing keeps the value: ${sloppyHref}`);
+assert.equal(
+  sanitizeHtml('<img src = "/i.png" alt="pic">', BASE).includes('src="https://article.example/i.png"'),
+  true,
+  'sloppy spacing on src keeps the resolved value'
+);
+
+/* ------------------------------------------------------------------ sanitizer: fail closed */
+
+// Both bounded scanners used to emit the run they could not parse. A browser still reads that
+// run as a tag, so "could not parse" has to mean "drop", never "pass through".
+const LONG_ATTRS = 'a'.repeat(5000);
+const LONG_SPACES = ' '.repeat(5000);
+const FAIL_CLOSED_CASES = [
+  [`<p>x</p><script ${LONG_ATTRS}>alert(1)</script>`, 'a script tag with a >4 KB attribute run'],
+  [`<p>x</p><script${LONG_SPACES}>alert(1)</script>`, 'a script tag with a >4 KB whitespace run'],
+  [`<p>x</p><iframe ${LONG_SPACES}src="https://evil.example/x"></iframe>`, 'an iframe with a >4 KB run'],
+  [`<p>x</p><object ${LONG_SPACES}data="x"></object>`, 'an object with a >4 KB run'],
+  [`<p>x</p><style ${LONG_ATTRS}>body{display:none}</style>`, 'a style tag with a >4 KB run'],
+  [`<p>x</p><plaintext ${LONG_ATTRS}><p>swallowed</p>`, 'a plaintext tag with a >4 KB run'],
+];
+for (const [input, label] of FAIL_CLOSED_CASES) {
+  const out = sanitizeHtml(input, BASE);
+  assert.equal(
+    /<(?:script|iframe|object|style|plaintext)\b/i.test(out),
+    false,
+    `${label} is dropped, not passed through: ${JSON.stringify(out.slice(0, 80))}`
+  );
+}
+// A start tag longer than the scan window used to abort the walk and re-emit the whole tail
+// verbatim, handlers included.
+const overlongTagOut = sanitizeHtml(`<p>safe</p><div ${'a'.repeat(17_000)}<img src=x onerror="alert(1)">`, BASE);
+assert.equal(overlongTagOut.includes('onerror'), false, 'a tag past the scan window does not leak the tail');
+assert.equal(/<img/i.test(overlongTagOut), false, 'and the markup after it is not re-emitted raw');
+
+/* ------------------------------------------------------------------ sanitizer: raw text */
+
+// A closed raw-text element goes with its content (the content is never parsed as markup, so it
+// cannot be vetted); an unclosed `<plaintext>` loses only the tag, so the prose after it lives.
+for (const tag of ['plaintext', 'xmp', 'listing', 'noembed', 'noframes']) {
+  const closed = sanitizeHtml(`<p>before</p><${tag}><b>hidden</b></${tag}><p>after</p>`, BASE);
+  assert.equal(closed.includes(`<${tag}`), false, `<${tag}> is removed`);
+  assert.equal(closed.includes('hidden'), false, `<${tag}> takes its unparseable content with it`);
+  assert.ok(closed.includes('<p>after</p>'), `<${tag}> does not swallow what follows it`);
+}
+assert.equal(
+  sanitizeHtml('<p>first</p><plaintext><p>second</p>', BASE),
+  '<p>first</p><p>second</p>',
+  'an unclosed <plaintext> loses the tag but keeps the prose after it'
+);
+// The code-carrying members are the exception: a browser shows nothing of their tail, so
+// neither does the reader — otherwise the script source became visible article text.
+for (const tag of ['script', 'style', 'noscript']) {
+  const out = sanitizeHtml(`<p>a</p><${tag}>secret()<p>b</p>`, BASE);
+  assert.equal(out.includes('secret()'), false, `an unclosed <${tag}> does not leak its source as text`);
+  assert.ok(out.includes('<p>a</p>'), `an unclosed <${tag}> keeps the article before it`);
+}
+
+/* ------------------------------------------------------------------ sanitizer: linear scans */
+
+/** Assert a pass is roughly linear by doubling the input and comparing the cost. */
+function assertLinear(label, makeInput, run) {
+  const time = (n) => {
+    const input = makeInput(n);
+    const start = process.hrtime.bigint();
+    run(input);
+    return Number(process.hrtime.bigint() - start) / 1e6;
+  };
+  time(1000); // warm up the JIT and the regex caches
+  const small = time(4000);
+  const large = time(16000);
+  // 4× the input. Linear lands near 4×; quadratic lands near 16×. The budget is generous
+  // because a shared CI runner is noisy, and it is still far below the quadratic cost.
+  assert.ok(
+    large < Math.max(40, small * 8),
+    `${label} must stay linear (4k: ${small.toFixed(1)} ms, 16k: ${large.toFixed(1)} ms)`
+  );
+}
+// An unterminated `<!--` / `<![CDATA[` made every occurrence rescan to EOF. 64 KB of `<!--`
+// cost 132 ms before the fix and the 5 MB feed ceiling extrapolates to minutes.
+assertLinear('sanitizeHtml on unclosed comments', (n) => `<p>x</p>${'<!--'.repeat(n)}`, (s) => sanitizeHtml(s));
+assertLinear('sanitizeHtml on unclosed CDATA', (n) => `<p>x</p>${'<![CDATA['.repeat(n)}`, (s) => sanitizeHtml(s));
+assertLinear('makeExcerpt on unclosed comments', (n) => `<p>x</p>${'<!--'.repeat(n)}`, (s) => makeExcerpt(s));
+assertLinear('stripXmlComments on unclosed comments', (n) => `<rss>${'<!--'.repeat(n)}`, (s) => stripXmlComments(s));
+// And the excerpts still come out right, not just fast.
+assert.equal(makeExcerpt('<p>Hello <b>World</b></p>'), 'Hello World');
+assert.equal(makeExcerpt('<p>a</p><template>hidden</template>'), 'a', 'the excerpt shares the forbidden-tag list');
+assert.equal(makeExcerpt('<p>one<br>two</p>'), 'one two', 'kept tags separate words in an excerpt');
+
+/* ------------------------------------------------------------------ parser: CDATA is not markup */
+
+// `maskCdata` masks CDATA so a body cannot fake an item boundary — but the callers restored the
+// whole header/item region before reading tags from it, so markup inside a CDATA description was
+// parsed as real elements and could hijack the feed title and re-point every relative link.
+const cdataRss = `<rss version="2.0"><channel>
+  <description><![CDATA[<link>https://evil.example/hijack</link><title>Hijacked</title>]]></description>
+  <title>Real title</title><link>https://real.example/</link>
+  <item><title>Post</title><link>/p/1</link></item>
+</channel></rss>`;
+const cdataRssParsed = parseFeed(cdataRss, 'https://real.example/feed');
+assert.equal(cdataRssParsed.title, 'Real title', 'CDATA in the channel description cannot rewrite the feed title');
+assert.equal(cdataRssParsed.siteUrl, 'https://real.example/', 'nor the site URL');
+assert.equal(
+  cdataRssParsed.items[0].link,
+  'https://real.example/p/1',
+  'nor re-point every relative item link at another host'
+);
+assert.ok(
+  cdataRssParsed.description.includes('https://evil.example/hijack'),
+  'the CDATA text itself is still delivered as the description'
+);
+
+const cdataAtom = `<feed xmlns="http://www.w3.org/2005/Atom"><title>Real</title>
+  <subtitle><![CDATA[<title>Hijack</title><link href="https://evil.example/"/>]]></subtitle>
+  <link rel="alternate" href="https://real.example/"/>
+  <entry><id>1</id><title>E</title><link rel="alternate" href="/p/1"/></entry></feed>`;
+const cdataAtomParsed = parseFeed(cdataAtom, 'https://real.example/feed');
+assert.equal(cdataAtomParsed.title, 'Real', 'the same hole in Atom: CDATA subtitle cannot rewrite the title');
+assert.equal(cdataAtomParsed.siteUrl, 'https://real.example/', 'nor the Atom site URL');
+assert.equal(cdataAtomParsed.items[0].link, 'https://real.example/p/1', 'nor re-point the entry link');
+// A CDATA body that mentions `</item>` must still not truncate the article.
+const cdataBody = `<rss version="2.0"><channel><title>T</title><item><title>X</title><guid>g</guid>
+<description><![CDATA[<p>talking about </item> in XML</p>]]></description></item></channel></rss>`;
+assert.ok(
+  parseFeed(cdataBody, 'https://x.example/rss').items[0].content.includes('</item>'),
+  'a literal </item> inside CDATA is content, not a boundary'
+);
+
+/* ------------------------------------------------------------------ parser: Atom links */
+
+// `rel` is a case-insensitive token list. Matching `rel === 'alternate'` exactly meant
+// `rel="Alternate"` was not the alternate link, and the `|| links[0]` fallback then returned the
+// feed's own `rel="self"` URL for every entry.
+const atomLinks = `<feed xmlns="http://www.w3.org/2005/Atom"><title>T</title>
+<link rel="self" href="https://a.example/feed.xml"/>
+<entry><id>1</id><title>E</title>
+  <link rel="self" href="https://a.example/feed.xml"/>
+  <link rel="Alternate" href="https://a.example/post/1"/></entry></feed>`;
+assert.equal(
+  parseFeed(atomLinks, 'https://a.example/feed.xml').items[0].link,
+  'https://a.example/post/1',
+  'a capitalised rel="Alternate" is the article link'
+);
+const atomSelfOnly = `<feed xmlns="http://www.w3.org/2005/Atom"><title>T</title>
+<entry><id>1</id><title>E</title><link rel="self" href="https://a.example/feed.xml"/>
+<link rel="enclosure" href="https://a.example/audio.mp3"/></entry></feed>`;
+assert.equal(
+  parseFeed(atomSelfOnly, 'https://a.example/feed.xml').items[0].link,
+  '',
+  'a self/enclosure-only entry gets no article link rather than the feed URL'
+);
+assert.equal(
+  parseFeed('<feed xmlns="http://www.w3.org/2005/Atom"><title>T</title><entry><id>1</id><title>E</title>'
+    + '<link rel="alternate self" href="https://a.example/p/2"/></entry></feed>', 'https://a.example/f')
+    .items[0].link,
+  'https://a.example/p/2',
+  'a multi-token rel that includes alternate is an alternate link'
+);
+
+/* ------------------------------------------------------------------ parser: Atom content type */
+
+// RFC 4287 makes the default `<content>` type `text`, so an untyped element is text and must be
+// escaped. It used to take the raw branch, so `&lt;script&gt;` arrived as a live tag.
+const untypedContent = parseFeed(
+  '<feed xmlns="http://www.w3.org/2005/Atom"><title>T</title><entry><id>1</id><title>E</title>'
+  + '<content>a &lt; b &amp; c &lt;script&gt;alert(1)&lt;/script&gt;</content></entry></feed>',
+  'https://a.example/'
+).items[0].content;
+assert.equal(untypedContent.includes('<script>'), false, 'an untyped Atom <content> is text, not markup');
+assert.ok(untypedContent.includes('&lt;script&gt;'), 'and the angle brackets are shown, not swallowed');
+assert.equal(
+  parseFeed('<feed xmlns="http://www.w3.org/2005/Atom"><title>T</title><entry><id>1</id><title>E</title>'
+    + '<content type="text/plain">1 &lt; 2</content></entry></feed>', 'https://a.example/')
+    .items[0].content,
+  '<p>1 &lt; 2</p>',
+  'a text/* content type is escaped like text'
+);
+assert.ok(
+  parseFeed('<feed xmlns="http://www.w3.org/2005/Atom"><title>T</title><entry><id>1</id><title>E</title>'
+    + '<content type="html">&lt;b&gt;bold&lt;/b&gt;</content></entry></feed>', 'https://a.example/')
+    .items[0].content.includes('<b>bold</b>'),
+  'type="html" is markup and survives as markup'
+);
+assert.ok(
+  parseFeed('<feed xmlns="http://www.w3.org/2005/Atom"><title>T</title><entry><id>1</id><title>E</title>'
+    + '<content type="xhtml"><div xmlns="http://www.w3.org/1999/xhtml"><p>x</p></div></content></entry></feed>',
+  'https://a.example/').items[0].content.includes('<div'),
+  'type="xhtml" keeps its markup'
+);
+
+/* ------------------------------------------------------------------ parser: item identity */
+
+// A relative item link resolves against the channel `<link>`, so keying the id on the *resolved*
+// link re-keyed the whole back catalogue the moment the site moved to https or added www — the
+// failure `idBase` exists to prevent, one level down.
+const relLinkFeed = (site) => `<rss version="2.0"><channel><title>T</title><link>${site}</link>
+<item><title>P</title><link>/p/1</link></item></channel></rss>`;
+const relIdA = parseFeed(relLinkFeed('http://ex.example/'), 'https://ex.example/feed').items[0].id;
+const relIdB = parseFeed(relLinkFeed('https://www.ex.example/'), 'https://ex.example/feed').items[0].id;
+assert.equal(relIdA, relIdB, 'a channel-link move does not re-key items that use relative links');
+// Absolute links were already independent, and must keep their existing ids.
+const absFeed = (site) => `<rss version="2.0"><channel><title>T</title><link>${site}</link>
+<item><title>P</title><link>https://ex.example/p/1</link></item></channel></rss>`;
+assert.equal(
+  parseFeed(absFeed('http://ex.example/'), 'https://ex.example/feed').items[0].id,
+  parseFeed(absFeed('https://www.ex.example/'), 'https://ex.example/feed').items[0].id,
+  'absolute links are stable across a channel-link move too'
+);
+
+/* ------------------------------------------------------------------ parser: robustness */
+
+// A truncated JSON Feed escaped as a raw SyntaxError, so the UI showed English internals.
+assert.throws(
+  () => parseFeed('{"version":"https://jsonfeed.org/version/1.1","items":[', 'https://a.example/f'),
+  /Invalid JSON Feed/,
+  'a truncated JSON Feed reports the parser error, not a raw SyntaxError'
+);
+setLanguage('zh_CN');
+assert.equal(
+  describeFeedError('Invalid JSON Feed'),
+  '无法识别订阅源格式',
+  'and that error is localised instead of reaching the Chinese UI in English'
+);
+// A namespace prefix is a serialisation detail, not a format signal.
+assert.equal(
+  parseFeed('<atom:feed xmlns:atom="http://www.w3.org/2005/Atom"><atom:title>T</atom:title></atom:feed>',
+    'https://a.example/').title,
+  'T',
+  'a prefixed <atom:feed> root is recognised as Atom'
+);
+assert.equal(
+  parseFeed('<rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#" '
+    + 'xmlns="http://purl.org/rss/1.0/"><channel><title>R</title></channel></rdf:RDF>',
+  'https://a.example/').title,
+  'R',
+  'an RSS 1.0 rdf:RDF root is still recognised'
+);
+// The item cap is documented as a hard ceiling, so a caller cannot lift it.
+const manyItems = `<rss version="2.0"><channel><title>T</title>${Array.from(
+  { length: 1200 },
+  (_v, i) => `<item><title>i${i}</title><guid>g${i}</guid></item>`
+).join('')}</channel></rss>`;
+assert.equal(
+  parseFeed(manyItems, 'https://a.example/', 5000).items.length,
+  MAX_ITEMS_PER_FEED,
+  'a caller asking for more items than the ceiling gets the ceiling'
+);
+
+/* ------------------------------------------------------------------ parser: entities */
+
+assert.equal(
+  decodeXmlEntities('Caf&eacute; &sect; 3 &deg; &frac12; &uuml; &alpha;'),
+  'Café § 3 ° ½ ü α',
+  'named Latin-1 and Greek entities decode instead of showing on screen as source text'
+);
+assert.equal(decodeXmlEntities('&unknownentity; &#233; &#x41;'), '&unknownentity; é A', 'unknown names survive, numerics work');
+
+/* ------------------------------------------------------------------ url: dedupe + feed: scheme */
+
+// The scheme and host are case-insensitive; the path and query are not (RFC 3986 §6.2.2.1).
+// Folding everything collapsed two genuinely different feeds into one on import.
+assert.equal(feedDedupeKey('https://EX.COM/rss'), feedDedupeKey('https://ex.com/rss'), 'the host is case-insensitive');
+assert.notEqual(feedDedupeKey('https://ex.com/RSS'), feedDedupeKey('https://ex.com/rss'), 'the path is case-sensitive');
+assert.notEqual(feedDedupeKey('https://ex.com/f?id=AbC'), feedDedupeKey('https://ex.com/f?id=abc'), 'the query is case-sensitive');
+assert.equal(feedDedupeKey('https://ex.com/rss/'), feedDedupeKey('https://ex.com/rss'), 'a trailing slash is the same feed');
+assert.equal(feedDedupeKey('https://ex.com/'), feedDedupeKey('https://ex.com'), 'the site root is the same address');
+assert.equal(feedDedupeKey(''), '', 'nothing yields an empty key');
+// `feed:` is followed by anything from `//host` to ` https://host` in real exports.
+assert.equal(normalizeFeedInputUrl('feed: legacy.example/rss'), 'https://legacy.example/rss', 'feed: with a space is repaired');
+assert.equal(normalizeFeedInputUrl('feed://ex.com/rss'), 'https://ex.com/rss', 'feed:// is rewritten');
+assert.equal(normalizeFeedInputUrl('feed:https://ex.com/rss'), 'https://ex.com/rss', 'feed:https:// is rewritten');
+assert.equal(normalizeFeedInputUrl('pcast://ex.com/rss'), 'https://ex.com/rss', 'the podcast spelling is rewritten');
+assert.equal(normalizeFeedInputUrl('feed:'), '', 'an empty feed: payload yields nothing');
+assert.equal(
+  /^https?:\/\//i.test(normalizeFeedInputUrl('feed: not a host')),
+  false,
+  'a feed: payload that is not a URL does not survive the http(s) gate as a fake subscription'
+);
+
+console.log('CORE REGRESSIONS PASSED: quoted values are data (10 corruption cases + 2 handler cases + sloppy spacing), '
+  + 'bounded scans fail closed (6 over-long runs + the scan-window tail), raw-text closed/unclosed split, '
+  + 'linear comment and CDATA scans in all four passes, CDATA cannot hijack titles/links in RSS or Atom, '
+  + 'Atom rel token matching, Atom content-type defaults, item ids stable across a channel-link move, '
+  + 'truncated JSON Feed localised, prefixed Atom/RSS roots, item-cap ceiling, named entities, '
+  + 'and host-only case folding in the dedupe key.');
