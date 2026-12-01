@@ -9,7 +9,7 @@
 
 ## 中文
 
-流光 RSS 是一款浏览器扩展阅读器，支持 **Chrome / Edge / Brave / Arc** 与 **Firefox 128+**。
+流光 RSS 是一款浏览器扩展阅读器，支持 **Chrome / Edge / Brave / Arc** 与 **Firefox 140+**。
 它为订阅而设计：没有账号、没有服务器、没有推荐算法，所有数据都留在你自己的浏览器里。
 
 ### 主要功能
@@ -27,7 +27,7 @@
   带「已免过滤」标记，点一下即可恢复过滤。
   只有结尾确实是正则标志的 `/…/i` 才按正则解释，`/r/programming` 这类路径按普通关键词匹配；
   会引起灾难性回溯的写法（`(a+)+`、`(a|aa)+`）自动降级为普通关键词，不会卡住界面。
-- **三栏阅读器**：订阅源分组、未读与收藏视图、实时搜索、时间范围筛选、正文分页。
+- **三栏阅读器**：订阅源分组、未读与收藏视图、实时搜索、时间范围筛选、文章列表分页。
   三栏宽度可**拖动分配**（双击分隔条恢复默认），第二栏的搜索与筛选默认折叠、点三角展开，
   正文宽度与字号均可调，订阅源图标可一键关闭改用统一灰色 RSS 图标，深浅色可跟随系统。
 - **顺手的手势**：订阅源图标点一下即刷新该源；右键订阅源行（或按 `Shift+F10`）弹出
@@ -51,7 +51,7 @@
 ### 快捷键
 
 `J` / `K` 切换文章 · `M` 已读 · `S` 收藏 · `O` 打开原文 · `R` 全部刷新 · `/` 搜索 ·
-`Shift+F10` 打开订阅源菜单（刷新 / 编辑 / 删除）。
+`Shift+F10` 打开订阅源菜单（刷新 / 全部标为已读 / 复制订阅地址 / 编辑 / 删除）。
 
 列表里的文章卡片也在 Tab 顺序里（`Enter` / `空格` 打开），所以不用先知道这些快捷键也能只用键盘操作；
 侧栏、规则行、弹窗同理，`Esc` 关闭弹窗并把焦点交回打开它的控件。
@@ -76,7 +76,7 @@
 
 ## English
 
-Lumina RSS is a browser extension feed reader for **Chrome / Edge / Brave / Arc** and **Firefox 128+**.
+Lumina RSS is a browser extension feed reader for **Chrome / Edge / Brave / Arc** and **Firefox 140+**.
 It is built for subscribing: no account, no server, no recommendation feed — everything stays in your browser.
 
 ### Features
@@ -96,7 +96,7 @@ It is built for subscribing: no account, no server, no recommendation feed — e
   Only a `/…/i` whose tail really is a flag set is read as a regex — `/r/programming` stays a plain
   keyword — and patterns that would backtrack catastrophically (`(a+)+`, `(a|aa)+`) fall back to a
   literal search instead of freezing the UI.
-- **Three-pane reader**: folders, unread and starred views, live search, time-range filters, paged article bodies.
+- **Three-pane reader**: folders, unread and starred views, live search, time-range filters, a paged article list.
   Drag the dividers to rebalance the panes (double-click to reset), collapse the second pane's filters,
   tune article width and font size, and optionally replace feed icons with a neutral RSS glyph.
   Light / dark / follow-system themes.
@@ -124,7 +124,7 @@ It is built for subscribing: no account, no server, no recommendation feed — e
 ### Shortcuts
 
 `J` / `K` next / previous · `M` toggle read · `S` star · `O` open original · `R` refresh all · `/` search ·
-`Shift+F10` the subscription menu (refresh / edit / delete).
+`Shift+F10` the subscription menu (refresh / mark all read / copy feed address / edit / delete).
 
 ### Privacy & permissions
 
@@ -145,18 +145,24 @@ instead of rendering as broken boxes.
 
 ## 开发与发布 / Development & Release
 
-需要 Node.js 20+（CI 使用 24 LTS），零第三方依赖。
+需要 Node.js 20+（CI 固定使用 24 LTS），零第三方依赖。
 
 ```bash
 npm test                          # 单元测试 + 语法/清单/构建校验
 node scripts/build.mjs            # 产出 dist/ 下的 Chromium 与 Firefox 包（版本见下文）
 ```
 
+`npm test` 逐个子进程跑 14 个套件，任何一个失败即中断并退出非零。测试构建全部落在系统临时
+目录（`buildAll(version, outDir)`），**不会动你本地的 `dist/`**。
+
 - 代码分层：`src/background.js`（抓取与状态）、`src/reader.js` + `src/popup.js`（界面）、
   `src/lib/`（解析、清洗、存储、过滤、视图、HTTP、调度、OPML、i18n、订阅地址规范化、图标、跨浏览器 API）。
   其中 `parser.js`、`sanitizer.js`、`filters.js`、`view.js`、`http.js`、`schedule.js`、`opml.js`、`url.js`
   不依赖浏览器 API，由 `npm test` 直接覆盖；`tests/background.test.mjs` 用模拟的 `chrome` API 与 `fetch` 跑通
   订阅、去重、增量刷新、304 短路、重定向与删除的完整状态机。
+- 回归套件：`tests/core-regressions.test.mjs`（解析/清洗/地址规范化）、`tests/build.test.mjs`
+  （打包与清单，含独立 ZIP 校验器）、`tests/ui-regressions.dom.test.mjs`（界面状态机）。
+  它们各自独立，失败时报出的名字就是坏掉的那块行为，而不是停在 700 条无关断言中的第一条。
 - CI（`.github/workflows/release.yml`）**纯手动运行**：只有点击 *Run workflow* 才会构建，推送与 PR 都不会触发；
   勾选「发布到 GitHub Releases」才会打 tag 并发版。**版本号在运行工作流时填写（默认 `1.0.0`）**，
   产物文件名、tag 与发布说明都以它为准，运行摘要里会显示本次实际构建的版本。
@@ -187,9 +193,25 @@ node scripts/build.mjs            # 产出 dist/ 下的 Chromium 与 Firefox 包
   （`<div a0="v0" a1="v1" …`，正是被截断的正文的样子）有指数级的分法：20 个属性 84 ms，
   24 个 1.4 s，30 个永不返回——阅读器渲染已存正文时调它，一条这样的文章就能把整页卡死。
   扫描器逐字符前进、永不回退，因此对任何输入都是线性的；属性清洗仍交给下面那几遍线性正则。
-  `parser.js` / `opml.js` / 摘要里的 `stripHtml` 有同一类问题（未闭合的 `<link`、`<outline`、
-  `<title`，以及正文里根本没有 `>` 的情况），修法一致：**裸值字符类一律排除 `<`**。
+  `parser.js` / `opml.js` 有同一类问题（未闭合的 `<link`、`<outline`、`<title`，以及正文里
+  根本没有 `>` 的情况），修法一致：**裸值字符类一律排除 `<`**。
   这些都有测试守着，`npm test` 会按时间预算判定，退化即失败。
+- **清洗有两条不变量，破了任何一条都是真 bug**。
+  1. **引号里的值是数据，不是标记**。所有按"属性名"匹配的清洗（`on*`、`class`、`style`、
+     `name = value`）都在**把引号值遮起来之后**的文本上跑。此前直接在原始属性串上跑，
+     于是 `href="https://ex.com/online-banking"` 被当成有个 `on…` 处理器，改写成
+     `href="https://ex.com"`；`title="part one"` 变成 `title="part "`。普通英文标题和
+     任何以 `on` 开头的路径段都会被悄悄改坏。
+  2. **解析不了的一律丢弃，绝不原样放过**。扫描有两个上限（危险标签属性串 4096 字符、
+     单个起始标签 16 KB），超限时旧代码把"没能解析的那一段"原样输出——而浏览器照样会把它
+     当标签读，于是一个属性串超长的 `<script>`/`<iframe>` 反而活了下来。现在超限即整段丢弃。
+  另外，注释与 CDATA 的剥离是 `indexOf` 游标扫描而不是惰性星号正则：后者在每个**未闭合**
+  的标记处重新扫到文末，64 KB 的 `<!--` 要 132 ms，5 MB 上限外推就是几分钟卡死 worker。
+- **CDATA 只在取值时还原，不在读标签前还原**。`maskCdata` 的用处是让扫描看不见 CDATA 里的
+  标记，但旧代码先把整段头部/条目 `restore()` 回来、再从中读 `<title>`/`<link>`——于是
+  `<description><![CDATA[<link>https://evil/…</link>]]></description>` 能改写订阅源标题、
+  站点地址，并把每一条相对链接（也就是每个文章 id）指到别的域名。现在读标签始终在遮罩文本上，
+  只还原最终取到的字段值。
 - **清洗分两层，第二层（DOM）不是装饰**。正则层看不见"解析之后才成形"的东西：属性名粘在
   引号后、`data-i18n*` 这类改名钩子、以及浏览器自己的重解析规则。所以正文挂载前还有一遍
   `scrubDomSubtree` 在真实 DOM 上再扫一次，两层共用同一份 `FORBIDDEN_TAGS` /
@@ -199,16 +221,22 @@ node scripts/build.mjs            # 产出 dist/ 下的 Chromium 与 Firefox 包
 - **原始文本元素（`<plaintext>`/`<xmp>`/`<listing>`/`<noembed>`/`<noframes>`）整条移除**。
   它们的内容不按标记解析，而 `<plaintext>` 根本没有闭合标签——之后的一切都变成文本。留着它们，
   一条 `<plaintext>` 就能吞掉正文剩余部分以及紧随其后的阅读器自身结构。
+  有闭合标签的连内容一起删（内容无法逐属性校验）；**没有**闭合标签的只删标签、把后续当普通
+  标记继续清洗——这样一份被截断的正文不会连带丢掉后面的整篇文章。`<script>`/`<style>`/
+  `<noscript>` 是例外：浏览器本来就不显示它们的尾部，所以尾部一起丢掉，否则脚本源码会变成
+  正文里可见的文字。
 - **「同一个订阅源」只有一条判定规则**（`feedDedupeKey`：去尾斜杠、忽略大小写与片段），
   OPML 解析、导入、`ADD_FEED` 与 `isSameFeedUrl` 共用它。这几处以前各写各的：解析器把
   `/rss` 和 `/rss/` 合并，存储层却不合并，于是一个同时列了两者的 OPML 文件在解析时被去重、
   又在导入时被重新展开成两个订阅——同一地址抓两次，每篇文章以两个 feed id 存两份，且之后
   没有任何一遍能合并它们。查询串与不同路径仍然算不同订阅源。
 - **短文本字段在解析时就截断**（标题 512 字、作者 256 字、URL 4096 字符）。这些字段每篇文章
-  都要存一份、每个订阅源都要存一份、而且永久保存，所以无上限不只是渲染问题：一个把标题
-  补到 5000 字的源，单订阅就要 1 MB 行数据，100 个源就是 200 MB 预算里的 98 MB——正文缓存
-  还没开始算。真实标题远在 300 字以内，上限留得足够宽，同时让恶意源占不满存储。超长 URL
-  直接丢弃（那是 data-URL 或攻击，不是文章地址）。
+  都要存一份、每个订阅源都要存一份、而且永久保存，所以无上限不只是渲染问题。按上限估算：
+  100 个源 × 每源 200 篇（保留上限）× 每条约 1.2 KB 行数据（标题/作者/摘要/链接，
+  JSON 里 UTF-16 转义后按 2 字节/字符算）≈ 24 MB，仍在 200 MB 全局预算内；若标题不设上限、
+  被补到 5000 字，单这一项就是约 100 MB，正文缓存还没开始算。真实标题远在 300 字以内，
+  上限留得足够宽，同时让恶意源占不满存储。超长 URL 直接丢弃（那是 data-URL 或攻击，
+  不是文章地址）。
 - **刷新间隔有上限**（`REFRESH_INTERVAL_LIMITS`，5–20160 分钟）。`chrome.alarms` 接受任意正数，
   所以存成 `1e12` 分钟会创建一条永远不会触发的定时器：设置显示"开着"，阅读器却再也不刷新，
   而且没有任何地方会报错。超出范围一律按「仅手动」处理，与 `sanitizeSettings` 的判定保持一致。

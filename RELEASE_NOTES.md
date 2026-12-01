@@ -1,7 +1,7 @@
 # 流光 RSS 阅读器 · Lumina RSS Reader
 
 干净、快速、跨浏览器的 RSS / Atom / JSON Feed 阅读器扩展，中文界面优先，随时切换英文。
-支持 Chrome / Edge / Brave / Arc 与 Firefox 128+。
+支持 Chrome / Edge / Brave / Arc 与 Firefox 140+。
 
 ## 简介
 
@@ -38,14 +38,14 @@
 ## 安装
 
 - **Chrome / Edge / Brave / Arc**：解压 `chromium` 包 → 打开 `chrome://extensions/` → 开启开发者模式 → 加载已解压的扩展程序 → 选择解压后的目录。
-- **Firefox 128+**：打开 `about:debugging#/runtime/this-firefox` → 临时载入附加组件 → 选择 `firefox` 包中的 `manifest.json`。
+- **Firefox 140+**：打开 `about:debugging#/runtime/this-firefox` → 临时载入附加组件 → 选择 `firefox` 包中的 `manifest.json`。
 
 ## 本次附件
 
 | 文件 | 适用浏览器 |
 | --- | --- |
 | `lumina-rss-reader-chromium-v<版本>.zip` | Chrome / Edge / Brave / Arc |
-| `lumina-rss-reader-firefox-v<版本>.zip` | Firefox 128+ |
+| `lumina-rss-reader-firefox-v<版本>.zip` | Firefox 140+ |
 
 ## 使用提示
 
