@@ -286,16 +286,89 @@ assert.equal(byId('settingInterval').value, '60');
   }
   await tick(60);
 
+  // The row stays listed while it is being read.
+  //
+  // Opening an article marks it read, so the unread section no longer "contains" it — and the
+  // row used to disappear from under the reading pane the instant it was clicked, taking the
+  // selection and the j/k anchor with it. The article being read is exempt (`stickyArticleId`);
+  // it leaves the list on the next view change or when the reading pane closes.
+  assert.equal(
+    titles().includes(openedTitle),
+    true,
+    'the article being read keeps its row in the unread list, even on this tab\'s own echo'
+  );
+  assert.equal(
+    byId('articleList').querySelector(`.article-card[data-article-id="${openedId}"]`)
+      ?.classList.contains('selected'),
+    true,
+    'and it is still the selected card, so j/k keep their anchor'
+  );
+
+  // A view change is what ends the exception: switching away and back must drop it.
+  navItem('all').dispatchEvent({ type: 'click', target: navItem('all') });
+  await tick(60);
+  navItem('unread').dispatchEvent({ type: 'click', target: navItem('unread') });
+  await tick(60);
   assert.equal(
     titles().includes(openedTitle),
     false,
-    'the article that was just read leaves the unread list, even on this tab\'s own echo'
+    'after a view change the read article is gone from the unread list'
   );
   assert.equal(
     byId('listCount').textContent,
     byId('countUnread').textContent,
-    'and the header count agrees with the sidebar badge'
+    'and the header count agrees with the sidebar badge again'
   );
 }
 
-console.log('UNREAD-BY-DEFAULT SMOKE PASSED: opening view, section counters, matched/total pair, refused bulk writes, caught-up escape button, settings round trip, custom interval, own-write repaint.');
+// ---------------------------------------------------------------- sticky row, precisely
+// The full contract, in one place: the row being read survives a read-flag write, its counter
+// stays consistent with the sidebar, and it leaves the moment the section changes or the
+// reading pane closes.
+{
+  for (const article of store.get('articles')) article.read = false;
+  store.set('articleFlags', {});
+  for (const listener of storageListeners) {
+    listener({ articles: {}, articleFlags: { newValue: {} }, feeds: {} }, 'local');
+  }
+  await tick(200);
+  navItem('unread').dispatchEvent({ type: 'click', target: navItem('unread') });
+  await tick(40);
+  assert.equal(titles().length, 3, 'premise: three unread rows');
+
+  // Open the newest article with auto-mark-read ON, which is what makes it leave the section.
+  store.set('settings', { ...store.get('settings'), autoMarkRead: true });
+  for (const listener of storageListeners) {
+    listener({ settings: { newValue: store.get('settings') } }, 'local');
+  }
+  await tick(150);
+  const target = byId('articleList').querySelector('.article-card[data-article-id]');
+  const targetId = target.dataset.articleId;
+  const targetTitle = target.querySelector('.card-title').textContent;
+  target.dispatchEvent({ type: 'click', target });
+  await tick(120);
+
+  assert.equal(titles().includes(targetTitle), true,
+    'opening an article keeps its row, so the reading pane and the list agree on the selection');
+  assert.equal(
+    byId('articleList').querySelector(`.article-card[data-article-id="${targetId}"]`)
+      ?.classList.contains('selected'),
+    true,
+    'and the row stays selected, which is what J/K need as an anchor'
+  );
+  assert.equal(
+    byId('listCount').textContent,
+    String(titles().length),
+    'the header count matches the rows actually listed (no "2 / 1")'
+  );
+
+  // Closing the reading pane ends the exception too.
+  navItem('starred').dispatchEvent({ type: 'click', target: navItem('starred') });
+  await tick(60);
+  navItem('unread').dispatchEvent({ type: 'click', target: navItem('unread') });
+  await tick(60);
+  assert.equal(titles().includes(targetTitle), false,
+    'after leaving and re-entering the section the read article is gone');
+}
+
+console.log('UNREAD-BY-DEFAULT SMOKE PASSED: opening view, section counters, matched/total pair, refused bulk writes, caught-up escape button, settings round trip, custom interval, own-write repaint, and the sticky row being read (kept while open, counted consistently, dropped on a view change).');

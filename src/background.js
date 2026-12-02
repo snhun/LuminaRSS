@@ -1570,7 +1570,7 @@ extApi.runtime.onMessage.addListener((message, sender, sendResponse) => {
           // Turning a built-in auto-mark-read/star rule back on must also affect articles
           // that are already stored, exactly like toggling a user rule does.
           let articlesChanged = false;
-          if ('builtinFilters' in patch || 'builtinRuleState' in patch || 'builtinRuleEdits' in patch) {
+          if ('builtinRuleState' in patch || 'builtinRuleEdits' in patch) {
             articlesChanged = Boolean((await applyBuiltinRulesToExisting(next))?.articlesChanged);
           }
           // Shortening (or first enabling) the window should take effect now, not on the next

@@ -293,7 +293,7 @@ assertNoToast('settings round trip');
 // One Escape closes a dialog even from a field inside it, and focus lands in the dialog
 byId('settingsBtn').dispatchEvent({ type: 'click' });
 await tick(10);
-assert.equal(doc.activeElement, byId('settingLang'), 'opening settings moves focus into the dialog');
+assert.equal(doc.activeElement, byId('settingFontSize'), 'opening settings moves focus into the dialog');
 doc.dispatchEvent({ type: 'keydown', key: 'Escape' });
 await tick(10);
 assert.equal(byId('settingsModal').hidden, true, 'Esc closes the dialog in one press');
@@ -423,30 +423,14 @@ assert.ok(
 );
 assertNoToast('toggle a built-in rule');
 
-// The settings switch disables the whole pack and greys out the per-rule rows
-byId('settingsBtn').dispatchEvent({ type: 'click' });
-await tick(10);
-assert.equal(byId('settingBuiltinFilters').checked, true, 'the pack is on by default');
-byId('settingBuiltinFilters').checked = false;
-byId('saveSettingsBtn').dispatchEvent({ type: 'click' });
-await tick(40);
-assert.equal(store.get('settings').builtinFilters, false, 'the master switch is persisted');
-byId('filterRulesBtn').dispatchEvent({ type: 'click' });
-await tick(10);
-assert.ok(
-  byId('filterBuiltinList').querySelector('input[data-builtin-action="toggle"]').disabled === true,
-  'per-rule switches are locked while the pack is off'
+// The built-in pack has no master switch any more: its per-rule switches are the only control,
+// and the settings panel no longer carries a second, redundant on/off for the whole group.
+assert.equal(
+  byId('filterBuiltinList').querySelector('input[data-builtin-action="toggle"]').disabled,
+  false,
+  'per-rule switches are always operable'
 );
-assert.equal(byId('filterBuiltinHint').hidden, false, 'the modal explains why they are locked');
-byId('filterModal').querySelector('[data-close="filterModal"]').dispatchEvent({ type: 'click' });
-
-byId('settingsBtn').dispatchEvent({ type: 'click' });
-await tick(10);
-byId('settingBuiltinFilters').checked = true;
-byId('saveSettingsBtn').dispatchEvent({ type: 'click' });
-await tick(40);
-assert.equal(store.get('settings').builtinFilters, true, 'the master switch comes back');
-assertNoToast('built-in master switch');
+assertNoToast('built-in rules stay switchable');
 
 byId('searchInput').value = '第一';
 byId('searchInput').dispatchEvent({ type: 'input' });
@@ -476,36 +460,6 @@ byId('settingShowFavicons').checked = true;
 byId('saveSettingsBtn').dispatchEvent({ type: 'click' });
 await tick(40);
 assert.ok(byId('feedTree').querySelectorAll('img.feed-favicon').length >= 1, 'icons come back');
-
-// Right-clicking a card title opens the original link
-const opened = [];
-globalThis.window.open = (url) => { opened.push(url); return null; };
-const titleEl = byId('articleList').querySelector('.card-title');
-titleEl.dispatchEvent({ type: 'contextmenu', target: titleEl });
-assert.equal(opened.length, 1, 'context menu on a title opens the original');
-assert.match(opened[0], /^https:\/\//);
-assertNoToast('right-click original');
-
-// The right-click behaviour is a setting, on by default and switchable off
-byId('settingsBtn').dispatchEvent({ type: 'click' });
-await tick(10);
-assert.equal(byId('settingRightClickOriginal').checked, true, 'the right-click toggle defaults to on');
-byId('settingRightClickOriginal').checked = false;
-byId('saveSettingsBtn').dispatchEvent({ type: 'click' });
-await tick(40);
-assert.equal(store.get('settings').rightClickOriginal, false, 'the toggle is persisted');
-const openedBeforeOff = opened.length;
-const offTitle = byId('articleList').querySelector('.card-title');
-offTitle.dispatchEvent({ type: 'contextmenu', target: offTitle });
-await tick(10);
-assert.equal(opened.length, openedBeforeOff, 'with the toggle off the browser menu is left alone');
-byId('settingsBtn').dispatchEvent({ type: 'click' });
-await tick(10);
-byId('settingRightClickOriginal').checked = true;
-byId('saveSettingsBtn').dispatchEvent({ type: 'click' });
-await tick(40);
-assert.equal(store.get('settings').rightClickOriginal, true, 'and it can be switched back on');
-assertNoToast('right-click toggle');
 
 // A narrow window shrinks the split so the reading column keeps its documented floor — the side
 // panes may go below their *drag* floors, which exist to keep a stored choice usable — while the
@@ -565,29 +519,34 @@ byId('searchInput').value = '';
 byId('searchInput').dispatchEvent({ type: 'input' });
 await tick(200);
 
-// Switching the pack off has to recompile the rules on the spot: before this it only changed
-// a setting, and everything the pack hid stayed hidden until some unrelated flag write.
-byId('settingsBtn').dispatchEvent({ type: 'click' });
+// Switching a built-in rule off has to recompile on the spot: before this it only changed a
+// setting, and everything the rule hid stayed hidden until some unrelated flag write. (This
+// used to go through the pack's master switch; that switch is gone, so the per-rule switch is
+// what has to take effect immediately.)
+byId('filterRulesBtn').dispatchEvent({ type: 'click' });
 await tick(10);
-byId('settingBuiltinFilters').checked = false;
-byId('saveSettingsBtn').dispatchEvent({ type: 'click' });
-await tick(40);
-assert.equal(byId('countHidden').textContent, '0', 'switching the pack off releases its matches');
+// `a3` is "[推广] 加群领福利", which the spam-tag rule hides — switch that one, not the ad rule.
+const tagSwitch = byId('filterBuiltinList').querySelector('[data-rule-id="builtinSpamTag"] input[data-builtin-action="toggle"]');
+assert.ok(tagSwitch, 'premise: the spam-tag rule has a switch');
+tagSwitch.checked = false;
+tagSwitch.dispatchEvent({ type: 'change', target: tagSwitch });
+await tick(60);
+assert.equal(byId('countHidden').textContent, '0', 'switching the rule off releases its matches');
 assert.ok(
   byId('articleList').querySelector('.article-card[data-article-id="a3"]'),
   'the released card is back in the list'
 );
-byId('settingsBtn').dispatchEvent({ type: 'click' });
-await tick(10);
-byId('settingBuiltinFilters').checked = true;
-byId('saveSettingsBtn').dispatchEvent({ type: 'click' });
-await tick(40);
+const tagSwitch2 = byId('filterBuiltinList').querySelector('[data-rule-id="builtinSpamTag"] input[data-builtin-action="toggle"]');
+tagSwitch2.checked = true;
+tagSwitch2.dispatchEvent({ type: 'change', target: tagSwitch2 });
+await tick(60);
 assert.equal(byId('countHidden').textContent, '1', 'and switching it on hides them again');
 assert.equal(
   byId('articleList').querySelector('.article-card[data-article-id="a3"]'),
   null,
   'the card leaves the list again'
 );
+byId('filterModal').querySelector('[data-close="filterModal"]').dispatchEvent({ type: 'click' });
 toast.textContent = '';
 
 byId('filterRulesBtn').dispatchEvent({ type: 'click' });

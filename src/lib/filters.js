@@ -207,8 +207,8 @@ const tagPattern = () =>
  * existing installs without re-seeding, and they cannot be deleted by accident.
  * Every rule matches the title only: an excerpt that merely mentions "广告" or
  * "sponsored" (a post *about* advertising) must not disappear.
- * `settings.builtinFilters` is the master switch; `settings.builtinRuleState`
- * holds per-rule overrides (`{ builtinAd: false }`).
+ * `settings.builtinRuleState` holds per-rule overrides (`{ builtinAd: false }`); the pack
+ * itself is always active.
  */
 export const BUILTIN_FILTER_RULES = Object.freeze([
   {
@@ -486,10 +486,13 @@ export function buildBuiltinRuleEdit(ruleId, values = {}) {
 
 /**
  * The built-in pack with its `enabled` flag and any saved edits applied.
- * The master switch wins over every per-rule override.
+ *
+ * There is no master switch any more: the pack is always active, and the per-rule switches in
+ * `settings.builtinRuleState` are the only way to turn individual rules off. A global on/off was
+ * a second, redundant layer over the same decision — turning the pack off hid five rows whose
+ * own switches then did nothing, and the panel had to explain why.
  */
 export function getBuiltinFilterRules(settings) {
-  const masterOn = !settings || settings.builtinFilters !== false;
   const switches = settings && settings.builtinRuleState && typeof settings.builtinRuleState === 'object'
     ? settings.builtinRuleState
     : {};
@@ -506,7 +509,7 @@ export function getBuiltinFilterRules(settings) {
       nameKey: rule.nameKey,
       builtin: true,
       edited: Object.keys(edit).length > 0,
-      enabled: masterOn && (typeof switches[rule.id] === 'boolean' ? switches[rule.id] : rule.defaultEnabled),
+      enabled: typeof switches[rule.id] === 'boolean' ? switches[rule.id] : rule.defaultEnabled,
     };
   });
 }
@@ -530,14 +533,9 @@ export function countBuiltinRuleMatches(articles, settings, sampleLimit = 3) {
   const counts = new Map();
   const list = Array.isArray(articles) ? articles : [];
 
-  // With the master switch off nothing applies, so nothing is measured either: a
-  // "would match 12" badge on a greyed-out row only invites confusion.
-  const masterOn = !settings || settings.builtinFilters !== false;
-
   for (const rule of getBuiltinFilterRules(settings)) {
     const entry = { count: 0, samples: [] };
     counts.set(rule.id, entry);
-    if (!masterOn) continue;
 
     // Uncached on purpose: one throwaway set per built-in rule would otherwise push the reader's
     // own set (and every verdict cached against it) out of the shared LRU.

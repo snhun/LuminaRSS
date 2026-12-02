@@ -331,11 +331,9 @@ export const DEFAULT_SETTINGS = {
   clickAction: 'popup',   // 'popup' | 'reader' — what the toolbar icon opens
   listCollapsed: true,    // second pane starts with its filter rows collapsed
   showFavicons: true,     // false = every feed uses the neutral RSS glyph
-  builtinFilters: true,   // built-in ad/promo rule pack (see filters.js)
   builtinRuleState: {},   // per-rule switches: { builtinAd: false }
   builtinRuleEdits: {},   // per-rule edits: { builtinAd: { pattern, field, action, feedId } }
   builtinRulesExpanded: false, // the built-in group starts collapsed in the rule panel
-  rightClickOriginal: true,   // right-clicking an article title opens the original page
   columnWidths: { ...DEFAULT_COLUMNS },
   refreshInterval: 30, // minutes (0 = manual)
   notifyNew: false,
@@ -373,11 +371,9 @@ export function sanitizeSettings(raw) {
     clickAction: VALID_CLICK_ACTIONS.has(merged.clickAction) ? merged.clickAction : 'popup',
     listCollapsed: merged.listCollapsed !== false,
     showFavicons: merged.showFavicons !== false,
-    builtinFilters: merged.builtinFilters !== false,
     builtinRuleState: sanitizeBuiltinRuleState(merged.builtinRuleState),
     builtinRuleEdits: sanitizeBuiltinRuleEdits(merged.builtinRuleEdits),
     builtinRulesExpanded: merged.builtinRulesExpanded === true,
-    rightClickOriginal: merged.rightClickOriginal !== false,
     columnWidths: sanitizeColumnWidths(merged.columnWidths),
     // Out of range (including a value too large for the alarm to ever fire) means "manual":
     // reporting it as enabled while nothing refreshes is worse than saying it is off. The

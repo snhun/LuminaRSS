@@ -64,17 +64,27 @@ export function viewFeedId(view) {
 }
 
 function isInScope(article, ui, feedId) {
-  if (ui.view === 'unread' && article.read) return false;
-  if (ui.view === 'starred' && !article.starred) return false;
+  // An article the user is reading right now stays listed in the unread section even after it
+  // has been marked read. Marking it read is what opening it *does* (`autoMarkRead`), so without
+  // this exception the row vanished from under the reading pane the instant it was clicked —
+  // the selection moved to nothing, `j`/`k` lost their anchor, and the list scrolled. It is
+  // hidden on the next view change or when the reader closes (see `stickyArticleId`).
+  const pinned = Boolean(ui.stickyArticleId) && article.id === ui.stickyArticleId;
+  if (ui.view === 'unread' && article.read && !pinned) return false;
+  if (ui.view === 'starred' && !article.starred && !pinned) return false;
   if (feedId && article.feedId !== feedId) return false;
-  if (ui.filter === 'unread' && article.read) return false;
-  if (ui.filter === 'starred' && !article.starred) return false;
+  if (ui.filter === 'unread' && article.read && !pinned) return false;
+  if (ui.filter === 'starred' && !article.starred && !pinned) return false;
   return true;
 }
 
 /**
  * Apply view / filter / time-range / search to the article list (newest first,
  * reversed for `oldest`), and report how many rows filter rules suppressed.
+ *
+ * `ui.stickyArticleId` names the article currently open in the reading pane. It is exempt from
+ * the unread/starred exclusions so that opening an article (which marks it read) does not delete
+ * its own row from the list underneath the reader.
  *
  * @param {Array<object>} articles article metadata, already newest-first
  * @param {{view:string, filter:string, timeRange:string, sortOrder:string, search:string}} ui
@@ -147,17 +157,31 @@ export function countArticles(articles, compiledRules) {
  * @param {{view: string}} ui
  * @param {ReturnType<typeof countArticles>} counts
  */
-export function sectionTotal(ui, counts) {
+export function sectionTotal(ui, counts, stickyArticle = null) {
   if (!counts) return 0;
   const view = (ui && ui.view) || 'all';
   const feedId = viewFeedId(view);
   // `visibleByFeed` is spelled out defensively: a render path that received counters from an
   // older shape must fall back to zero rather than throw and blank the whole list.
-  if (feedId) return (counts.visibleByFeed && counts.visibleByFeed.get(feedId)) || 0;
-  if (view === 'unread') return counts.unreadCount || 0;
-  if (view === 'starred') return counts.starredCount || 0;
-  if (view === 'hidden') return counts.hiddenCount || 0;
-  return counts.visibleTotal || 0;
+  let total;
+  if (feedId) total = (counts.visibleByFeed && counts.visibleByFeed.get(feedId)) || 0;
+  else if (view === 'unread') total = counts.unreadCount || 0;
+  else if (view === 'starred') total = counts.starredCount || 0;
+  else if (view === 'hidden') total = counts.hiddenCount || 0;
+  else total = counts.visibleTotal || 0;
+
+  // The counters are built from stored flags, so the article being read has already left the
+  // unread total — but it is still listed (`isInScope` exempts it). Without this the header
+  // would say "2 / 1", i.e. more rows than the section claims to hold.
+  if (
+    stickyArticle
+    && (view === 'unread' || view === 'starred')
+    && isInScope(stickyArticle, { ...ui, view }, feedId)
+    && (view === 'unread' ? stickyArticle.read : !stickyArticle.starred)
+  ) {
+    total += 1;
+  }
+  return total;
 }
 
 /**

@@ -1456,7 +1456,6 @@ assert.deepEqual(storageMod.sanitizeSettings({}), {
   clickAction: 'popup',
   listCollapsed: true,
   showFavicons: true,
-  builtinFilters: true,
   builtinRuleState: {},
   builtinRuleEdits: {},
   builtinRulesExpanded: false,
@@ -1467,7 +1466,6 @@ assert.deepEqual(storageMod.sanitizeSettings({}), {
   autoMarkRead: true,
   maxArticlesPerFeed: 50,
   autoPruneDays: 0,
-  rightClickOriginal: true,
 });
 
 // A shipped default is never retro-fitted: 80 is a value the UI offers, so a stored 80
@@ -1527,11 +1525,6 @@ assert.equal(storageMod.partitionExpiredArticles(pruneCandidates, 0, pruneNow).k
 assert.equal(storageMod.partitionExpiredArticles(pruneCandidates, 7, pruneNow).expired.length, 1, 'a shorter window still drops it');
 assert.equal(storageMod.partitionExpiredArticles(pruneCandidates, 365, pruneNow).expired.length, 0, 'a year keeps a 40-day-old article');
 assert.equal(storageMod.partitionExpiredArticles([], 30, pruneNow).expired.length, 0);
-
-// Right-click-to-open-original is opt-out: only an explicit false turns it off.
-assert.equal(storageMod.sanitizeSettings({}).rightClickOriginal, true);
-assert.equal(storageMod.sanitizeSettings({ rightClickOriginal: false }).rightClickOriginal, false);
-assert.equal(storageMod.sanitizeSettings({ rightClickOriginal: 'nope' }).rightClickOriginal, true);
 
 const clampedSettings = storageMod.sanitizeSettings({
   contentWidth: 'gigantic',
@@ -1780,10 +1773,15 @@ assert.equal(hidesTitle('互联网广告的衰落', {}), false, 'a headline *abo
 assert.equal(hidesTitle('How sponsored content changed media', {}), false);
 assert.equal(hidesTitle('Rust 1.90 发布', {}), false);
 
-// Master switch
-assert.equal(hidesTitle('【广告】三招提升效率', { builtinFilters: false }), false);
-assert.equal(compileFilterRules([], { builtinFilters: false }).all.length, 0, 'master off compiles nothing');
+// The pack has no master switch: it is always active, and the per-rule switches are the only
+// control. A `builtinFilters: false` left in an old store is simply ignored.
 assert.equal(compileFilterRules([], {}).all.length, 3, 'three built-ins are on by default');
+assert.equal(
+  compileFilterRules([], { builtinFilters: false }).all.length,
+  3,
+  'a stale master-switch value in the store does not disable the pack'
+);
+assert.equal(hidesTitle('【广告】三招提升效率', { builtinFilters: false }), true, 'nor does it unhide ads');
 
 // Per-rule overrides only affect their own rule
 assert.equal(hidesTitle('【广告】三招提升效率', { builtinRuleState: { builtinAd: false } }), false);
@@ -1833,10 +1831,16 @@ assert.deepEqual(
   storageMod.sanitizeSettings({ builtinRuleState: { builtinAd: false, nope: 1 } }).builtinRuleState,
   { builtinAd: false }
 );
-assert.equal(storageMod.sanitizeSettings({ builtinFilters: 'nope' }).builtinFilters, true, 'only an explicit false disables it');
+// The master switch is gone: a stale value in an old store must not disable anything, and the
+// sanitised settings no longer carry the key at all.
+assert.equal(
+  'builtinFilters' in storageMod.sanitizeSettings({ builtinFilters: false }),
+  false,
+  'the retired master switch is dropped from the settings object'
+);
 assert.ok(
-  getBuiltinFilterRules({ builtinFilters: false }).every((r) => r.enabled === false),
-  'the master switch disables every row'
+  getBuiltinFilterRules({ builtinFilters: false }).some((r) => r.enabled),
+  'a stale master-switch value does not disable the pack'
 );
 
 // User rules keep working next to the pack, and the pack comes first
@@ -1845,7 +1849,11 @@ const mixedRules = compileFilterRules(
   {}
 );
 assert.equal(isArticleHidden({ id: 'x1', feedId: 'f1', title: 'spam 一周精选', excerpt: '', author: '' }, mixedRules), true);
-assert.equal(resolveFilterRules([{ id: 'u1' }], { builtinFilters: false }).length, 1);
+assert.equal(
+  resolveFilterRules([{ id: 'u1' }], {}).length,
+  getBuiltinFilterRules({}).filter((r) => r.enabled).length + 1,
+  'user rules follow the enabled built-ins'
+);
 assert.equal(resolveFilterRules([{ id: 'u1' }], {}).length, 4);
 
 // Regression corpus: every entry is a real-shaped headline and the verdict the pack owes it.
@@ -1884,7 +1892,11 @@ assert.equal(hitCounts.get('builtinDigest').count, 1, 'switched-off rules are me
 assert.equal(hitCounts.get('builtinJobs').count, 0);
 assert.deepEqual(hitCounts.get('builtinAd').samples, ['【广告】三招提效']);
 assert.equal(countBuiltinRuleMatches(hitArticles, {}, 1).get('builtinSpamTag').samples.length, 1, 'samples honour the limit');
-assert.equal(countBuiltinRuleMatches(hitArticles, { builtinFilters: false }).get('builtinAd').count, 0);
+assert.equal(
+  countBuiltinRuleMatches(hitArticles, { builtinRuleState: { builtinAd: false } }).get('builtinAd').count,
+  1,
+  'a switched-off rule is still measured: turning it on must show what it would hide'
+);
 // Counting must not mutate the stored records it inspects
 const pristineArticle = { id: 'h5', feedId: 'f1', title: '每周回顾 #13', excerpt: '', author: '', read: false, starred: false };
 countBuiltinRuleMatches([pristineArticle], {});
@@ -1892,10 +1904,10 @@ assert.equal(pristineArticle.read, false, 'the digest rule only marks a throwawa
 
 // A partial settings save must not wipe the overrides saved before it
 await storageMod.saveSettings({ builtinRuleState: { builtinAd: false, builtinDigest: true } });
-const afterBuiltinSave = await storageMod.saveSettings({ builtinFilters: false });
+const afterBuiltinSave = await storageMod.saveSettings({ fontSize: 'large' });
 assert.deepEqual(afterBuiltinSave.builtinRuleState, { builtinAd: false, builtinDigest: true });
-assert.equal(afterBuiltinSave.builtinFilters, false);
-await storageMod.saveSettings({ builtinFilters: true });
+assert.equal(afterBuiltinSave.fontSize, 'large');
+await storageMod.saveSettings({ fontSize: 'medium' });
 
 // Every compile call site must pass settings, or the badge and the list disagree silently
 for (const file of ['src/reader.js', 'src/popup.js', 'src/background.js', 'src/lib/storage.js']) {
@@ -2762,14 +2774,25 @@ for (const page of ['src/reader.html', 'src/popup.html']) {
   );
 }
 
-// 57. The right-click toggle sits directly above "mark as read when opened"
-const toggleOrder = ['settingRightClickOriginal', 'settingAutoMarkRead', 'settingNotifyNew']
+// 57. The behaviour toggles keep their order, and the retired ones are gone for good.
+//
+// "Right-click a title to open the original" and the built-in-pack master switch were removed:
+// both were second controls over a decision that already had one (the browser's own context
+// menu, and the per-rule switches), and the settings panel is easier to scan without them.
+for (const retired of ['settingRightClickOriginal', 'settingBuiltinFilters', 'settingLang', 'settingTheme']) {
+  assert.equal(
+    readerHtmlSource.includes(`id="${retired}"`),
+    false,
+    `the retired control ${retired} must not come back to the settings panel`
+  );
+}
+const toggleOrder = ['settingOpenUnread', 'settingAutoMarkRead', 'settingNotifyNew']
   .map((id) => readerHtmlSource.indexOf(`id="${id}"`));
-assert.ok(toggleOrder.every((pos) => pos > 0), 'all three toggles exist');
+assert.ok(toggleOrder.every((pos) => pos > 0), 'the remaining toggles all exist');
 assert.deepEqual(
   [...toggleOrder].sort((a, b) => a - b),
   toggleOrder,
-  'the right-click toggle comes before auto-mark-read, which comes before notifications'
+  'open-unread comes before auto-mark-read, which comes before notifications'
 );
 
 // 58. Feed discovery reports three distinct outcomes: "cannot inspect" (null), "inspected,
@@ -2891,9 +2914,9 @@ assert.notEqual(
   'an added rule must produce a different compiled set'
 );
 assert.notEqual(
-  compileFilterRules(memoRules, { builtinFilters: false }),
+  compileFilterRules(memoRules, { builtinRuleState: { builtinAd: false } }),
   memoFirst,
-  'the built-in pack is part of the cached identity'
+  'the built-in pack state is part of the cached identity'
 );
 const memoArticle = { id: 'memo1', feedId: 'f1', title: 'spam 一周精选', excerpt: '', author: '' };
 assert.equal(isArticleHidden(memoArticle, compileFilterRules(memoRules, {})), true, 'memoised rules still hide');

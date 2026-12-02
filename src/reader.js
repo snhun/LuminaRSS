@@ -229,11 +229,8 @@ const els = {
   filterResetBtn: document.getElementById('filterResetBtn'),
 
   settingsModal: document.getElementById('settingsModal'),
-  settingLang: document.getElementById('settingLang'),
-  settingTheme: document.getElementById('settingTheme'),
   settingFontSize: document.getElementById('settingFontSize'),
   settingShowFavicons: document.getElementById('settingShowFavicons'),
-  settingBuiltinFilters: document.getElementById('settingBuiltinFilters'),
   settingContentWidth: document.getElementById('settingContentWidth'),
   settingClickAction: document.getElementById('settingClickAction'),
   settingInterval: document.getElementById('settingInterval'),
@@ -243,7 +240,6 @@ const els = {
   settingAutoMarkRead: document.getElementById('settingAutoMarkRead'),
   settingNotifyNew: document.getElementById('settingNotifyNew'),
   clearReadBtn: document.getElementById('clearReadBtn'),
-  settingRightClickOriginal: document.getElementById('settingRightClickOriginal'),
   feedMenu: document.getElementById('feedMenu'),
   storageSummary: document.getElementById('storageSummary'),
   saveSettingsBtn: document.getElementById('saveSettingsBtn'),
@@ -283,6 +279,10 @@ let ui = {
   visibleLimit: PAGE_SIZE,
   selectedArticleId: null,
   renderedArticleId: null,
+  // The article kept visible in the list while it is open in the reading pane. Opening an
+  // article marks it read, which would otherwise remove its own row from the unread section
+  // under the reader. Cleared on a view change and when the reader pane closes.
+  stickyArticleId: null,
   // `{ id, builtin }` while the rule form is editing an existing rule, null when creating.
   editingRule: null,
 };
@@ -834,6 +834,10 @@ function updateSidebarCounts(stats = null) {
 function setView(view) {
   ui.view = view;
   ui.visibleLimit = PAGE_SIZE;
+  // A section change is the moment the "still reading it" exception ends: the user asked for a
+  // different list, so an article that no longer belongs to it must go (that is the whole point
+  // of switching). The reading pane keeps showing it; only its row is dropped.
+  ui.stickyArticleId = null;
   updateActiveNavSelection();
   renderArticleList();
 }
@@ -1218,7 +1222,7 @@ function renderArticleList() {
   updateListSummary();
 
   const { items: filtered, hiddenCount } = getFilteredArticlesWithStats();
-  const sectionSize = sectionTotal(ui, currentCounts());
+  const sectionSize = sectionTotal(ui, currentCounts(), articleById.get(ui.stickyArticleId));
   const listCount = describeListCount(filtered.length, sectionSize);
   els.listCount.textContent = listCount.text;
   els.listCount.title = listCount.hint;
@@ -1410,6 +1414,9 @@ function patchRenderedCardFlags(visible) {
 async function renderReaderPane(forceBodyRefresh = false) {
   const art = articleById.get(ui.selectedArticleId);
   if (!art) {
+    // The reading pane is empty, so nothing is "being read": the next list render may hide the
+    // previously stuck row (see `stickyArticleId`).
+    ui.stickyArticleId = null;
     // Invalidate a body render that may still be awaiting storage: it would otherwise mount
     // into a pane that has just been emptied.
     renderBodyToken += 1;
@@ -1562,6 +1569,8 @@ async function selectArticle(articleId) {
   if (!articleById.has(articleId)) return;
   const prevId = ui.selectedArticleId;
   ui.selectedArticleId = articleId;
+  // Keep this row listed while it is being read, even once it is marked read (see isInScope).
+  ui.stickyArticleId = articleId;
   const art = articleById.get(articleId);
   let mutated = false;
   if (art && !art.read && state.settings.autoMarkRead) {
@@ -1730,20 +1739,6 @@ async function toggleArticleStar(articleId) {
   updateSidebarCounts();
   renderReaderPane(false).catch(() => {});
 }
-
-// Right-clicking an article title opens the original page (the card still selects on
-// left click, and the browser menu stays available everywhere else). It is a setting,
-// because some people rely on the browser's own context menu for links.
-on(els.articleList, 'contextmenu', (event) => {
-  if (state.settings.rightClickOriginal === false) return;
-  const titleEl = event.target && event.target.closest('.card-title');
-  if (!titleEl) return;
-  const card = titleEl.closest('.article-card[data-article-id]');
-  const art = card ? articleById.get(card.dataset.articleId) : null;
-  if (!art || !isSafeHttpUrl(art.link)) return;
-  event.preventDefault();
-  window.open(art.link, '_blank', 'noopener,noreferrer');
-});
 
 /**
  * Re-apply the read/star/kept changes this tab has made but the store may not reflect yet.
@@ -1977,7 +1972,6 @@ let builtinHitsCache = null;
 
 function builtinRuleHits() {
   const key = JSON.stringify([
-    state.settings.builtinFilters,
     state.settings.builtinRuleState,
     state.settings.builtinRuleEdits,
   ]);
@@ -1994,7 +1988,6 @@ function builtinRuleHits() {
 /** Built-in pack: collapsed by default, individually switchable, editable, never deletable. */
 function renderBuiltinRulesList() {
   const rules = getBuiltinFilterRules(state.settings);
-  const masterOn = state.settings.builtinFilters !== false;
   const expanded = state.settings.builtinRulesExpanded === true;
   // Measure the pack against the stored articles so a rule that misfires on these
   // feeds is visible (12 hits) instead of invisible until something disappears.
@@ -2021,7 +2014,6 @@ function renderBuiltinRulesList() {
     const toggle = document.createElement('input');
     toggle.type = 'checkbox';
     toggle.checked = rule.enabled;
-    toggle.disabled = !masterOn;
     toggle.dataset.builtinAction = 'toggle';
     // The row is a `role="button"` edit affordance, so the checkbox has no <label> of its own:
     // without a name a screen reader announces "checkbox, checked" with no way to tell which
@@ -2071,8 +2063,7 @@ function renderBuiltinRulesList() {
   els.filterBuiltinList.replaceChildren(frag);
 
   const enabledCount = rules.filter((rule) => rule.enabled).length;
-  const summary = t('builtinRuleSummary', { on: enabledCount, total: rules.length });
-  els.filterBuiltinHint.textContent = masterOn ? summary : `${summary} · ${t('builtinRulesDisabledHint')}`;
+  els.filterBuiltinHint.textContent = t('builtinRuleSummary', { on: enabledCount, total: rules.length });
   els.filterBuiltinHint.hidden = false;
   applyBuiltinExpanded(expanded);
 }
@@ -2355,14 +2346,10 @@ async function updateStorageSummary() {
 
 async function openSettingsModal() {
   rememberFocus();
-  els.settingLang.value = state.settings.lang;
-  els.settingTheme.value = state.settings.theme;
   els.settingFontSize.value = state.settings.fontSize;
   els.settingShowFavicons.checked = state.settings.showFavicons !== false;
-  els.settingBuiltinFilters.checked = state.settings.builtinFilters !== false;
   els.settingContentWidth.value = state.settings.contentWidth || 'medium';
   els.settingClickAction.value = state.settings.clickAction || 'popup';
-  els.settingRightClickOriginal.checked = state.settings.rightClickOriginal !== false;
   syncIntervalOptions(state.settings.refreshInterval);
   els.settingMaxArticles.value = String(
     state.settings.maxArticlesPerFeed || DEFAULT_MAX_ARTICLES_PER_FEED
@@ -2375,7 +2362,7 @@ async function openSettingsModal() {
   updateStorageSummary();
   // The other dialogs focus their first field; this one has no obvious input, so land on
   // the first control and let Tab/arrow keys take over from there.
-  els.settingLang.focus();
+  els.settingFontSize.focus();
 }
 
 // The tooltip carries the last refresh time, which advances without any other change to the
@@ -2757,23 +2744,13 @@ let savingRules = false;
 
 function setRuleControlsBusy(busy) {
   els.filterSubmitBtn.disabled = busy;
-  // Un-busying must not *enable* a control that is disabled for another reason: the built-in
-  // package's switches are disabled whenever the whole pack is off, and `withRuleWrite` clears
-  // the busy flag in a `finally` that runs *after* `refreshRulePanels()` rebuilt those rows —
-  // so a blanket `disabled = false` re-enabled every built-in switch on the fresh nodes and the
-  // user could toggle a rule inside a pack that is switched off (the write landed but the pack
-  // stayed off, so it silently did nothing until the pack was re-enabled).
-  const packOff = state.settings.builtinFilters === false;
-  for (const [list, isBuiltin] of [
-    [els.filterRulesList, false],
-    [els.filterBuiltinList, true],
-  ]) {
+  // Every row control follows the busy flag directly. The built-in pack used to be gated on a
+  // master switch as well (so un-busying could not re-enable a switch inside a disabled pack);
+  // that switch is gone, so `busy` is now the only reason a row control is disabled.
+  for (const list of [els.filterRulesList, els.filterBuiltinList]) {
     if (!list) continue;
     for (const el of list.querySelectorAll('button, input[type="checkbox"]')) {
-      // The built-in rows' own switches are the ones gated on the pack; their delete buttons
-      // do not exist (built-ins are never deletable), so a checkbox-only rule is enough.
-      const gatedByPack = isBuiltin && packOff && el.type === 'checkbox';
-      el.disabled = busy || gatedByPack;
+      el.disabled = busy;
     }
   }
 }
@@ -3265,14 +3242,10 @@ on(els.settingFontSize, 'change', () => {
 
 on(els.saveSettingsBtn, 'click', async () => {
   const nextSettings = {
-    lang: els.settingLang.value,
-    theme: els.settingTheme.value,
     fontSize: els.settingFontSize.value,
     contentWidth: els.settingContentWidth.value,
     showFavicons: els.settingShowFavicons.checked,
-    builtinFilters: els.settingBuiltinFilters.checked,
     clickAction: els.settingClickAction.value,
-    rightClickOriginal: els.settingRightClickOriginal.checked,
     refreshInterval: Number(els.settingInterval.value) || 0,
     maxArticlesPerFeed: Math.max(
       ARTICLE_RETENTION_LIMITS.min,
@@ -3325,6 +3298,7 @@ on(els.clearReadBtn, 'click', async () => {
     if (ui.selectedArticleId && !articleById.has(ui.selectedArticleId)) {
       ui.selectedArticleId = null;
       ui.renderedArticleId = null;
+      ui.stickyArticleId = null;
     }
     renderAll(false);
     updateStorageSummary();
