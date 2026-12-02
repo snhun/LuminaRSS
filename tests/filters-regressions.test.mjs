@@ -112,14 +112,29 @@ for (const pattern of ['/a+b+c/', '/a.*b.*c/', '/\\s*#?\\s*\\d+/']) {
   assert.deepEqual(compiled.problems, [], `${pattern} must not be reported`);
 }
 
-// A *bounded* outer quantifier is not a nested bomb: `(a+){2}` repeats a fixed number of times.
-// The old guard accepted `{` of any kind after a group, so this safe pattern was downgraded to
-// the literal text "/(a+){2}/", which never occurs in a title — the rule matched nothing and the
-// panel showed "0 命中" with no explanation.
-const boundedGroup = ruleFor('/(a+){2}/');
-assert.equal(boundedGroup.all[0].matcher.type, 'regex');
-assert.equal(isArticleHidden(article('aa'), boundedGroup), true);
-assert.equal(isArticleHidden(article('a'), boundedGroup), false);
+// A bounded outer quantifier is not automatically a bomb — but it is not automatically safe
+// either, and the guard used to answer that question by looking at one group at a time.
+//
+// `(a+){2}` was documented here as "a fixed number of times, therefore cheap". It is not: the
+// group can *stop anywhere* inside a run, so two repetitions already give the backtracker every
+// way to split that run in two. Measured on a 512-character title (the parser's cap) with no
+// trailing match: `/(a+){2}z/` 600 ms, `/(a+){1,2}z/` 600 ms, `/(a+){3}z/` 77 s. So it is refused.
+const splittable = ruleFor('/(a+){2}/');
+assert.equal(splittable.all[0].matcher.type, 'substring', 'a group that can stop anywhere is refused');
+assert.equal(splittable.problems[0].reason, 'unsafe');
+
+// …while a bounded repeat whose body ends in a *required* character cannot split a run, and stays
+// a real regex. This is the distinction the guard now draws, and it is what keeps ordinary
+// patterns like a version number or a phone format working.
+for (const pattern of ['/(a+b){2}/', '/(\\d+\\.){3}\\d+/', '/(?:ab){2}/', '/(a{2}){3}/']) {
+  const compiled = ruleFor(pattern);
+  assert.equal(compiled.all[0]?.matcher.type, 'regex', `${pattern} cannot split a run and stays a regex`);
+  assert.deepEqual(compiled.problems, [], `${pattern} must not be reported`);
+}
+// `(a+){1}` repeats once, which is no repetition at all.
+const singleRepeat = ruleFor('/(a+){1}/');
+assert.equal(singleRepeat.all[0].matcher.type, 'regex', 'a single repetition stays a regex');
+assert.equal(isArticleHidden(article('aaa'), singleRepeat), true);
 
 // The shipped pack must survive the stricter scan, including the digest rule's `\s*#?\s*\d+`.
 for (const rule of getBuiltinFilterRules({})) {
@@ -453,8 +468,12 @@ assert.equal(unknownIcon.getAttribute('data-icon-unknown'), 'nope', 'and is tagg
   assert.ok(downgraded('/(a+){5}b/'), 'five repetitions are enough to blow up');
   assert.ok(downgraded('/(a{1,3})+b/'), 'a bounded inner repeat under an unbounded group is not compiled');
   assert.ok(downgraded('/(?:a{2,3})+b/'), 'and the same through a non-capturing group');
-  // …without over-reaching: a small repeat, a plain group and a literal all stay regexes.
-  assert.ok(!downgraded('/(a+){2}/'), 'two repetitions are cheap and stay a regex');
+  // Two repetitions are *not* cheap when the group can stop anywhere — see the measurement in
+  // the `splittable` block above (`/(a+){2}z/` is 600 ms on a 512-character title).
+  assert.ok(downgraded('/(a+){2}/'), 'a group that can stop anywhere is refused even at two repetitions');
+  // …without over-reaching: a group whose body ends in a required character, a group with no
+  // quantifier inside, and a plain literal all stay regexes.
+  assert.ok(!downgraded('/(a+b){2}/'), 'a group that cannot stop anywhere stays a regex');
   assert.ok(!downgraded('/(ab){2}/'), 'a group with no quantifier inside stays a regex');
   assert.ok(!downgraded('/abc/i'), 'a plain pattern stays a regex');
   // The shipped pack must still compile to regexes; a downgrade here would silently disable it.

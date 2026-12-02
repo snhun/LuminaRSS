@@ -387,7 +387,14 @@ function rebuildIndexes() {
     const listedHere = sel
       ? (ui.view === 'hidden' ? isArticleHidden(sel, compiledRules) : !isArticleHidden(sel, compiledRules))
       : false;
-    if (!sel || !listedHere) {
+    // A row that is only *momentarily* out of place keeps the pane.
+    //
+    // `setFilterExempt()` is the case this exists for: pressing 保留 in the 被过滤 view makes the
+    // article non-hidden, so it is no longer part of that list — and this guard used to clear the
+    // selection, which emptied the reading pane on the very article the user was reading while
+    // the toast said "已保留这篇". The article still exists, and the next view change drops it
+    // naturally, so only a genuinely missing article closes the pane here.
+    if (!sel) {
       ui.selectedArticleId = null;
       ui.renderedArticleId = null;
     }
@@ -1506,7 +1513,11 @@ async function renderReaderPane(forceBodyRefresh = false) {
   }
 
   if (feed && feed.title) {
-    els.readerFeedName.textContent = feed.title;
+    // Guarded like the siblings below: `#articleReader` is an `aria-live="polite"` region, so an
+    // identical assignment still removes and re-inserts the text node — a childList mutation on
+    // every render pass (roughly every 800 ms while reading) that a screen reader may announce
+    // again. Only a real change is written.
+    if (els.readerFeedName.textContent !== feed.title) els.readerFeedName.textContent = feed.title;
     els.readerFeedName.hidden = false;
     setLabel(els.readerFeedName, `${t('filterByFeed')} · ${feed.title}`);
   } else {
@@ -1600,8 +1611,14 @@ function renderAllUnsafe(forceBodyRefresh) {
   updateThemeButton();
   updateSortButton();
   updateFilterRuleBadge();
-  applyFontSize(state.settings.fontSize);
-  applyContentWidth(state.settings.contentWidth);
+  // The two settings the dialog previews live are skipped while it is open: choosing 大号 in the
+  // form applies the class without touching `state.settings`, so re-applying the *stored* value
+  // on the next render (any storage echo — a background refresh, the auto-read flush) silently
+  // undid the preview and left the control and the pane disagreeing until the dialog closed.
+  if (els.settingsModal?.hidden !== false) {
+    applyFontSize(state.settings.fontSize);
+    applyContentWidth(state.settings.contentWidth);
+  }
   applyListCollapsed(state.settings.listCollapsed);
   if (!resizing) applyColumnWidths(state.settings.columnWidths);
   renderSidebar();
@@ -2586,7 +2603,12 @@ function openFeedMenu(feedId, x, y, anchorRow = null) {
  */
 async function runFeedMenuAction(action) {
   const feedId = feedMenuFeedId;
-  closeFeedMenu();
+  // Restore focus for the actions that keep the row, and only for those: the focused menu item
+  // is inside the popup that is about to be hidden, so the browser blurs it and
+  // `document.activeElement` becomes `<body>` — the next Tab then restarts at the top of the
+  // document. Edit opens a dialog (which takes focus) and delete removes the row, so neither
+  // wants the row focused underneath.
+  closeFeedMenu(action !== 'edit' && action !== 'delete');
   if (!feedId || !action) return;
   if (action === 'refresh') await refreshFeed(feedId);
   else if (action === 'markRead') await markFeedRead(feedId);
@@ -2765,7 +2787,10 @@ async function saveRuleEdit(values) {
       return;
     }
     state.settings = res.settings;
-    cancelRuleEdit();
+    // `true` clears the feed scope, exactly like the cancel button: this is a "done editing"
+    // path, and leaving the scope behind meant the *next* rule created from the form was silently
+    // bound to the feed the previous rule was edited for.
+    cancelRuleEdit(true);
     await afterRuleChange(res.articlesChanged);
     showToast(t('builtinRuleSaved'));
     return;
@@ -2782,7 +2807,8 @@ async function saveRuleEdit(values) {
     return;
   }
   state.filterRules = res.filterRules;
-  cancelRuleEdit();
+  // `true`: see the builtin save above — a finished edit must not leave its feed scope behind.
+  cancelRuleEdit(true);
   await afterRuleChange(res.articlesChanged);
   showToast(t('ruleUpdated'));
 }
@@ -2959,7 +2985,7 @@ on(els.filterResetBtn, 'click', async () => {
     return;
   }
   state.settings = res.settings;
-  cancelRuleEdit();
+  cancelRuleEdit(true);
   await afterRuleChange(res.articlesChanged);
   showToast(t('builtinRuleReset'));
 });

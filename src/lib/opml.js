@@ -85,7 +85,11 @@ export function parseOpml(xmlText, defaultFolder = '') {
     // than `xmlUrl=`; reading only `xmlurl` imported such a file as a list of empty folders and
     // told the user nothing. `url` is only honoured on an outline that declares itself a feed,
     // so an ordinary bookmark outline does not turn into a subscription.
-    const legacyUrl = attrs.type === 'rss' || attrs.type === 'feed' ? attrs.url : '';
+    // Compared case-insensitively: `parseAttributes` lower-cases attribute *names* only, so an
+    // exporter that writes `type="RSS"` was read as a folder and every feed in the file vanished
+    // from the import with no error. Trimming covers `type=" rss "`.
+    const outlineType = String(attrs.type || '').trim().toLowerCase();
+    const legacyUrl = outlineType === 'rss' || outlineType === 'feed' ? attrs.url : '';
     const xmlUrl = normalizeFeedInputUrl(attrs.xmlurl || legacyUrl);
     const title = (attrs.title || attrs.text || '').trim();
 

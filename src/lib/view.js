@@ -291,7 +291,12 @@ export function buildFeedSignature(feeds, lang, showFavicons = true) {
       feed.url || '',
       feed.icon || '',
       feed.lastError || '',
-      String(feed.failCount || 0)
+      String(feed.failCount || 0),
+      // The row's tooltip prints "上次刷新：…". Leaving it out meant a refresh that changed
+      // nothing else produced an identical signature, `renderSidebar` returned early, and the
+      // stale time stayed on screen — the `mouseover` repair could not help either, because the
+      // pointer was already on that row.
+      String(feed.lastFetched || 0)
     );
   }
   return parts.join(SIGNATURE_SEP);

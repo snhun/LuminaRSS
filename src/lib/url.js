@@ -41,7 +41,20 @@ export function normalizeFeedInputUrl(raw) {
   const trimmed = String(raw ?? '').trim();
   if (!trimmed) return '';
   const prefixed = trimmed.match(/^(?:feed|itpc|pcast):(.*)$/i);
-  if (!prefixed) return normalizeFeedUrl(trimmed);
+  // The unprefixed case goes through the same validation, not straight to `normalizeFeedUrl()`:
+  // that shortcut is what let a credentialed URL (`https://user:pw@host/feed`) into the store
+  // even after the check was added to the other branch.
+  //
+  // It still gets the same scheme repair the `feed:` branch has: a bare `example.com/feed.xml` is
+  // what people paste, and `new URL()` rejects it outright, so without this the typed form that
+  // the add box and its error message are both built around stopped working.
+  if (!prefixed) {
+    // Only a *missing* scheme may be repaired. A string that already declares one is taken as
+    // written, so `file:///etc/passwd` is refused instead of being glued onto `https://` and
+    // stored as `https://file///etc/passwd` — a subscription that can never be fetched.
+    if (/^[a-z][a-z0-9+.-]*:/i.test(trimmed)) return requireFetchableHttpUrl(trimmed);
+    return requireFetchableHttpUrl(`https://${trimmed}`);
+  }
   // `feed: https://…` and `feed: //host/rss` are both seen in the wild, so the separator is
   // whatever run of slashes/whitespace follows the scheme. Trimming it is not cosmetic: leaving
   // a space produced `https:// legacy.example/rss`, which passes the callers' `^https?://` gate
@@ -50,11 +63,32 @@ export function normalizeFeedInputUrl(raw) {
   const rest = prefixed[1].replace(/^[\s/]+/, '').trim();
   if (!rest) return '';
   const candidate = /^https?:\/\//i.test(rest) ? rest : `https://${rest}`;
+  return requireFetchableHttpUrl(candidate);
+}
+
+/**
+ * Canonical form of an http(s) address that `fetch()` can actually request, or `''`.
+ *
+ * Two rejections, both of which used to reach the store:
+ *
+ *  - A host the URL parser accepts but the network cannot (`https://a b/c`).
+ *  - **Credentials.** `https://user:pw@host/feed` is a perfectly valid URL and passes every
+ *    scheme check, but Fetch forbids it outright — `new Request()` throws
+ *    `TypeError: Request cannot be constructed from a URL that includes credentials`. The
+ *    subscription was therefore stored, never fetched, and the failure surfaced as the raw engine
+ *    message *including the password* in the popup's toast (`describeFeedError` has no mapping
+ *    for a TypeError and returns it verbatim). Rejecting it here turns a silent, leaking failure
+ *    into the ordinary INVALID_URL message.
+ *
+ * Basic-auth feeds are not supported; supporting them would mean moving the credentials into an
+ * `Authorization` header, which is a feature, not a normalisation.
+ */
+function requireFetchableHttpUrl(candidate) {
   try {
     const parsed = new URL(candidate);
     if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return '';
-    // A URL parser happily accepts `https://` + a host with spaces in it; the fetch never can.
     if (/\s/.test(parsed.hostname) || !parsed.hostname) return '';
+    if (parsed.username || parsed.password) return '';
     return normalizeFeedUrl(candidate);
   } catch (_) {
     return '';
@@ -88,12 +122,17 @@ export function feedDedupeKey(raw) {
   let key = normalized;
   try {
     const parsed = new URL(normalized);
-    key = `${parsed.protocol}//${parsed.host}${parsed.pathname}${parsed.search}`;
+    // The slash is stripped from the *path* before the key is composed, never from the finished
+    // string: a trailing `/` that belongs to the query (`?p=/`) is data, and stripping it there
+    // made `https://ex.com/f?p=/` and `https://ex.com/f?p=` the same key — so the second feed was
+    // refused on add and silently dropped by the importer, while `normalizeFeedUrl` (what the
+    // store actually holds) kept them apart.
+    key = `${parsed.protocol}//${parsed.host}${parsed.pathname.replace(/\/+$/, '')}${parsed.search}`;
   } catch (_) {
     // Not a URL the parser understands: fall back to the whole string, which is what the
     // caller will store anyway.
   }
-  // Only strip the slash after a path: `https://example.com/` is the site root, and turning it
-  // into `https://example.com` is the same address to every server, so one rule covers both.
-  return key.replace(/\/+$/, '');
+  // `https://example.com/` is the site root, and turning it into `https://example.com` is the
+  // same address to every server, so the path strip above already covers both spellings.
+  return key;
 }

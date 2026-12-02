@@ -156,7 +156,14 @@ export function decodeXmlEntities(str) {
       }
       return match;
     }
-    return NAMED_ENTITIES[code] ?? NAMED_ENTITIES[code.toLowerCase()] ?? match;
+    // `hasOwn`, not `in` and not a bare lookup: `NAMED_ENTITIES` is a plain object literal, so
+    // `&constructor;` and `&toString;` resolved through Object.prototype and decoded to native
+    // function source — `"Use &constructor; here"` became `"Use function Object() { [native
+    // code] } here"`, straight into a stored title. Browsers leave an unknown entity as text.
+    if (Object.hasOwn(NAMED_ENTITIES, code)) return NAMED_ENTITIES[code];
+    const lower = code.toLowerCase();
+    if (lower !== code && Object.hasOwn(NAMED_ENTITIES, lower)) return NAMED_ENTITIES[lower];
+    return match;
   });
 }
 
@@ -249,27 +256,93 @@ export function parseAttributes(attrStr) {
   return attrs;
 }
 
-function getTagRegex(tagName) {
-  let re = TAG_REGEX_CACHE.get(tagName);
+/**
+ * Opening tag of `tagName`, as a cursor scan.
+ *
+ * The previous single pattern —
+ * `<name(?:\s+…)?(?:\/>|>([\s\S]{0,1000000}?)<\/name\s*>)` — retried its lazy body at every start
+ * position, so a document that opened `<title>` many times without ever closing it rescanned up
+ * to 1 MB forward per occurrence: measured 856 ms for 16 000 markers (112 KB) and 3.4 s for
+ * 32 000, quadrupling per doubling. At the 5 MB feed ceiling that is tens of minutes of blocked
+ * worker — the MV3-kill class the comment on `forEachBlock` says was fixed there but was left
+ * here. The 1 MB body bound also meant a legitimate body over that size matched nothing at all:
+ * a `<content:encoded>` with 1.1 MB of text silently parsed as empty.
+ *
+ * So: match only the opening tag (its attributes cannot contain `<`, which keeps this linear),
+ * then locate the close tag from an advancing cursor. A close tag that is not found once cannot
+ * be found later, so the scan stops instead of rescanning.
+ *
+ * Both searches run on the *original* string with a `gi` pattern. They used to run on a
+ * `xml.toLowerCase()` copy and slice the original with the resulting index — valid only while the
+ * two are the same length, and they are not: `'\u0130'.toLowerCase()` is two code units, so one
+ * dotted capital I (ordinary Turkish — `İstanbul`, `İletişim`) shifted every later index by one
+ * and blanked the title of every item after it.
+ *
+ * @param {string} xml document
+ * @param {string} tagName element name
+ * @returns {Array<{attrs: object, inner: string, text: string}>}
+ */
+function extractTags(xml, tagName) {
+  const openRe = getOpenTagRegex(tagName);
+  const closeRe = getCloseTagRegex(tagName);
+  const results = [];
+  let cursor = 0;
+  for (;;) {
+    openRe.lastIndex = cursor;
+    const open = openRe.exec(xml);
+    if (!open) break;
+    const attrs = parseAttributes(open[1] || '');
+    const tagEnd = open.index + open[0].length;
+    // `<empty/>` is a complete element: its content is empty, not the next one's body.
+    if (open[2] === '/') {
+      results.push({ attrs, inner: '', text: '' });
+      cursor = tagEnd;
+      continue;
+    }
+    closeRe.lastIndex = tagEnd;
+    const close = closeRe.exec(xml);
+    // No close tag anywhere after this point: the rest of the document is not a usable element.
+    // Stopping here is what makes the unclosed-marker case linear instead of quadratic.
+    if (!close) break;
+    const inner = xml.slice(tagEnd, close.index);
+    results.push({ attrs, inner, text: stripCdata(inner) });
+    cursor = close.index + close[0].length;
+  }
+  return results;
+}
+
+/** Cached opening-tag pattern: attributes only, no body. */
+function getOpenTagRegex(tagName) {
+  const key = `open:${tagName}`;
+  let re = TAG_REGEX_CACHE.get(key);
   if (!re) {
-    const escaped = tagName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-    // Attribute values are matched with their quotes: a `>` inside a URL or a title
-    // (`<media:content url="…?a=1>2">`) would otherwise truncate the tag and hide the
-    // attributes that follow it. `/` is deliberately *not* accepted as a separator here:
-    // feed XML is well-formed, and letting it through makes `<empty/>` swallow the next
-    // `<empty>…</empty>`.
-    //
-    // `<` is excluded from the unquoted run: a tag body never contains one, and without that
-    // a document full of unclosed `<title ` elements made every occurrence rescan the whole
-    // remainder (1.8 s for 20k of them) — a hang on a malformed feed, inside the parser.
+    const escaped = escapeTagName(tagName);
+    // Attribute values keep their quotes: a `>` inside a URL or a title
+    // (`<media:content url="…?a=1>2">`) would otherwise truncate the tag. `/` is deliberately not
+    // a separator inside the attribute run, and `<` cannot appear there at all — which is what
+    // bounds this match to one tag.
     re = new RegExp(
-      `<${escaped}(?:\\s+((?:[^>"'<]|"[^"]*"|'[^']*')*?))?(?:\\/>|>([\\s\\S]{0,1000000}?)<\\/${escaped}\\s*>)`,
+      `<${escaped}(?:\\s+((?:[^>"'<]|"[^"]*"|'[^']*')*?))?(\\/)?>`,
       'gi'
     );
-    TAG_REGEX_CACHE.set(tagName, re);
+    TAG_REGEX_CACHE.set(key, re);
   }
-  re.lastIndex = 0;
   return re;
+}
+
+/** Cached close-tag pattern, `</name\s*>`. */
+function getCloseTagRegex(tagName) {
+  const key = `close:${tagName}`;
+  let re = TAG_REGEX_CACHE.get(key);
+  if (!re) {
+    re = new RegExp(`<\\/${escapeTagName(tagName)}\\s*>`, 'gi');
+    TAG_REGEX_CACHE.set(key, re);
+  }
+  return re;
+}
+
+function escapeTagName(tagName) {
+  return tagName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }
 
 /**
@@ -288,58 +361,45 @@ function getTagRegex(tagName) {
  * @param {(block: string) => void} onBlock receives each block body in document order
  */
 function forEachBlock(xml, name, limit, onBlock) {
-  // Case-insensitive like the `gi` regexes this replaced: feed XML is normally lower-case, but
-  // the old patterns accepted `<ITEM>`, and a feed that spelled it that way would otherwise stop
-  // yielding items entirely.
-  const lower = xml.toLowerCase();
-  const openToken = `<${name}`;
-  const closeToken = `</${name}>`;
+  // Searched with `gi` patterns on the *original* string, not `xml.toLowerCase()`.
+  //
+  // The folded-copy form is only valid while the copy has the same length, and it does not:
+  // `'\u0130'.toLowerCase()` is two code units, so a single dotted capital I — ordinary Turkish
+  // (`İstanbul`, `İletişim`) — shifted every later index by one. A channel title containing one
+  // blanked the title of every item after it. A regex keeps `lastIndex` relative to the original.
+  const openRe = new RegExp(`<${escapeTagName(name)}(?=[\\s/>])`, 'gi');
+  // `</item>` used to be required verbatim, so `</item >` — legal XML, `ETag ::= '</' Name S? '>'`
+  // — made the scanner run to the *next* item's close tag: two items merged into one and the
+  // second one's title, link and body were lost. `\s*` before `>` accepts both spellings.
+  const closeRe = new RegExp(`<\\/${escapeTagName(name)}\\s*>`, 'gi');
   let count = 0;
   let cursor = 0;
   while (count < limit) {
-    const start = lower.indexOf(openToken, cursor);
-    if (start < 0) return;
-    // The name must end at a boundary: `<itemized>` is not an item.
-    const after = lower.charCodeAt(start + openToken.length);
-    const isBoundary = Number.isNaN(after) || after === 0x3e || after === 0x20
-      || after === 0x09 || after === 0x0a || after === 0x0d || after === 0x2f;
-    if (!isBoundary) {
-      cursor = start + openToken.length;
-      continue;
-    }
-    const bodyStart = lower.indexOf('>', start);
+    openRe.lastIndex = cursor;
+    const open = openRe.exec(xml);
+    if (!open) return;
+    const start = open.index;
+    const bodyStart = xml.indexOf('>', start);
     if (bodyStart < 0) return;
     // A self-closing `<item/>` is an empty block, not the opening of the next one.
     //
     // Without this the scanner looked for `</item>` and found the *next* item's closing tag, so
     // `<item/><item>…</item>` produced one item whose body was the second one's — the real first
-    // item vanished and the second was silently duplicated as its own content. `-2` skips the
-    // `>` that was just located.
-    if (lower.charCodeAt(bodyStart - 1) === 0x2f) {
+    // item vanished and the second was silently duplicated as its own content.
+    if (xml.charCodeAt(bodyStart - 1) === 0x2f) {
       onBlock('');
       count += 1;
       cursor = bodyStart + 1;
       continue;
     }
-    const end = lower.indexOf(closeToken, bodyStart + 1);
+    closeRe.lastIndex = bodyStart + 1;
+    const close = closeRe.exec(xml);
     // No closing tag left: the rest of the document is not a usable block.
-    if (end < 0) return;
-    onBlock(xml.slice(bodyStart + 1, end));
+    if (!close) return;
+    onBlock(xml.slice(bodyStart + 1, close.index));
     count += 1;
-    cursor = end + closeToken.length;
+    cursor = close.index + close[0].length;
   }
-}
-
-function extractTags(xml, tagName) {
-  const re = getTagRegex(tagName);
-  const results = [];
-  let m;
-  while ((m = re.exec(xml)) !== null) {
-    const attrs = parseAttributes(m[1] || '');
-    const inner = m[2] !== undefined ? m[2] : '';
-    results.push({ attrs, inner, text: stripCdata(inner) });
-  }
-  return results;
 }
 
 function firstTag(xml, tagNames) {
@@ -417,7 +477,18 @@ function parseDateInfo(dateStr) {
   if (!Number.isFinite(parsed) && /^\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}/.test(s)) {
     parsed = Date.parse(s.replace(/\s+/, 'T'));
   }
-  return Number.isFinite(parsed) ? { ms: parsed, dated: true } : { ms: Date.now(), dated: false };
+  // The plausibility window applies to string dates too, not just to numeric epochs.
+  //
+  // `epochToMs` rejects anything outside 1990…now+5y, but the `Date.parse` path returned whatever
+  // V8 accepted: `Fri, 01 Jan 2100 00:00:00 GMT` became a year-2100 item that pinned itself to
+  // the top of the list forever and never aged out, and `0001-01-01T00:00:00Z` became an item
+  // retention deleted on arrival — while the *same instant* as a numeric epoch was correctly
+  // treated as undated. A date outside the window is "no date", which is what the caller already
+  // knows how to handle.
+  if (!Number.isFinite(parsed)) return { ms: Date.now(), dated: false };
+  const latest = Date.now() + MAX_FUTURE_MS;
+  if (parsed < MIN_DATE_MS || parsed > latest) return { ms: Date.now(), dated: false };
+  return { ms: parsed, dated: true };
 }
 
 /**
@@ -533,7 +604,10 @@ function maskCdata(xml) {
       parts.push(`\u0000${sections.length - 1}\u0000`);
       break;
     }
-    sections.push(xml.slice(start + 9, end));
+    // `source`, not `xml`: the NUL sanitising above is exactly what keeps the
+    // `\u0000<n>\u0000` placeholder shape un-forgeable, and reading the section from the raw
+    // document let a literal NUL travel into a stored field.
+    sections.push(source.slice(start + 9, end));
     parts.push(`\u0000${sections.length - 1}\u0000`);
     i = end + 3;
   }

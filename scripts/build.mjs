@@ -63,7 +63,18 @@ function collectFiles(dir, baseDir = dir) {
   for (const name of fs.readdirSync(dir).sort()) {
     if (name.startsWith('.')) continue; // editor/OS droppings (.DS_Store, .swp, ...)
     const full = path.join(dir, name);
-    const stat = fs.statSync(full);
+    // `lstatSync`, not `statSync`: `cpSync` copies a symlink *as a symlink* (dereference is off
+    // by default), while `statSync` follows it. A link planted in `src/` therefore shipped its
+    // target's contents into the published ZIP under an in-package name — a file that is not
+    // part of the package at all — and a *directory* link recursed until the OS raised ELOOP,
+    // failing the build with a raw error. The packaged file list must be exactly the regular
+    // files under `src/`, so anything else is refused by name.
+    const stat = fs.lstatSync(full);
+    if (stat.isSymbolicLink()) {
+      throw new Error(
+        `refusing to package the symlink "${path.relative(ROOT, full)}": the build only ships regular files from src/`
+      );
+    }
     if (stat.isDirectory()) {
       entries.push(...collectFiles(full, baseDir));
     } else if (stat.isFile()) {
@@ -477,7 +488,21 @@ export function buildAll(version = packageVersion(), outDir = DIST_DIR) {
   const coversProtected = protectedDirs.some(
     (dir) => outRoot === dir || dir.startsWith(outRoot + path.sep)
   );
-  if (coversProtected) {
+  // Two holes the predicate above leaves, both reachable from a mistyped path:
+  //
+  //  - A filesystem root never matches, because `outRoot + path.sep` turns '/' into '//'.
+  //  - An output dir *inside* the source tree (`<repo>/src/dist`) is not "a dir the build reads
+  //    from", so it passed — and then `cpSync(SRC_DIR, …)` copied the source into its own
+  //    subtree and threw ERR_FS_CP_EINVAL, leaving junk inside `src/` after `rmSync` had already
+  //    deleted the target.
+  const isFilesystemRoot = path.parse(outRoot).root === outRoot;
+  const insideSource = outRoot.startsWith(SRC_DIR + path.sep)
+    || outRoot.startsWith(MANIFESTS_DIR + path.sep)
+    || outRoot.startsWith(path.join(ROOT, 'scripts') + path.sep)
+    || outRoot.startsWith(path.join(ROOT, 'tests') + path.sep)
+    || outRoot.startsWith(path.join(ROOT, '.git') + path.sep)
+    || outRoot.startsWith(path.join(ROOT, '.github') + path.sep);
+  if (coversProtected || isFilesystemRoot || insideSource) {
     throw new Error(
       `refusing to build into "${outRoot}": it is, or contains, part of the repository. Pass a dedicated output directory.`
     );

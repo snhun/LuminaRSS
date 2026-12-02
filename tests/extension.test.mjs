@@ -213,7 +213,17 @@ assert.ok(!clean.includes('style='));
 assert.ok(!clean.includes('srcset'));
 assert.ok(!clean.includes('javascript:'));
 assert.ok(!clean.includes('&#106;'));
-assert.ok(clean.includes('href="https://example.com/ok" target="_blank" rel="noopener noreferrer"'));
+// `target`/`rel` are prepended rather than appended: a browser keeps the *first* occurrence of a
+// duplicated attribute, so appending them let a feed's own `target`/`rel` win whenever a
+// name-level strip missed its spelling. Asserted as a set, not as a fixed order.
+{
+  const anchor = /<a[^>]*href="https:\/\/example\.com\/ok"[^>]*>/.exec(clean)?.[0] || '';
+  assert.ok(anchor, 'the allowed link survives');
+  assert.ok(/target="_blank"/.test(anchor), 'it opens in a new tab');
+  assert.ok(/rel="noopener noreferrer"/.test(anchor), 'and carries noopener noreferrer');
+  assert.equal((anchor.match(/target=/g) || []).length, 1, 'the attribute is not duplicated');
+  assert.equal((anchor.match(/rel=/g) || []).length, 1, 'and neither is rel');
+}
 assert.ok(clean.includes('<a href="#section-1">TOC</a>'));
 assert.ok(clean.includes('src="https://example.com/pic.jpg"'));
 assert.ok(clean.includes('src="https://cdn.example.com/pic2.jpg"'));
@@ -3240,11 +3250,16 @@ assert.equal(
 // 67. An ordinary query string must not be mistaken for a glued attribute. Detecting the glued
 // shape from the attribute *text* (`="…"name=`) fired on `href="…?a=1&b=2"` and dropped the
 // whole link; the scan now reports a glued name only when it actually skipped the separator.
-assert.equal(
-  sanitizeHtml('<a href="https://x/?a=1&amp;b=2">amp</a>', 'https://site.example/'),
-  '<a href="https://x/?a=1&amp;b=2" target="_blank" rel="noopener noreferrer">amp</a>',
-  'an &amp; inside a query string keeps the link'
-);
+// `target`/`rel` are prepended (a browser keeps the *first* duplicate), so the assertion is on
+// the attribute set rather than on a fixed order.
+{
+  const out = sanitizeHtml('<a href="https://x/?a=1&amp;b=2">amp</a>', 'https://site.example/');
+  assert.equal(
+    out,
+    '<a target="_blank" rel="noopener noreferrer" href="https://x/?a=1&amp;b=2">amp</a>',
+    'an &amp; inside a query string keeps the link'
+  );
+}
 assert.equal(
   sanitizeHtml('<a href="https://x/?a=1&b=2">amp</a>', 'https://site.example/').includes('href="https://x/?a=1&amp;b=2"'),
   true,

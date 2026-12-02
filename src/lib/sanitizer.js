@@ -33,6 +33,13 @@ export const FORBIDDEN_TAGS = new Set([
   // and the reader's own chrome that followed it. `<xmp>`, `<listing>`, `<noembed>` and
   // `<noframes>` are the same family (obsolete, but still honoured by every browser).
   'plaintext', 'xmp', 'listing', 'noembed', 'noframes',
+  // `<title>` is RCDATA and, in the "in body" insertion mode, is processed with the "in head"
+  // rules: everything up to `</title>` (or end of input) becomes non-rendered text. A body whose
+  // first token is `<title>` therefore puts that element in `<head>` and leaves `<body>` empty —
+  // the reader adopts only the body's children, so the article rendered *nothing* while its
+  // excerpt still read normally. Mid-body it silently swallowed the prose up to the next
+  // `</title>`: `<p>a</p><title>x<p>b</p>` showed "a" only.
+  'title',
 ]);
 
 /**
@@ -44,6 +51,9 @@ export const FORBIDDEN_TAGS = new Set([
  */
 const RAW_TEXT_TAGS = new Set([
   'script', 'style', 'noscript', 'plaintext', 'xmp', 'listing', 'noembed', 'noframes',
+  // RCDATA, same family: the content is text, not markup, so it cannot be vetted and has to go
+  // with the tag.
+  'title',
 ]);
 /**
  * Raw-text elements whose content is never readable prose.
@@ -96,7 +106,17 @@ export const UNSAFE_ATTRIBUTES = new Set([
 const EVENT_ATTR_RE = /(?:^|[\s/])on[a-z0-9_-]+(?:[ \t\n\r\f]{0,16}=[ \t\n\r\f]{0,16}(?:"[^"]*"|'[^']*'|[^\s><]+)?)?/gi;
 // `class` is dropped from feed markup: article HTML must not reach into the reader's own
 // class namespace (a feed could otherwise paint `.modal-backdrop` or `.toast` over the UI).
-const CLASS_ATTR_RE = /(?:^|[\s/])class[ \t\n\r\f]{0,16}=[ \t\n\r\f]{0,16}(?:"[^"]*"|'[^']*'|[^\s/>]+)/gi;
+//
+// The whitespace runs are unbounded (`[ \t\n\r\f]*`, still linear) and the `=` with its value is
+// optional. `{0,16}` looked like a bound but was a hole: the *scanner* accepts any run of
+// whitespace before `=`, so `<a href` + 17 spaces + `="https://good.example/x">` missed every
+// name-level strip, and the orphan-`=` cleanup then deleted the value — the link silently pointed
+// at the current page. A valueless `rel`/`target` survived the same way and, because a browser
+// keeps the *first* occurrence of a duplicated attribute, the `rel="noopener noreferrer"` appended
+// below was discarded in favour of the feed's empty one.
+const ATTR_GAP = '[ \t\n\r\f]*';
+const ATTR_VALUE = "(?:" + ATTR_GAP + "=(?:" + ATTR_GAP + "\"[^\"]*\"|'[^']*'|[^\\s/>\"]*))?";
+const CLASS_ATTR_RE = new RegExp(`(?:^|[\\s/])class${ATTR_VALUE}`, 'gi');
 // Value is optional so valueless boolean attributes such as <video autoplay> are dropped
 // too; the lookahead keeps longer names (e.g. `background-position`) from being truncated.
 //
@@ -112,10 +132,10 @@ const UNSAFE_ATTR_RE = new RegExp(
 // `withQuotedValuesMasked`, so the bare-value branch is unreachable in practice — but it still
 // has to exclude `"`, because a class that accepts a quote turns a stray pass into
 // `alt="Encoding and ` (an unterminated attribute that swallows the rest of the article).
-const TARGET_ATTR_RE = /(?:^|[\s/])target[ \t\n\r\f]{0,16}=[ \t\n\r\f]{0,16}(?:"[^"]*"|'[^']*'|[^\s/>"]+)/gi;
-const REL_ATTR_RE = /(?:^|[\s/])rel[ \t\n\r\f]{0,16}=[ \t\n\r\f]{0,16}(?:"[^"]*"|'[^']*'|[^\s/>"]+)/gi;
-const REFERRERPOLICY_ATTR_RE = /(?:^|[\s/])referrerpolicy[ \t\n\r\f]{0,16}=[ \t\n\r\f]{0,16}(?:"[^"]*"|'[^']*'|[^\s/>"]+)/gi;
-const DECODING_ATTR_RE = /(?:^|[\s/])decoding[ \t\n\r\f]{0,16}=[ \t\n\r\f]{0,16}(?:"[^"]*"|'[^']*'|[^\s/>"]+)/gi;
+const TARGET_ATTR_RE = new RegExp(`(?:^|[\\s/])target${ATTR_VALUE}`, 'gi');
+const REL_ATTR_RE = new RegExp(`(?:^|[\\s/])rel${ATTR_VALUE}`, 'gi');
+const REFERRERPOLICY_ATTR_RE = new RegExp(`(?:^|[\\s/])referrerpolicy${ATTR_VALUE}`, 'gi');
+const DECODING_ATTR_RE = new RegExp(`(?:^|[\\s/])decoding${ATTR_VALUE}`, 'gi');
 
 /** Quoted attribute values, matched as a unit so the masking below can hold them aside. */
 const QUOTED_VALUE_RE = /"[^"]*"|'[^']*'/g;
@@ -129,6 +149,8 @@ const CHAR_GT = 62;
 const CHAR_SLASH = 47;
 const CHAR_BANG = 33;
 const CHAR_QUESTION = 63;
+const CHAR_DQUOTE = 34;
+const CHAR_SQUOTE = 39;
 /**
  * How far the tag scan may run before it gives up on a tag.
  *
@@ -238,7 +260,11 @@ function findRawTextEnd(html, name, from, memo) {
   if (missAt !== undefined && from >= missAt) return null;
   let re = RAW_TEXT_END_RES.get(name);
   if (!re) {
-    re = new RegExp(`</${name}(?:\\s[^>]*)?>`, 'gi');
+    // `[\s/]` after the name, not just whitespace: a browser ends the element at `</script/>`
+    // too, and requiring whitespace made a *closed* script look unclosed — CODE_RAW_TEXT_TAGS
+    // then dropped the entire rest of the article (`<p>a</p><script>x</script/><p>later</p>`
+    // rendered as "a" only), while the `<xmp>` variant leaked `x</xmp/>` into the body.
+    re = new RegExp(`</${name}(?:[\\s/][^>]*)?>`, 'gi');
     RAW_TEXT_END_RES.set(name, re);
   }
   re.lastIndex = from;
@@ -258,17 +284,53 @@ function findRawTextEnd(html, name, from, memo) {
 function skipElementSubtree(html, name, from, memo) {
   const missAt = memo.subtreeMiss.get(name);
   if (missAt !== undefined && from >= missAt) return from;
-  let re = SUBTREE_RE.get(name);
-  if (!re) {
-    re = new RegExp(`<(/?)${name}(?:\\s[^>]*)?>`, 'gi');
-    SUBTREE_RE.set(name, re);
-  }
-  re.lastIndex = from;
+  const token = name.toLowerCase();
   let depth = 1;
-  let match;
-  while ((match = re.exec(html)) !== null) {
-    depth += match[1] === '/' ? -1 : 1;
-    if (depth === 0) return match.index + match[0].length;
+  let i = from;
+  for (;;) {
+    const lt = html.indexOf('<', i);
+    if (lt === -1) break;
+    // Read one whole tag with the same quote-aware rule the main scanner uses. Every tag is
+    // consumed, not just the ones that name this element: advancing one character past a
+    // non-matching tag left the `<` inside its *attribute value* visible to the next probe, so
+    // `<template><p title="</template>">x</p></template>` ended the skip at the `</template>` in
+    // the title and the hidden tail was re-scanned as markup — the hidden content `x` was
+    // rendered, with a stray `">` and `</p>` in front of it. (No script survived; the tail is
+    // still sanitised. The damage was leaked content and a body that disagreed with its excerpt.)
+    let j = lt + 1;
+    let closing = false;
+    if (html.charCodeAt(j) === CHAR_SLASH) {
+      closing = true;
+      j += 1;
+    }
+    const nameStart = j;
+    while (j < html.length) {
+      const code = html.charCodeAt(j);
+      if (isSpaceCode(code) || code === CHAR_GT || code === CHAR_SLASH) break;
+      j += 1;
+    }
+    const found = html.slice(nameStart, j).toLowerCase();
+    // Skip this tag's attribute run, honouring quotes, to its `>`.
+    let k = j;
+    while (k < html.length) {
+      const code = html.charCodeAt(k);
+      if (code === CHAR_GT) break;
+      if (code === CHAR_DQUOTE || code === CHAR_SQUOTE) {
+        const closeQuote = html.indexOf(html[k], k + 1);
+        if (closeQuote === -1) {
+          k = html.length;
+          break;
+        }
+        k = closeQuote + 1;
+        continue;
+      }
+      k += 1;
+    }
+    if (k >= html.length) break;
+    i = k + 1;
+    if (found !== token) continue;
+    depth += closing ? -1 : 1;
+    if (depth === 0) return k + 1;
   }
   memo.subtreeMiss.set(name, from);
   return from;
@@ -797,7 +859,11 @@ function sanitizeTagAttributes(tagName, rawAttrs, baseUrl) {
     // `href = "x"` is one attribute with sloppy spacing. Normalising it before the name-level
     // passes is what keeps the rebuild from emitting `href` with no value at all (the passes
     // below match `name\s*=` and would have eaten the name while leaving `= "x"` behind).
-    .replace(/([a-zA-Z_:][-a-zA-Z0-9_:.]{0,64})[ \t\n\r\f]{0,16}=[ \t\n\r\f]{0,16}/g, '$1=')
+    // Unbounded whitespace around `=`, matching what the *scanner* accepts (`ATTR_VALUE_RE` is
+    // `\s*=\s*`). The `{0,16}` bound here left 17+ spaces untouched, and the orphan-`=` rule
+    // right below then deleted the value: `<a href` + 17 spaces + `="https://good.example/x">`
+    // came out as a bare `<a href>`, i.e. a link that silently points at the current page.
+    .replace(/([a-zA-Z_:][-a-zA-Z0-9_:.]{0,64})[ \t\n\r\f]*=[ \t\n\r\f]*/g, '$1=')
     .replace(EVENT_ATTR_RE, (match) => (/=\s*$/.test(match) ? '' : ' '))
     // A `=` with no name in front of it can only be the orphan of a stripped handler or of a
     // valueless attribute: an attribute always has a name, so this cannot touch anything
@@ -853,8 +919,12 @@ function sanitizeTagAttributes(tagName, rawAttrs, baseUrl) {
       .replace(TARGET_ATTR_RE, ' ')
       .replace(REL_ATTR_RE, ' '))
       .replace(/^[\s/]+/, ' ');
+    // Prepended, not appended, for the same reason the `<img>` branch prepends: a browser keeps
+    // the *first* occurrence of a duplicated attribute. The strips above normally remove the
+    // feed's own `target`/`rel`, but a spelling they miss would otherwise win over these and take
+    // the link out of `noopener noreferrer` (and, for `target`, out of a new tab).
     if (!isFragmentHref) {
-      attrs = `${attrs} target="_blank" rel="noopener noreferrer"`;
+      attrs = ` target="_blank" rel="noopener noreferrer"${attrs}`;
     }
   } else if (lowerTag === 'img') {
     attrs = promoteLazyImageSource(attrs, baseUrl);

@@ -38,10 +38,17 @@ const MAX_PATTERN_LEN = 200;
 // cannot go lower: the shipped digest rule itself contains `\s*#?\s*\d+`, so a stricter scan
 // would reject a built-in pattern and disable a feature.
 const UNSAFE_FLAT_RUN = 3;
-// How many repetitions of a group that already contains a quantifier are still "obviously
-// cheap". `{2}` and `{3}` are; from 4 on the combinatorial blow-up is real, and the fallback is
-// only a literal search, so the line is drawn well before the measured danger.
-const UNSAFE_GROUP_REPEAT = 4;
+// Repetition budget for shape 4 (see `hasSplittableRepeat`). The danger is *not* how often one
+// group repeats; it is how many ways the whole pattern can split one run of characters between
+// several variable-length repeats. Those split counts multiply, so the budget is a product.
+//
+// Measured against a 512-character title (the parser's own cap) with no trailing match, i.e. the
+// expensive path. A single repeat of a group that ends in a quantifier is already expensive:
+// `/(a+){2}z/` 600 ms, `/(a+){3}z/` 77 s, `/(a+){1,2}z/` 600 ms. Two of them multiply:
+// `/(a+){2}(a+){1}z/` 25 s, `/(a+){2}(a+){2}z/` 115 s. A group whose body ends in a *required*
+// character cannot split a run (`(\d+\.){3}\d+` is 1.4 ms, `(a+b){2}z` is 0.0 ms), so only
+// end-of-body quantifiers are counted.
+const SPLIT_REPEAT_BUDGET = 2;
 // `{n,}` is the only brace form that is still unbounded; `{n}` and `{n,m}` are finite.
 const UNBOUNDED_BRACE = /^\{\d+,\}/;
 // A bounded brace with its repetition count, for the group-repetition rule above.
@@ -152,23 +159,35 @@ function hasUnsafeQuantifiers(body) {
     if (ANY_QUANTIFIER.test(site.groupBody)) return true;
   }
 
-  // Shape 1b: a group that contains a quantifier, repeated a bounded but large number of times.
-  // `collectUnboundedQuantifiers` only records `+`, `*` and `{n,}`, so a `{10}` outer repeat was
-  // never inspected at all — `/(a+){10}b/` compiled and ran, at 868 ms for 30 characters.
-  if (hasHeavilyRepeatedGroup(body)) return true;
+  // Shape 4: several variable-length repeats that can split one run between them, even when every
+  // single repeat is small. `collectUnboundedQuantifiers` only records `+`, `*` and `{n,}`, so
+  // bounded repeats were invisible to it — `/(a+){10}b/` compiled and ran at 868 ms for 30
+  // characters, and chained small repeats multiply (see `SPLIT_REPEAT_BUDGET`).
+  if (hasSplittableRepeat(body)) return true;
 
   return hasUnsafeFlatRun(body, sites);
 }
 
 /**
- * Does the pattern repeat a group that itself quantifies, `UNSAFE_GROUP_REPEAT` times or more?
+ * Does the pattern let one run of characters be split among several variable-length repeats?
  *
- * Walks the same group nesting the quantifier collector does, but keeps *bounded* outer repeats,
- * which that collector deliberately ignores.
+ * The backtracker's cost is the number of distinct ways it can hand one run of input to the
+ * repeats that could all consume it. That number is a *product* over the repeats, so testing each
+ * repeat on its own — which is what this guard used to do — misses every chained and nested
+ * shape: `/(a+){3}(a+){3}b/` has two individually-acceptable `{3}` repeats and cost 768 ms on a
+ * 40-character title, `/((a+){3}){2}b/` cost 1.06 s, and on a real 512-character title
+ * `/(a+){2}(a+){1}b/` took 25 s and `/(a+){2}(a+){2}b/` 115 s.
+ *
+ * Only repeats whose body can *end* in a variable-length atom contribute: the split point between
+ * two consecutive repetitions is only unconstrained when the group can stop anywhere. That is why
+ * `(\d+\.){3}\d+` (1.4 ms), `(\w+\s+){2}` (0.9 ms) and `(a+b){2}` (1.2 ms) stay regexes while
+ * `(a+){2}` (600 ms) does not. The budget is a product for the same reason the cost is.
  */
-function hasHeavilyRepeatedGroup(body) {
+function hasSplittableRepeat(body) {
   const stack = [];
+  let splitBudget = 1;
   let i = 0;
+
   while (i < body.length) {
     const ch = body[i];
     if (ch === '\\') {
@@ -176,6 +195,8 @@ function hasHeavilyRepeatedGroup(body) {
       continue;
     }
     if (ch === '[') {
+      // A character class is one atom wide: it cannot split a run, and its contents are not
+      // structure (`[)]`, `[+]`).
       let j = i + 1;
       if (body[j] === '^') j += 1;
       if (body[j] === ']') j += 1;
@@ -191,20 +212,180 @@ function hasHeavilyRepeatedGroup(body) {
     if (ch === ')') {
       const start = stack.pop();
       i += 1;
-      if (start === undefined || body[i] !== '{') continue;
+      if (start === undefined) continue;
+      // How many times this group repeats. `{n,m}` keeps the *maximum*: the backtracker explores
+      // every count up to it. A `+`/`*` outer repeat of a body that quantifies is already refused
+      // by shape 1 above, so only bounded repeats reach the budget below.
       const brace = BOUNDED_BRACE.exec(body.slice(i));
-      // `{n,}` is handled by the unbounded rule above.
-      if (!brace || brace[0].endsWith(',')) continue;
-      const min = Number(brace[1]);
-      const max = brace[2] === undefined || brace[2] === '' ? min : Number(brace[2]);
-      if (Math.max(min, max) < UNSAFE_GROUP_REPEAT) continue;
-      // `i` already points at the `{`, so `i - 1` is the closing `)` of the group.
-      if (ANY_QUANTIFIER.test(body.slice(start + 1, i - 1))) return true;
+      let repeat = 1;
+      if (brace && !brace[0].endsWith(',')) {
+        const min = Number(brace[1]);
+        const max = brace[2] === undefined || brace[2] === '' ? min : Number(brace[2]);
+        repeat = Math.max(min, max, 1);
+      }
+      if (repeat <= 1) continue;
+      // Only a body that can *stop anywhere* contributes a split: `(a+){2}` does, `(a+b){2}` and
+      // `(\d+\.){3}` do not, and that distinction is what keeps ordinary patterns as regexes.
+      // An alternation body is left to shape 1 (unbounded) — a bounded `(a|b){3}` is cheap.
+      if (body.slice(start + 1, i - 1).includes('|')) continue;
+      if (!endsWithVariableAtom(body.slice(start + 1, i - 1))) continue;
+      // A repeat can only hand a run to the next repetition if its first and last atoms can
+      // match the *same* character — that shared character is the split point. `(a+){2}` shares
+      // `a` and costs 600 ms on a 512-character title; `(\w+\s+){2}` (word then space) and
+      // `(a+b){2}` (a then b) share nothing and measure 0.1 ms / 1.2 ms. `(a+a+){2}z`, which
+      // shares `a` internally, is the 115 s case, so the test is on the body's own edges.
+      if (!canSplitRun(body.slice(start + 1, i - 1))) continue;
+      splitBudget *= repeat;
+      if (splitBudget >= SPLIT_REPEAT_BUDGET) return true;
       continue;
     }
     i += 1;
   }
   return false;
+}
+
+// --- character-set approximation for the split test ------------------------
+// Ranges are `[lo, hi]` code units. Only what a *feed title* can contain matters, so the
+// approximation is deliberately coarse: an atom this cannot parse is assumed to overlap
+// everything, which keeps the guard on the safe side.
+const DIGIT_RANGES = [[0x30, 0x39]];
+const WORD_RANGES = [[0x30, 0x39], [0x41, 0x5a], [0x5f, 0x5f], [0x61, 0x7a]];
+const SPACE_RANGES = [[0x09, 0x0d], [0x20, 0x20]];
+const ANY_RANGES = [[0x00, 0x10ffff]];
+
+/** Character ranges for one escape sequence (`\d`, `\w`, `\s`, `\.`), or null if unknown. */
+function escapeRanges(code) {
+  if (code === 'd') return DIGIT_RANGES;
+  if (code === 'D') return ANY_RANGES;
+  if (code === 'w') return WORD_RANGES;
+  if (code === 'W') return ANY_RANGES;
+  if (code === 's') return SPACE_RANGES;
+  if (code === 'S') return ANY_RANGES;
+  if (code === 'b' || code === 'B') return [];
+  return [[code.charCodeAt(0), code.charCodeAt(0)]];
+}
+
+/** Character ranges for a `[...]` class body, or null when it is too complex to approximate. */
+function classRanges(body) {
+  const ranges = [];
+  let i = 0;
+  const negated = body[0] === '^';
+  if (negated) i = 1;
+  while (i < body.length) {
+    if (body[i] === '\\') {
+      const inner = escapeRanges(body[i + 1] || '');
+      if (!inner) return null;
+      ranges.push(...inner);
+      i += 2;
+      continue;
+    }
+    const lo = body.charCodeAt(i);
+    if (body[i + 1] === '-' && i + 2 < body.length) {
+      ranges.push([lo, body.charCodeAt(i + 2)]);
+      i += 3;
+      continue;
+    }
+    ranges.push([lo, lo]);
+    i += 1;
+  }
+  // A negated class overlaps almost anything; treating it as "everything" is the safe answer.
+  return negated ? ANY_RANGES : ranges;
+}
+
+/**
+ * The character ranges the first atom of `body` can match.
+ * @returns {Array<[number, number]>|null} null when it cannot be determined
+ */
+function firstAtomRanges(body) {
+  let i = 0;
+  while (i < body.length && (body[i] === '^' || body[i] === '(' || body[i] === '?')) i += 1;
+  if (i >= body.length) return null;
+  const ch = body[i];
+  if (ch === '\\') return escapeRanges(body[i + 1] || '');
+  if (ch === '[') {
+    const end = body.indexOf(']', i + 1);
+    if (end === -1) return null;
+    return classRanges(body.slice(i + 1, end));
+  }
+  if (ch === '.') return ANY_RANGES;
+  if ('|)$*+{'.includes(ch)) return null;
+  return [[ch.charCodeAt(0), ch.charCodeAt(0)]];
+}
+
+/**
+ * The character ranges the last atom of `body` can match, ignoring its trailing quantifier.
+ * @returns {Array<[number, number]>|null} null when it cannot be determined
+ */
+function lastAtomRanges(body) {
+  let end = body.length;
+  // Strip the trailing quantifier (`+`, `*`, `?`, `{n,m}`) and a lazy marker.
+  if (end > 0 && body[end - 1] === '?') end -= 1;
+  const brace = /\{(\d+)(?:,(\d*))?\}$/.exec(body.slice(0, end));
+  if (brace) end -= brace[0].length;
+  else if (end > 0 && (body[end - 1] === '+' || body[end - 1] === '*')) end -= 1;
+  if (end <= 0) return null;
+  const last = end - 1;
+  if (body[last] === ']') {
+    const open = body.lastIndexOf('[', last);
+    if (open === -1) return null;
+    return classRanges(body.slice(open + 1, last));
+  }
+  if (body[last] === ')') return null;
+  if (last > 0 && body[last - 1] === '\\') return escapeRanges(body[last]);
+  const ch = body[last];
+  if ('.*+?{|^$'.includes(ch)) return null;
+  return [[ch.charCodeAt(0), ch.charCodeAt(0)]];
+}
+
+/** Do two range lists share at least one character? Unknown input counts as "yes". */
+function rangesOverlap(a, b) {
+  if (!a || !b) return true;
+  for (const [alo, ahi] of a) {
+    for (const [blo, bhi] of b) {
+      if (alo <= bhi && blo <= ahi) return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Can one run of characters be split between two repetitions of this group?
+ *
+ * True only when the group can stop anywhere *and* its first and last atoms can match the same
+ * character. That shared character is what makes the split ambiguous: `(a+){2}` can divide any
+ * run of `a` in two ways, `(\w+\s+){2}` cannot (a word ends where a space begins).
+ */
+function canSplitRun(inner) {
+  if (!inner) return false;
+  return rangesOverlap(firstAtomRanges(inner), lastAtomRanges(inner));
+}
+
+/**
+ * Can `inner` stop at more than one place inside a run of one character, i.e. does its body end
+ * in a variable-length atom?
+ *
+ * `a+`, `a*`, `a{2,3}`, `a?`, `\w+` and `[ab]+` can; `ab`, `\d`, `\.`, `[ab]`, `a+b` and `a{2}`
+ * cannot. This is the whole reason the guard can keep `(\d+\.){3}` (1.4 ms) and `(a+b){2}`
+ * (1.2 ms) as regexes while refusing `(a+){2}` (600 ms on a 512-character title).
+ */
+function endsWithVariableAtom(inner) {
+  let body = String(inner || '');
+  if (!body) return false;
+  // A lazy marker (`+?`, `*?`, `{2,3}?`) does not change how much the quantifier consumes.
+  if (body.endsWith('?') && /[+*}]/.test(body[body.length - 2] || '')) {
+    body = body.slice(0, -1);
+  }
+  if (body.endsWith('*') || body.endsWith('+')) return true;
+  const brace = /\{(\d+)(?:,(\d*))?\}$/.exec(body);
+  if (brace) {
+    // `{n}` is a fixed count; `{n,}` and `{n,m}` are not.
+    if (brace[2] === undefined) return false;
+    const min = Number(brace[1]);
+    const max = brace[2] === '' ? Infinity : Number(brace[2]);
+    return max > min;
+  }
+  // A bare trailing `?` is the optional quantifier, which is variable too.
+  return body.endsWith('?');
 }
 
 /** Shape 3: three or more unbounded quantifiers in a row with nothing required between them. */
@@ -355,15 +536,15 @@ const hiddenCache = new WeakMap();
 /** Rule-sets whose verdict is remembered per article: the main set plus the panel's probes. */
 const HIDDEN_CACHE_PER_ARTICLE = 4;
 /**
- * Detection only — deliberately NON-global, so `.test()` is a pure predicate.
+ * The replacement pass. Global, so it folds every whitespace run in one go.
  *
- * `String.replace` with a non-global regex replaces just the first match, so this must never be
- * the pattern handed to `replace`; `WHITESPACE_FOLD_RE` below is the global one. Matches any
- * whitespace run or any lone non-space whitespace character (`\n`, `\t`, …), which is exactly
- * the set `\s+` would rewrite.
+ * There used to be a non-global detector in front of this (`/\s\s|[\t\n\r\f\v]/`) so the rewrite
+ * could be skipped when it would be a no-op. It never was one: the haystack is
+ * `title\nexcerpt\nauthor`, so it always contains two separators and the detector always said
+ * "fold". The guard cost a full scan of the largest string the engine holds and bought nothing.
+ * (It would also have been wrong if it ever had returned false: a lone U+00A0 or U+3000 is not in
+ * `[\t\n\r\f\v]` and would have survived unfolded.)
  */
-const WHITESPACE_RUN_RE = /\s\s|[\t\n\r\f\v]/;
-/** The replacement pass. Global, so it folds every run in one go, exactly as before. */
 const WHITESPACE_FOLD_RE = /\s+/g;
 
 function getCachedFields(article) {
@@ -395,6 +576,16 @@ function getCachedFields(article) {
       rawAll: '',
       foldedAll: '',
       combined: false,
+      // Field-scoped substring search needs the same fold as `foldedAll`.
+      //
+      // A rule limited to 仅标题 compared `fields.title` — lower-cased but *not* folded — against
+      // the needle. A feed title wrapped across lines (`A title that\nwraps`) is rendered as one
+      // line, so `that wraps` hid nothing while the very same keyword with scope "all", and the
+      // search box, found it. Built on demand for the same reason as `foldedAll`: most rules and
+      // most articles never need them.
+      foldedTitle: '',
+      foldedAuthor: '',
+      fieldsFolded: false,
     };
     lowerFieldCache.set(article, cached);
   }
@@ -415,17 +606,26 @@ function combinedFields(fields) {
   if (!fields.combined) {
     const rawAll = `${fields.rawTitle}\n${fields.excerpt}\n${fields.rawAuthor}`;
     fields.rawAll = rawAll;
-    // `String.replace(/\s+/g)` scans every character whether or not it finds anything, and
-    // most haystacks have nothing to fold beyond the two `\n` separators. Testing first avoids
-    // the rewrite pass when it would be a no-op (worth ~4% here; far more when a feed's text
-    // is already single-spaced). The separators are folded by the same global replace, so the
-    // result is byte-identical to the unconditional version — there is a test for that, and
-    // it caught a real bug: using the NON-global test regex in `replace` rewrites only the
-    // first match and silently leaves the other runs unfolded.
-    fields.foldedAll = WHITESPACE_RUN_RE.test(rawAll)
-      ? rawAll.replace(WHITESPACE_FOLD_RE, ' ').toLowerCase()
-      : rawAll.toLowerCase();
+    // Unconditional: see `WHITESPACE_FOLD_RE` for why the "is there anything to fold?" detector
+    // was removed rather than fixed.
+    fields.foldedAll = rawAll.replace(WHITESPACE_FOLD_RE, ' ').toLowerCase();
     fields.combined = true;
+  }
+  return fields;
+}
+
+/**
+ * Lower-cased, whitespace-folded `title` and `author`, for field-scoped substring rules.
+ *
+ * The `all` scope and the search box already compare against `foldedAll`; without this the
+ * narrower scopes compared against the unfolded field, so a keyword that matched under "all"
+ * matched nothing under "仅标题" whenever the feed wrapped its title across lines.
+ */
+function foldedFieldText(fields) {
+  if (!fields.fieldsFolded) {
+    fields.foldedTitle = fields.rawTitle.replace(WHITESPACE_FOLD_RE, ' ').toLowerCase();
+    fields.foldedAuthor = fields.rawAuthor.replace(WHITESPACE_FOLD_RE, ' ').toLowerCase();
+    fields.fieldsFolded = true;
   }
   return fields;
 }
@@ -466,14 +666,21 @@ export function sanitizeFilterRules(rawRules) {
 
   for (const r of rawRules) {
     if (!r || typeof r !== 'object') continue;
-    const pattern = String(r.pattern || '').trim().slice(0, MAX_PATTERN_LEN);
+    // `ruleText`, not `String(r.pattern || '')`: a finite number is legitimate text (the compiler
+    // documents `pattern: 0` as the keyword "0"), but `0 || ''` is `''`, so sanitising dropped
+    // that rule entirely while compiling the raw object kept it. Sanitising is what reaches the
+    // store, so the dropped rule is what the user actually got.
+    const pattern = ruleText(r.pattern).trim().slice(0, MAX_PATTERN_LEN);
     if (!pattern) continue;
 
     const field = VALID_FILTER_FIELDS.has(r.field) ? r.field : 'all';
     const action = VALID_FILTER_ACTIONS.has(r.action) ? r.action : 'hide';
-    const feedId = typeof r.feedId === 'string' ? r.feedId.trim() : '';
+    // Same reason: `feedId: 0` is the feed whose id is the string "0". Coercing it to '' widened a
+    // per-feed rule into one that hides matching articles on *every* feed — a rule the user never
+    // wrote, applied to a library they did not ask about.
+    const feedId = ruleText(r.feedId).trim();
 
-    let id = String(r.id || '').trim();
+    let id = ruleText(r.id).trim();
     if (!id || seenIds.has(id)) {
       const base = ruleIdFrom(pattern, field, action, feedId);
       id = base;
@@ -624,10 +831,16 @@ export function countBuiltinRuleMatches(articles, settings, sampleLimit = 3) {
       // `applyIngestionRules` is the wrong question here: it only mutates an article that is
       // not already read/starred, so an already-read match counted 0 — 3 matching digest
       // titles with 2 of them read showed "已命中 1 篇". Counting asks "does this rule apply to
-      // this stored article", i.e. the pure predicate. Hide keeps the sidebar's own verdict,
-      // because a kept (filter-exempt) article is never hidden and must not be counted.
-      const hit = rule.action === 'hide'
-        ? isArticleHidden(article, compiled)
+      // this stored article", i.e. the pure predicate. A kept (filter-exempt) article is never
+      // hidden, so it must not be counted either.
+      //
+      // Deliberately *not* `isArticleHidden()`: that memoises a verdict per (article, rule-set),
+      // and these throwaway one-rule sets have a fresh identity on every call, so probing the
+      // panel filled every article's small LRU with verdicts nobody would ever ask for again —
+      // evicting the reader's own set and forcing a full re-scan of the library on the next
+      // render. `ruleMatchesArticle` is the same test without the cache.
+      const hit = (rule.action === 'hide' && article.filterExempt)
+        ? false
         : actionRules.some((actionRule) => ruleMatchesArticle(article, actionRule));
       if (!hit) continue;
       entry.count += 1;
@@ -831,13 +1044,15 @@ function matchesRule(rule, article) {
   const { matcher } = rule;
 
   if (matcher.type === 'substring') {
-    // The `all` field is searched folded, so a keyword rule also matches a title that wraps
-    // across lines (which the list shows as one line). A *regex* rule still sees `all` raw,
-    // so `^…$` with the `m` flag keeps working on real line boundaries.
+    // Every substring scope is searched folded, so a keyword rule also matches a title that wraps
+    // across lines (which the list shows as one line). The narrower scopes used to compare the
+    // unfolded field, so `that wraps` matched under "all" and not under "仅标题" for the same
+    // article. A *regex* rule still sees the raw text, so `^…$` with the `m` flag keeps working
+    // on real line boundaries.
     const target = rule.field === 'title'
-      ? fields.title
+      ? foldedFieldText(fields).foldedTitle
       : rule.field === 'author'
-        ? fields.author
+        ? foldedFieldText(fields).foldedAuthor
         : combinedFields(fields).foldedAll;
     return target.includes(matcher.needle);
   }
@@ -914,6 +1129,13 @@ export function isArticleHighlighted(article, compiledRules) {
 /**
  * Apply ingestion rules (markRead, star) to an article object in-place.
  * Returns `{ readChanged, starredChanged, hidden }`.
+ *
+ * `hidden` is a *getter*, not a value. All four callers (the three ingestion passes in
+ * `background.js` and the rule re-apply path) read only `readChanged`/`starredChanged`, so
+ * computing the hide verdict eagerly ran every hide rule against every article on every
+ * ingestion pass — 5.2 ms per 20 000-article library measured, in the worker — and then
+ * memoised those verdicts in a per-article cache nobody would consult again, evicting the
+ * reader's own. A caller that does want the verdict still gets it, once, on demand.
  */
 export function applyIngestionRules(article, compiledRules) {
   if (!compiledRules) {
@@ -945,7 +1167,9 @@ export function applyIngestionRules(article, compiledRules) {
   return {
     readChanged,
     starredChanged,
-    hidden: isArticleHidden(article, compiledRules),
+    get hidden() {
+      return isArticleHidden(article, compiledRules);
+    },
   };
 }
 

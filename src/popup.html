@@ -29,7 +29,12 @@
       <div id="detectedList" class="detected-list"></div>
     </section>
 
-    <form id="quickAddForm" class="quick-add">
+    <!-- `novalidate` on purpose: the input is `type="url"` for the mobile keyboard, but the
+         browser's own constraint validation runs *before* `submit`, so a scheme-less address
+         (`example.com/feed.xml`) was rejected by the UA bubble and the `submit` handler never
+         ran — making the `https://` repair in `normalizeFeedInputUrl` and the app's own
+         `errorInvalidUrl` message unreachable for exactly the input they exist for. -->
+    <form id="quickAddForm" class="quick-add" novalidate>
       <input
         id="quickAddInput"
         type="url"
