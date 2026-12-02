@@ -391,14 +391,51 @@ const savedArts = await storageMod.saveFeedsAndArticles(
   savedRules
 );
 assert.equal(savedArts.length, 2); // Old read dropped during quota recovery
+// Rows dropped by a recovery stage are tombstoned only when they were *already stored*.
+//
+// This save is the store's first write, so `a3` was never on disk and must not be tombstoned:
+// a tombstone suppresses an id at ingestion forever, and doing that to an article the user never
+// saw is worse than the re-download it was meant to prevent. The case that matters — a cleanup
+// of rows that really were stored — is asserted right below.
 assert.equal(
   (memStore.get('articleGraves') || {}).a3,
-  'f1',
-  'a read article dropped by quota recovery is tombstoned, so the next refresh cannot re-add it'
+  undefined,
+  'a row that was never stored is not tombstoned (it would hide an article the user never saw)'
 );
 assert.equal(badgeText, '1'); // Only 'Normal Unread' counted; 'Sponsored Post' hidden by rule
 assert.equal(await storageMod.getArticleBody('a1'), '<p>Body 1</p>');
 assert.equal(await storageMod.getArticleBody('a3'), '');
+
+// …and the same recovery stage, run over rows that *are* on disk, must tombstone them: without
+// that the next refresh re-downloads what the user just lost and announces it as brand new.
+{
+  const before = new Map(memStore);
+  const onDisk = [
+    { id: 'k1', feedId: 'f1', title: 'Kept unread', read: false, starred: false, publishedAt: 400 },
+    { id: 'k2', feedId: 'f1', title: 'Read, will drop', read: true, starred: false, publishedAt: 300 },
+  ];
+  memStore.set('articles', onDisk.map((a) => ({
+    id: a.id, feedId: a.feedId, title: a.title, link: '', excerpt: '', author: '', publishedAt: a.publishedAt,
+  })));
+  memStore.set('articleGraves', {});
+  failFirstQuota = true;
+  const kept = await storageMod.saveFeedsAndArticles(
+    [{ id: 'f1', url: 'https://example.com/rss', title: 'Ex' }],
+    onDisk,
+    { k1: '<p>B1</p>', k2: '<p>B2</p>' },
+    true,
+    savedRules
+  );
+  assert.equal(kept.length, 1, 'the read row is dropped by recovery');
+  assert.equal(
+    (memStore.get('articleGraves') || {}).k2,
+    'f1',
+    'a row that was on disk when recovery dropped it is tombstoned'
+  );
+  // Restore for the tests that follow.
+  memStore.clear();
+  for (const [k, v] of before) memStore.set(k, v);
+}
 
 // 8b. Second recovery stage: when even the read-dropping retry does not fit, everything unpinned
 // goes except the newest half. That is the most destructive path in the store, so its contract is
@@ -415,6 +452,14 @@ for (let i = 0; i < 30; i += 1) {
     publishedAt: 10_000 - i,
   });
 }
+// These rows must be *already stored* for the tombstone contract to apply: a tombstone records
+// "the user had this and lost it", and a row that was never on disk must not get one (that would
+// hide an article they never saw). Seeding the store with the same ids is what makes this the
+// cleanup case the assertion below is about.
+memStore.set('articles', stage2Articles.map((a) => ({
+  id: a.id, feedId: a.feedId, title: a.title, link: '', excerpt: '', author: '', publishedAt: a.publishedAt,
+})));
+memStore.set('articleGraves', {});
 quotaFailures = 2; // stage 1 and stage 2 both hit the quota; the third write lands
 badgeText = '';
 const stage2Kept = await storageMod.saveFeedsAndArticles(
@@ -1447,10 +1492,15 @@ assert.equal(
   undefined,
   'and the cleared key is persisted, not just dropped in memory'
 );
-for (const article of trimArticles) delete article.bodyKey;
+// Second round: put the bodies (and the keys that advertise them) back.
+//
+// `trimBodyStorage` only considers rows that still claim a cached body — that filter is what
+// stopped it from re-selecting already-emptied rows forever — so the keys have to be restored
+// along with the stored bodies for this round to mean anything.
+reseedBodies();
+for (const article of trimArticles) article.bodyKey = '11:abcdef';
 
 // Far over the budget: the unread tier follows, so a library nobody reads cannot fill the disk.
-reseedBodies();
 mockBytesPerBody = 0;
 mockBytesInUse = 300 * 1024 * 1024;
 const evictedAll = await storageMod.trimBodyStorage(trimArticles);
@@ -2174,9 +2224,29 @@ assert.deepEqual(editedSettings.builtinRuleEdits, { builtinAd: { pattern: '/x/' 
 assert.equal(editedSettings.builtinRulesExpanded, true);
 assert.equal(storageMod.sanitizeSettings({ builtinRulesExpanded: 'yes' }).builtinRulesExpanded, false, 'only an explicit true expands');
 
-await storageMod.saveSettings({ builtinRuleEdits: { builtinAd: { pattern: '/kept/' } } });
-const replacedEdits = await storageMod.saveSettings({ builtinRuleEdits: {} });
-assert.deepEqual(replacedEdits.builtinRuleEdits, {}, 'the map is replaced wholesale so "restore default" can clear it');
+// `builtinRuleEdits` is reconciled per key, not replaced wholesale.
+//
+// Wholesale replacement meant two overlapping writers (a reader tab plus a second tab, or a save
+// racing `DELETE_FEED`, which rebuilds the map from its own snapshot) silently dropped each
+// other's rule edit. A removal — "恢复默认" — is therefore expressed explicitly: an absent key
+// leaves the stored edit alone, and a `null` value deletes it.
+await storageMod.saveSettings({
+  builtinRuleEdits: { builtinAd: { pattern: '/kept/' }, builtinPromo: { pattern: '/promo/' } },
+});
+const partialEdits = await storageMod.saveSettings({ builtinRuleEdits: { builtinPromo: { pattern: '/p2/' } } });
+assert.deepEqual(
+  partialEdits.builtinRuleEdits,
+  { builtinAd: { pattern: '/kept/' }, builtinPromo: { pattern: '/p2/' } },
+  'writing one rule keeps the other rule\'s edit'
+);
+const clearedEdits = await storageMod.saveSettings({
+  builtinRuleEdits: { builtinAd: null, builtinPromo: { pattern: '/p2/' } },
+});
+assert.deepEqual(
+  clearedEdits.builtinRuleEdits,
+  { builtinPromo: { pattern: '/p2/' } },
+  'a null entry removes that rule\'s edit, so "restore default" still works'
+);
 
 // 42. Item identity: distinct for linkless items, and keyed by the feed's id salt so a
 // redirect (http -> https, www move) cannot re-key the whole back catalogue
@@ -2545,7 +2615,12 @@ const graveTable = await storageMod.addArticleGraves([
 ]);
 assert.equal(graveTable.g1, 'f1');
 assert.equal(graveTable.g2, 'f2');
-assert.equal(graveTable.a3, 'f1', 'the tombstone written by quota recovery is still there');
+// The point of this block is that an *earlier* tombstone survives a later write. It used to
+// lean on `a3`, a row a quota stage had dropped — but that row was never stored, so under the
+// corrected rule it gets no tombstone at all (a tombstone hides an id at ingestion forever, and
+// doing that to an article the user never saw is worse than the re-download). A tombstone this
+// test wrote itself proves the same thing without depending on that path.
+assert.equal(graveTable.g1, 'f1', 'a tombstone written earlier survives this write');
 assert.deepEqual(
   await storageMod.getStorageState().then((st) => st.articleGraves),
   graveTable,

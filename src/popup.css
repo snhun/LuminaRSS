@@ -177,6 +177,12 @@ body {
   background: var(--bg-hover);
 }
 
+/* The row's metadata is `--text-muted`; on the hover fill that is 4.23:1 at 11.5px, below AA.
+   The dark theme passes (5.72), so this is scoped to the same property rather than the palette. */
+.article-item:hover .article-meta {
+  color: var(--text-secondary);
+}
+
 .article-title {
   font-size: 13px;
   font-weight: 600;

@@ -481,8 +481,21 @@ async function addFeedOnce({ url, title, folder }) {
     const articles = [...newArticles, ...freshState.articles].sort(
       (a, b) => (b.publishedAt || 0) - (a.publishedAt || 0)
     );
-    await saveFeedsAndArticles(feeds, articles, newBodies, false, freshState.filterRules);
-    return { feed: feedObj, newCount: newArticles.length };
+    const saved = await saveFeedsAndArticles(
+      feeds, articles, newBodies, false, freshState.filterRules
+    );
+    // Count what the write actually kept, not what it was asked to store.
+    //
+    // A quota-recovery stage can drop rows, and it tombstones them so they can never be
+    // re-ingested; reporting the pre-drop number then described articles that do not exist and
+    // never will. `mergeFeedResults` has always done this check; the subscribe path was the one
+    // place that answered from its own array. (`newCount` from ADD_FEED is not read by either UI
+    // today, so this is an API-correctness fix rather than a wrong toast.)
+    const savedIds = saved.length < articles.length ? new Set(saved.map((a) => a.id)) : null;
+    const keptNew = savedIds
+      ? newArticles.filter((a) => savedIds.has(a.id)).length
+      : newArticles.length;
+    return { feed: feedObj, newCount: keptNew };
   });
 }
 
@@ -533,7 +546,23 @@ async function fetchFeedBatch(feeds, start, { deadline, bodyLimit, articleCountB
       if (results.size >= REFRESH_BATCH_FEEDS) break;
       if (bytes >= REFRESH_BATCH_CHARS) break;
       const feed = feeds[cursor++];
-      const hasExisting = !force && (articleCountByFeed.get(feed.id) || 0) > 0;
+      // Conditional requests are decided by the *validators*, not by how many rows the feed
+      // currently holds.
+      //
+      // `hasExisting` used to require at least one stored article, and every row-removal path
+      // writes tombstones so the rows cannot come back: "clean up read articles" on a library the
+      // user has fully read leaves *every* feed at zero rows, and the age cleanup can do the same
+      // to one feed. From then on each alarm tick re-downloaded those feeds in full — a 2 MB feed
+      // every 30 minutes, parsed and thrown away, with `newCount: 0` — because the stored `etag`
+      // was never sent.
+      //
+      // The validators are stored on the feed row and stay valid regardless of what we kept, so
+      // they are used whenever they exist. The unconditional fetch is kept for the one case that
+      // genuinely needs it: a feed we have never seen content for (no rows *and* no tombstones),
+      // where a `304` would leave us with nothing at all.
+      const hasStoredRows = (articleCountByFeed.get(feed.id) || 0) > 0;
+      const hasValidators = Boolean(feed.etag || feed.lastModified);
+      const hasExisting = !force && (hasValidators || hasStoredRows);
       try {
         const result = await fetchAndParseFeed(feed, hasExisting, bodyLimit);
         results.set(feed.id, { ok: true, ...result });
@@ -613,6 +642,9 @@ function mergeFeedResults(fetchResults, { final = true } = {}) {
     let articlesMutated = false;
     let feedsMutated = false;
     const candidateBodies = {};
+    // Article ids whose *new* body this merge actually carries (as opposed to the ones the
+    // run-level budget refused, whose stale fingerprint has to be dropped).
+    const bodiesKept = new Set();
     let bodyChars = 0;
     const finalFeeds = [];
     const finalArticles = [];
@@ -832,12 +864,28 @@ function mergeFeedResults(fetchResults, { final = true } = {}) {
 
       // Only bodies of articles that survive retention are worth carrying: merging first and
       // filtering afterwards used to pull in every item the feed ever returned.
+      //
+      // A body the run-level budget refuses must also *lose its fingerprint*. The row keeps
+      // `prev.bodyKey` otherwise, and a `bodyKey` that matches is how the merge says "the cached
+      // body is current" — so the reader would show the old text while the row claimed a cache
+      // that no longer describes it. `buildPayload` in storage.js deletes the key in exactly this
+      // situation; this loop was the one place that did not.
       for (const art of mergedForFeed) {
         if (bodyChars >= MAX_REFRESH_BODY_CHARS) break;
         const html = pendingBodies[art.id];
         if (!html || !retainedIds.has(art.id)) continue;
         candidateBodies[art.id] = html;
         bodyChars += html.length;
+        bodiesKept.add(art.id);
+      }
+      for (const art of mergedForFeed) {
+        if (!pendingBodies[art.id] || bodiesKept.has(art.id)) continue;
+        // The new body was dropped by the budget: degrade honestly to the excerpt so the next run
+        // re-fetches it, instead of serving stale text behind a fresh-looking fingerprint.
+        if (art.bodyKey) {
+          delete art.bodyKey;
+          articlesMutated = true;
+        }
       }
 
       // Count "new" only for articles that are actually kept. A feed publishing more items
@@ -1011,7 +1059,11 @@ async function refreshFeedsJob(targetFeedId = null, isBackground = false, option
   while (cursor < targetFeeds.length) {
     if (processed > 0 && Date.now() > deadline) break;
     const { results, nextIndex } = await fetchFeedBatch(targetFeeds, cursor, context);
-    if (results.size === 0) break;
+    // No `results.size === 0` guard: `fetchFeedBatch` always claims at least one feed (the worker
+    // count is >= 1 and a worker's first iteration cannot break), so the branch could never fire
+    // and read as a real exit path. If it ever did become reachable, an empty batch would mean the
+    // batch loop made no progress, and silently breaking would hide that.
+    if (results.size === 0) throw new Error('empty refresh batch');
     for (const id of results.keys()) fetchedIds.push(id);
     cursor = nextIndex;
     processed += results.size;
@@ -1115,7 +1167,15 @@ function refreshFeeds(targetFeedId = null, isBackground = false, options = {}) {
         const covered = Array.isArray(result?.fetchedIds)
           && result.fetchedIds.includes(targetFeedId);
         if (covered) return result;
-        return runRefreshFeeds(targetFeedId, isBackground, { force });
+        // Re-enter `refreshFeeds`, not `runRefreshFeeds`.
+        //
+        // The fallback used to start the job directly, which skipped the `activeFeedRefreshes`
+        // check *and* its registration below — so two clicks on the same ↻ while a whole-list run
+        // was in flight (and had not reached that feed) both took this branch and both fetched it:
+        // two downloads of one URL, and two merges racing for the same rows, the loser reporting
+        // `newCount: 0` and rewriting the store for a single feed. Going back through the front
+        // door lets the second caller find the first one's job in the map.
+        return refreshFeeds(targetFeedId, isBackground, { force });
       });
     }
   } else if (!targetFeedId && activeFullRefresh) {

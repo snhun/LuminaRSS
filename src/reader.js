@@ -658,6 +658,12 @@ function applyI18nIfNeeded() {
   lastI18nLang = lang;
   applyI18nToDOM();
   updateFilterFormMode();
+  // Two surfaces are built by JS rather than carrying `data-i18n`, so `applyI18nToDOM` cannot
+  // reach them: the rule form's feed-scope options and the settings panel's storage summary.
+  // Both are idempotent, and both stayed in the previous language across a switch (reachable from
+  // the popup, or from a second reader tab) while the rest of the page changed.
+  renderFilterScopeOptions();
+  if (els.settingsModal && !els.settingsModal.hidden) updateStorageSummary();
   // Same reason as `updateFilterFormMode`: the modal's title and submit label are written by
   // JS to describe the current mode, and `applyI18nToDOM` would flatten them back to the
   // "add" wording while the dialog is editing an existing subscription.
@@ -2308,8 +2314,15 @@ function renderFilterRulesList() {
   els.filterRulesList.replaceChildren(frag);
 }
 
-function openFilterModal() {
-  rememberFocus();
+/**
+ * Rebuild the rule form's feed-scope options.
+ *
+ * Split out of `openFilterModal` because the option labels are translated by JS: a language
+ * switch left them in the previous language while every other node on the page changed. Also
+ * re-run by `applyI18nIfNeeded`, which makes it idempotent (the current selection is preserved).
+ */
+function renderFilterScopeOptions() {
+  const previous = els.filterScopeSelect.value;
   const frag = document.createDocumentFragment();
   const allOpt = document.createElement('option');
   allOpt.value = '';
@@ -2322,6 +2335,14 @@ function openFilterModal() {
     frag.appendChild(opt);
   }
   els.filterScopeSelect.replaceChildren(frag);
+  if (previous && Array.from(els.filterScopeSelect.options).some((o) => o.value === previous)) {
+    els.filterScopeSelect.value = previous;
+  }
+}
+
+function openFilterModal() {
+  rememberFocus();
+  renderFilterScopeOptions();
   if (ui.view.startsWith('feed:') && feedById.has(ui.view.slice(5))) {
     els.filterScopeSelect.value = ui.view.slice(5);
   } else {
@@ -2972,9 +2993,11 @@ on(els.filterCancelEditBtn, 'click', () => cancelRuleEdit(true));
 on(els.filterResetBtn, 'click', async () => {
   const editing = ui.editingRule;
   if (!editing || !editing.builtin) return;
-  // `builtinRuleEdits` is replaced wholesale by the store (unlike `builtinRuleState`), so two
-  // overlapping writes would each carry the other's stale map. The guard makes the second one a
-  // no-op instead of a silent overwrite.
+  // `builtinRuleEdits` is now reconciled by `saveSettings` (see `mergeBuiltinRuleEdits`), so a
+  // concurrent write to a *different* rule survives instead of being dropped by a stale snapshot.
+  // A removal still has to be expressed explicitly — `delete` from a copy, which the store reads
+  // as "this key is absent" — and the in-flight guard keeps two overlapping writes of the same
+  // map from interleaving.
   const res = await withRuleWrite(async () => {
     const nextEdits = { ...state.settings.builtinRuleEdits };
     delete nextEdits[editing.id];

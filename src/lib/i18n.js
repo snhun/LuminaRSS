@@ -505,7 +505,7 @@ export function t(key, vars = {}) {
  * Turn a raw fetch/parse error into a localised one-liner. Unknown errors pass through
  * unchanged so debugging never loses information.
  */
-export function describeFeedError(error) {
+export function describeFeedError(error, maxFeeds = 0) {
   const raw = String(error || '').trim();
   if (!raw) return t('errorNetwork');
   const http = raw.match(/^HTTP (\d{3})$/);
@@ -541,6 +541,17 @@ export function describeFeedError(error) {
   // Chinese UI showed a raw English identifier (reachable from the OPML failure path, among
   // others). Anything shaped like a screaming-snake code that we do not recognise is an
   // internal detail with no user-facing meaning — say something true instead.
+  // `FEED_LIMIT` may carry a count after a colon (`FEED_LIMIT:12`), which the shape test below
+  // rejects — so it fell through to `return raw` and the user saw the bare code. The dedicated
+  // `feedLimitMessage()` knows how to render it, but relying on every caller to try that first is
+  // how the three ADD_FEED paths each ended up with their own pre-check. Handling it here means
+  // the funnel is correct no matter which entry point reaches it.
+  if (raw.startsWith('FEED_LIMIT')) {
+    // `maxFeeds` is threaded through rather than imported: `storage.js` imports this module, so
+    // reaching for `MAX_FEEDS` here would close a dependency cycle. A caller that does not know
+    // the cap still gets a correct message — only the number is generic.
+    return feedLimitMessage(raw, Number(maxFeeds) || 0) || t('genericError');
+  }
   if (/^[A-Z][A-Z0-9_]*$/.test(raw) || /^unknown message type$/i.test(raw)) {
     if (/INVALID_URL|INVALID_ENTRIES/.test(raw)) return t('errorInvalidUrl');
     return t('genericError');

@@ -12,10 +12,18 @@ html, body {
      a mouse and far below the 24px guideline. The whole track is grabbable; the 1px line stays
      centred, so the visual gutter only grows by 2px per side. `RESIZER_TOTAL` in lib/view.js
      must match (2 × this width). */
-  grid-template-columns: var(--sidebar-w) 10px var(--list-w) 10px minmax(0, 1fr);
+  /* The reading column has a floor, not `minmax(0, 1fr)`.
+     With `0` the track could be squeezed to nothing: below ~260px of viewport the two side panes
+     and the two 10px tracks consumed everything, the reading pane became 0px wide, and
+     `overflow: hidden` here (plus on `html, body`) meant no scrollbar could reach it either —
+     the article was simply unreachable. The floor is the same 360px `MIN_CONTENT_WIDTH` the
+     drag-fitting code in lib/view.js guarantees, so the two agree about the minimum. */
+  grid-template-columns: var(--sidebar-w) 10px var(--list-w) 10px minmax(360px, 1fr);
   height: 100vh;
   width: 100vw;
-  overflow: hidden;
+  /* `overflow: hidden` on both axes was what made the squeezed layout unrecoverable; a horizontal
+     scrollbar is the honest fallback when the window is narrower than the panes allow. */
+  overflow: hidden auto;
 }
 
 /* Draggable dividers between the three panes */
@@ -379,7 +387,11 @@ html, body {
 }
 
 .context-menu-item.is-danger {
-  color: var(--danger);
+  /* `--danger-ink`, not `--danger`: on the `--danger-soft` hover/focus background the raw red is
+     3.95:1 at 13px, below AA. `theme.css` documents this exact pair as "fine for a hairline, too
+     weak for the 10–13px labels", and every other danger label was already converted — this row
+     was the one that was missed. */
+  color: var(--danger-ink);
 }
 
 .context-menu-item.is-danger:hover,
@@ -689,8 +701,12 @@ html, body {
    a read card that is also selected still gets the readable colour. */
 .article-card.selected .card-meta,
 .article-card.selected .card-excerpt,
+.article-card.selected .card-exempt-chip,
 .article-card.is-highlighted .card-meta,
-.article-card.is-highlighted .card-excerpt {
+.article-card.is-highlighted .card-excerpt,
+.article-card.is-highlighted .card-exempt-chip {
+  /* The chip is inside `.card-meta` but sets its own colour, so the parent rule could not reach
+     it: on the tinted card it stayed at 4.48:1 while its neighbours were fixed. */
   color: var(--text-secondary);
 }
 
@@ -875,8 +891,10 @@ html, body {
 }
 
 .hidden-notice:hover {
+  /* The base state passes (4.55:1); the hover did not (3.40:1 at 12px on `--bg-app`).
+     `--accent-text` is the darker accent meant for text, and it keeps the border as the accent. */
   border-color: var(--accent);
-  color: var(--accent);
+  color: var(--accent-text);
 }
 
 .list-capped {
@@ -1028,7 +1046,10 @@ html, body {
 }
 
 .source-pill:hover {
-  background: var(--accent);
+  /* `--accent-hover`, not `--accent`: white on the raw accent is 3.56:1 at 12.5px/600. The dark
+     override below exists for the same trap; `.btn-primary` already uses `--accent-hover` for
+     this reason (5.18:1 with white). */
+  background: var(--accent-hover);
   color: #ffffff;
 }
 
@@ -1408,11 +1429,14 @@ button.filter-group-head:hover {
   flex-direction: column;
   gap: 6px;
   max-height: 260px;
+  /* `overflow-y: auto` computes `overflow-x` to `auto` too, so this scrollport clips at the
+     padding edge. The rows reserve 3px on three sides for their focus ring but only 1px on the
+     left, which is exactly where the ring was being cut off. */
   overflow-y: auto;
   scrollbar-width: thin;
   /* Room for the 2px+1px focus ring of the first and last row, which a scrollport
-     otherwise clips at either end. */
-  padding: 3px 3px 3px 1px;
+     otherwise clips at either end — 3px on every side, including the left. */
+  padding: 3px;
   margin: -3px 0;
 }
 
@@ -1500,5 +1524,31 @@ button.filter-group-head:hover {
 @media (max-width: 960px) {
   .article-reader {
     padding: 24px 20px 48px;
+  }
+}
+
+/* Below 900px the three-pane split stops working: the reading column is what the user came for,
+   and keeping the sidebar (plus its 10px track) pushed the text under ~250px — around eight CJK
+   characters per line. The sidebar collapses to its icon-less minimum and the drag track is
+   removed, so the list and the reading pane share the window. The stored split is untouched
+   (display only, like `fitColumnsToViewport`), so widening the window restores it exactly. */
+@media (max-width: 900px) {
+  .app-shell {
+    grid-template-columns: minmax(150px, 0.55fr) 10px minmax(220px, 1fr) 10px minmax(320px, 1.6fr);
+  }
+}
+
+/* A phone-sized window: one pane at a time, reading column first. */
+@media (max-width: 620px) {
+  .app-shell {
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-rows: auto minmax(0, 1fr);
+    overflow: auto;
+  }
+
+  .app-shell > .sidebar,
+  .app-shell > .resizer,
+  .app-shell > .list-pane {
+    display: none;
   }
 }

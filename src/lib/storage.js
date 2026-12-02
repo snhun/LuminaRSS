@@ -468,6 +468,24 @@ function bodyKey(articleId) {
   return `${BODY_KEY_PREFIX}${articleId}`;
 }
 
+/**
+ * Character length recorded in a row's `bodyKey` (`length:hash`), or 0.
+ *
+ * The budget pass has to know how many bytes a body it just deleted was worth, and re-reading the
+ * body to find out would defeat the point. The length is already on the row.
+ *
+ * @param {object} article
+ * @returns {number}
+ */
+function bodyCharsOf(article) {
+  const key = article && article.bodyKey;
+  if (typeof key !== 'string') return 0;
+  const colon = key.indexOf(':');
+  if (colon <= 0) return 0;
+  const chars = Number(key.slice(0, colon));
+  return Number.isFinite(chars) && chars > 0 ? chars : 0;
+}
+
 function isNonEmptyString(value) {
   return typeof value === 'string' && value.length > 0;
 }
@@ -720,10 +738,38 @@ export function saveSettings(partial) {
       ...patch,
       columnWidths: { ...current.columnWidths, ...(patch.columnWidths || {}) },
       builtinRuleState: { ...current.builtinRuleState, ...(patch.builtinRuleState || {}) },
+      builtinRuleEdits: mergeBuiltinRuleEdits(current.builtinRuleEdits, patch.builtinRuleEdits),
     });
     await extApi.storage.local.set({ settings: next });
     return rememberSettings(next);
   });
+}
+
+/**
+ * Merge a `builtinRuleEdits` patch into the stored map, honouring deletions.
+ *
+ * `builtinRuleState` can be deep-merged blindly because a switch is never removed. An edit *can*
+ * be: "恢复默认" deletes one, so a plain spread could never express it. And replacing the whole
+ * map — which is what happened before, since `builtinRuleEdits` was not merged at all — made two
+ * overlapping writers (a reader tab plus a second tab, or a save racing `DELETE_FEED`, which
+ * rebuilds the map from its own snapshot) silently drop each other's rule edit.
+ *
+ * The patch therefore carries the *whole* map it intends to produce, and this function only
+ * reconciles it with what is stored: a `null` value means "remove this rule's edit", anything
+ * else replaces it. Passing no `builtinRuleEdits` at all leaves the stored map untouched.
+ *
+ * @param {object|undefined} stored the map currently in settings
+ * @param {object|undefined} patch `{ [ruleId]: edit | null }`, or undefined to keep as-is
+ * @returns {object} the merged map (unvalidated; `sanitizeSettings` runs next)
+ */
+function mergeBuiltinRuleEdits(stored, patch) {
+  if (!patch || typeof patch !== 'object') return stored || {};
+  const out = { ...(stored && typeof stored === 'object' ? stored : {}) };
+  for (const [ruleId, edit] of Object.entries(patch)) {
+    if (edit === null) delete out[ruleId];
+    else if (edit && typeof edit === 'object') out[ruleId] = edit;
+  }
+  return out;
 }
 
 export function saveFilterRules(rules) {
@@ -899,6 +945,31 @@ export function saveFeedsAndArticles(
   const deferMaintenance = options.deferMaintenance === true;
   return enqueueStorageWrite(async () => {
     let savedArticles = articles;
+    // Ids that were already on disk when this save started.
+    //
+    // Tombstones exist for articles the user *had* and lost; recording one for a row that was
+    // never stored suppresses an article they never saw, permanently — ingestion skips a
+    // tombstoned id forever. Measured: 30 brand-new rows dropped by a quota stage produced 30
+    // tombstones and zero stored rows, so those articles could never arrive. Read lazily, once,
+    // and only when a recovery stage actually dropped something.
+    let storedIdsBefore = null;
+    const idsOnDisk = async () => {
+      if (storedIdsBefore) return storedIdsBefore;
+      storedIdsBefore = new Set();
+      try {
+        const rows = (await extApi.storage.local.get('articles')).articles;
+        for (const row of Array.isArray(rows) ? rows : []) {
+          if (row && isNonEmptyString(row.id)) storedIdsBefore.add(row.id);
+        }
+      } catch (_) {
+        // Unknown: treat nothing as previously stored rather than tombstoning by guesswork.
+      }
+      return storedIdsBefore;
+    };
+    // Captured *before* the first write, which is the only moment it is still "what was on
+    // disk". Reading it afterwards returns this save's own (already narrowed) payload, so every
+    // genuinely dropped row looked like it had never been stored and lost its tombstone.
+    const onDiskAtStart = await idsOnDisk();
     let prunedAlready = false;
     // Bodies whose `body:<id>` entry this recovery had to delete. Pruning happens *before* the
     // write that decides which rows survive, so a retry that then fails would leave the old rows
@@ -925,6 +996,41 @@ export function saveFeedsAndArticles(
       for (const copy of copies) fingerprintRows.set(copy.id, copy.bodyKey);
       return payload;
     };
+    /**
+     * Drop `bodyKey` from every row whose body is not actually in storage.
+     *
+     * A mutation reads the store, awaits something, and then writes its snapshot back — and the
+     * maintenance pass is not under the mutation lock, so a trim can evict bodies in between. The
+     * snapshot still carries the pre-eviction fingerprints, and writing them back re-created rows
+     * that claim a cached body which no longer exists. The merge treats a matching fingerprint as
+     * "the cached body is current", so those articles showed an empty body forever. Measured: a
+     * 40-row snapshot written after a full trim left 40 rows claiming a body, 0 of which existed.
+     *
+     * `newBodies` is what this save is about to write, so those ids are exempt. Everything else is
+     * checked against the stored keys — one bounded key listing, and only when the save carries
+     * bodies at all (a metadata-only save cannot have raced a trim into this state).
+     *
+     * @param {object} payload the payload about to be written, mutated in place
+     * @param {object|null} newBodies bodies this save writes
+     */
+    const reconcileBodyKeys = async (payload, newBodies) => {
+      const written = newBodies && typeof newBodies === 'object' ? newBodies : null;
+      const rows = payload.articles;
+      if (!Array.isArray(rows)) return;
+      const claiming = rows.filter((row) => row && row.bodyKey && !(written && written[row.id]));
+      if (claiming.length === 0) return;
+      let keys = null;
+      try {
+        keys = await getAllStorageKeys();
+      } catch (_) {
+        return;
+      }
+      if (!keys) return;
+      const present = new Set(keys);
+      for (const row of claiming) {
+        if (!present.has(bodyKey(row.id))) delete row.bodyKey;
+      }
+    };
     // Apply the fingerprints of a payload that has been written successfully.
     const commitFingerprints = () => {
       for (const article of savedArticles) {
@@ -934,7 +1040,9 @@ export function saveFeedsAndArticles(
     };
 
     try {
-      await extApi.storage.local.set(payloadFor(savedArticles, newBodies, MAX_BODY_CHARS));
+      const payload = payloadFor(savedArticles, newBodies, MAX_BODY_CHARS);
+      await reconcileBodyKeys(payload, newBodies);
+      await extApi.storage.local.set(payload);
       commitFingerprints();
     } catch (err) {
       if (!/quota/i.test(String(err?.message || err))) throw err;
@@ -969,26 +1077,47 @@ export function saveFeedsAndArticles(
     // leaves the row claiming a body that no longer exists, and the merge treats a matching
     // fingerprint as "cached", so the article is never re-fetched. This second write is cheap
     // next to the bodies it just freed, and it is skipped entirely when nothing was pruned.
-    if (prunedBodies.size > 0) {
-      const cleared = savedArticles.filter(
-        (article) => article && article.bodyKey && prunedBodies.has(bodyKey(article.id))
-      );
-      if (cleared.length > 0) {
-        for (const article of cleared) delete article.bodyKey;
-        try {
-          await extApi.storage.local.set({ articles: savedArticles.map(toArticleRow) });
-        } catch (_) {
-          // Best effort: the bodies are gone either way, and the next merge re-fetches them once
-          // the fingerprints no longer match.
+    // Prune again, now that the surviving row set is known, and drop any `bodyKey` that the
+    // second pass reports as gone.
+    //
+    // This used to filter `savedArticles` by `prunedBodies` — the keys the *first* prune removed
+    // — but that prune only removes `body:<id>` for ids that are **not** in `savedArticles`, so
+    // the two sets are disjoint by construction and the repair could never fire. It was dead
+    // code standing in for a real guarantee: when a recovery stage failed outright, the rows
+    // left on disk still pointed at bodies the earlier prune had deleted, and a matching
+    // fingerprint is how the merge decides "the cached body is current", so those articles were
+    // never re-fetched. Pruning after the write is the version that can actually see the
+    // mismatch.
+    if (prunedAlready) {
+      const gone = await pruneOrphanBodies(savedArticles);
+      if (gone.size > 0) {
+        const cleared = savedArticles.filter(
+          (article) => article && article.bodyKey && gone.has(bodyKey(article.id))
+        );
+        if (cleared.length > 0) {
+          for (const article of cleared) delete article.bodyKey;
+          try {
+            await extApi.storage.local.set({ articles: savedArticles.map(toArticleRow) });
+          } catch (_) {
+            // Best effort: the bodies are gone either way, and the next merge re-fetches them
+            // once the fingerprints no longer match.
+          }
         }
       }
     }
 
-    // Whatever a recovery stage had to drop is gone as far as the user is concerned; without
-    // a tombstone the next refresh would re-download it as a brand-new unread article.
+    // Whatever a recovery stage had to drop *from the store* is gone as far as the user is
+    // concerned; without a tombstone the next refresh would re-download it as a brand-new unread
+    // article. Rows that were never stored are deliberately excluded: tombstoning those hides
+    // articles the user has never seen (the same rule the merge path documents for retention
+    // overflow that was never kept).
     if (savedArticles !== articles) {
       const keptIds = new Set(savedArticles.map((a) => a.id));
-      await graveDroppedRows(articles.filter((a) => a && !keptIds.has(a.id)));
+      const dropped = articles.filter((a) => a && !keptIds.has(a.id));
+      if (dropped.length > 0) {
+        const previouslyStored = dropped.filter((a) => onDiskAtStart.has(a.id));
+        if (previouslyStored.length > 0) await graveDroppedRows(previouslyStored);
+      }
     }
 
     if (deferMaintenance) return savedArticles;
@@ -1038,6 +1167,11 @@ export async function updateUnreadBadge(articlesArg = null, filterRulesArg = nul
     const text = formatBadgeCount(unread);
     if (text === lastBadgeText) return;
     await extApi.action.setBadgeText({ text });
+    // Recorded only once the paint actually landed. Assigning before the await left the cache
+    // describing a badge that was never painted whenever `setBadgeText` rejected — and the next
+    // recompute then compared equal and returned early, so the badge stayed on a stale count
+    // until some *other* change moved the number. A worker restart mid-call is exactly the
+    // hazard this file's keep-alive exists for, so it is not hypothetical.
     lastBadgeText = text;
     if (text) {
       await extApi.action.setBadgeBackgroundColor({ color: '#EA580C' });
@@ -1075,10 +1209,20 @@ export async function trimBodyStorage(articles) {
   // Batches never cross the tier boundary, so the unread bodies are only reached once the
   // read ones are gone.
   const byAge = (a, b) => (a.publishedAt || 0) - (b.publishedAt || 0);
+  // Only rows that still claim a cached body are candidates.
+  //
+  // Without this filter every call rebuilt the same oldest-first list, and the rows it kept
+  // selecting had already had their body deleted by the *previous* call: `storage.local.remove`
+  // succeeds on a missing key, the measured usage never moved, and each subsequent call burned
+  // its whole pass budget deleting nothing. Measured: a 500 MB store trimmed to 328 MB on the
+  // first call and then reported "600 removed" on every call after it while 600 evictable bodies
+  // stayed on disk. The reported count was wrong too, because it counted keys that were not
+  // there.
+  const evictable = (a) => a && a.bodyKey && !isPinnedArticle(a);
   const batches = [];
   for (const tier of [
-    articles.filter((a) => a.read && !isPinnedArticle(a)).sort(byAge),
-    articles.filter((a) => !a.read && !isPinnedArticle(a)).sort(byAge),
+    articles.filter((a) => evictable(a) && a.read).sort(byAge),
+    articles.filter((a) => evictable(a) && !a.read).sort(byAge),
   ]) {
     const size = Math.max(50, Math.ceil(tier.length / 10));
     for (let i = 0; i < tier.length; i += size) batches.push(tier.slice(i, i + size));
@@ -1093,9 +1237,43 @@ export async function trimBodyStorage(articles) {
   // permanently, and starring it later does not help (pinning is not retroactive).
   const evictedRows = [];
 
+  // One measurement up front, then arithmetic.
+  //
+  // `getStorageUsage()` on a runtime without `getBytesInUse` (the whole Firefox 140–143 range the
+  // manifest allows) deserialises *every body* to measure them, and this loop used to call it
+  // once per pass: 4 000 bodies × 50 KB measured 5 full-store reads per trim, i.e. ~2 GB of
+  // transient allocation to free a few megabytes. The pass already knows what it deleted, and a
+  // stored body is charged as `length * 2` (see `estimateBytes`), so the running total only has
+  // to be decremented. A `getBytesInUse`-backed runtime is still asked per pass, because there
+  // the call is cheap and its answer is exact.
+  //
+  // "Cheap" is decided by what the first call actually did, not by whether the method exists: a
+  // `getBytesInUse` stub that answers 0 makes `getStorageUsage` fall back to the same whole-store
+  // dump, so trusting the mere presence of the method put the per-pass dump straight back.
+  const hasBytesApi = typeof area.getBytesInUse === 'function';
+  let used = await getStorageUsage();
+  if (!Number.isFinite(used) || used <= 0 || used <= target) return 0;
+  // One probe tells us whether the API is real: an exact reading is stable and cheap to re-ask,
+  // an estimate means we measured the whole store once and must not do it again per pass.
+  let exact = false;
+  if (hasBytesApi) {
+    try {
+      const probe = await area.getBytesInUse(null);
+      exact = Number.isFinite(probe) && probe > 0;
+    } catch (_) {
+      exact = false;
+    }
+  }
+  // Bytes this pass believes it has freed, charged the way `estimateBytes` charges a string.
+  let freedBytes = 0;
+
   for (let pass = 0; pass < TRIM_MAX_PASSES && batches.length > 0; pass += 1) {
-    const used = await getStorageUsage();
-    if (!Number.isFinite(used) || used <= target) break;
+    if (exact) {
+      used = await getStorageUsage();
+      if (!Number.isFinite(used) || used <= target) break;
+    } else if (used - freedBytes <= target) {
+      break;
+    }
     const batch = batches.shift();
     try {
       await extApi.storage.local.remove(batch.map((a) => bodyKey(a.id)));
@@ -1106,6 +1284,8 @@ export async function trimBodyStorage(articles) {
         // *stored* row, which the caller's array may not reflect; clearing only rows that
         // already had one left that fingerprint on disk with no body behind it.
         if (!article) continue;
+        // `bodyKey` is `length:hash`, so the size of the body this row held is already on it.
+        freedBytes += bodyCharsOf(article) * 2;
         delete article.bodyKey;
         evictedRows.push(article);
       }
@@ -1268,8 +1448,44 @@ export async function getStorageUsage() {
  * HTML) just to measure it. This walks the structure instead, measuring the same strings the
  * payload already holds.
  */
+/**
+ * UTF-8 byte length of a string, without allocating an encoder buffer.
+ *
+ * The estimate used to charge every UTF-16 code unit as two bytes. That is not the unit the
+ * browsers charge: `storage.local` quotas are in UTF-8 bytes. A CJK-heavy body was therefore
+ * under-counted by a third (60 000 CJK characters: 120 024 "bytes" estimated, 180 019 real), so
+ * the 200 MB budget did not start evicting until the store was around 300 MB; an ASCII HTML body
+ * was over-counted 2×, so eviction began at roughly 100 MB. This only affects the runtimes that
+ * use the estimate (Firefox 140–143, and any `getBytesInUse` that answers 0), which is exactly
+ * why it has to be right.
+ *
+ * A surrogate pair is one 4-byte sequence, a unit below 0x80 is one byte, below 0x800 two, and
+ * the rest three.
+ *
+ * @param {string} str
+ * @returns {number}
+ */
+function utf8Length(str) {
+  let bytes = 0;
+  for (let i = 0; i < str.length; i += 1) {
+    const code = str.charCodeAt(i);
+    if (code < 0x80) bytes += 1;
+    else if (code < 0x800) bytes += 2;
+    else if (code >= 0xd800 && code <= 0xdbff && i + 1 < str.length) {
+      const next = str.charCodeAt(i + 1);
+      if (next >= 0xdc00 && next <= 0xdfff) {
+        bytes += 4;
+        i += 1;
+      } else {
+        bytes += 3;
+      }
+    } else bytes += 3;
+  }
+  return bytes;
+}
+
 function estimateBytes(value) {
-  if (typeof value === 'string') return value.length * 2;
+  if (typeof value === 'string') return utf8Length(value);
   if (typeof value === 'number') return 8;
   if (typeof value === 'boolean') return 4;
   if (!value || typeof value !== 'object') return 0;
