@@ -441,7 +441,15 @@ export function buildListSignature({
     String(total),
     String(sectionSize),
     String(hiddenCount),
-    selectedId || '',
+    // The selection belongs to the *full* signature only.
+    //
+    // It is not part of what decides which cards exist: `selectArticle()` repaints the two
+    // affected cards itself, and the selection changes on every click and every `j`/`k`.
+    // Including it here made the next render (guaranteed ~800 ms later by the auto-read flush and
+    // its `articleFlags` echo) see a different *structure* and rebuild the whole window — up to
+    // 1000 cards and ~10 000 nodes to move one highlight, on the most common interaction there
+    // is. Keeping it in the full signature still makes the cheap patch pass run.
+    structureOnly ? '' : (selectedId || ''),
   ];
   for (const article of visible) {
     parts.push(
@@ -452,13 +460,18 @@ export function buildListSignature({
       feedTitleOf(article.feedId) || '',
       highlightIds.has(article.id) ? '1' : '0'
     );
-    // The flags are appended as one more field per card, so a structure signature and a full
-    // one still share a prefix and the separator layout cannot drift.
+    // `filterExempt` changes *which controls a card has* (the "已免过滤" chip is inserted or
+    // removed), not just a class the patch pass can toggle. Leaving it out of the structure
+    // signature meant un-keeping an article whose rule no longer matched took the patch path,
+    // which has no way to remove the chip: the button stayed on screen with its old label while
+    // the accessible name already said otherwise.
+    parts.push(article.filterExempt ? '1' : '0');
+    // The remaining flags are appended as one more field per card, so a structure signature and
+    // a full one still share a prefix and the separator layout cannot drift.
     if (!structureOnly) {
       parts.push(
         article.read ? '1' : '0',
-        article.starred ? '1' : '0',
-        article.filterExempt ? '1' : '0'
+        article.starred ? '1' : '0'
       );
     }
   }

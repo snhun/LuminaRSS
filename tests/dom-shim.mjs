@@ -82,7 +82,6 @@ export class Element {
     this._text = '';
     this._value = undefined;
     this.checked = false;
-    this.disabled = false;
     this.files = undefined;
     this.dataset = new Proxy({}, {
       get: (_t, key) => this.getAttribute(`data-${camelToKebab(String(key))}`) ?? undefined,
@@ -90,6 +89,14 @@ export class Element {
       has: (_t, key) => this.attributes.has(`data-${camelToKebab(String(key))}`),
       deleteProperty: (_t, key) => { this.attributes.delete(`data-${camelToKebab(String(key))}`); return true; },
     });
+  }
+
+  // `disabled` is reflected to the attribute, as in a browser: `hasAttribute('disabled')`,
+  // `:disabled` and `[disabled]` all have to agree with the property.
+  get disabled() { return this.hasAttribute('disabled'); }
+  set disabled(value) {
+    if (value) this.setAttribute('disabled', '');
+    else this.removeAttribute('disabled');
   }
 
   // Form-control value: an explicit assignment wins, otherwise the `value` attribute is what a
@@ -261,19 +268,45 @@ export class Element {
   }
 
   dispatchEvent(event) {
-    const evt = { ...event, target: event.target || this, preventDefault() {}, stopPropagation() {} };
+    // `preventDefault` has to be observable.
+    //
+    // The shim used to install a no-op over whatever the caller passed and never expose
+    // `defaultPrevented`, so deleting `e.preventDefault()` from a submit handler — which makes
+    // the browser navigate away from the popup mid-request — could not fail a single test.
+    const evt = {
+      ...event,
+      target: event.target || this,
+      defaultPrevented: Boolean(event.defaultPrevented),
+      preventDefault() { this.defaultPrevented = true; },
+      stopPropagation() {},
+    };
     let node = this;
     const path = [];
     while (node) { path.push(node); node = node.parentNode; }
     for (const current of path) {
       const list = current.listeners.get(evt.type) || [];
-      for (const { handler } of [...list]) handler.call(current, { ...evt, currentTarget: current });
+      // Every listener sees the *same* event object (a browser does too), so a
+      // `preventDefault()` inside a handler is visible to the caller — that is what
+      // `dispatchEvent()` returns and what a test asserts. Spreading a copy per listener made
+      // `defaultPrevented` a property of a throwaway object.
+      evt.currentTarget = current;
+      for (const { handler } of [...list]) handler.call(current, evt);
       if (evt.type === 'error') break;
     }
-    return true;
+    return evt;
   }
 
-  click() { this.dispatchEvent({ type: 'click' }); }
+  click() {
+    // A disabled control dispatches no click in a real browser, and a submit button submits its
+    // form. Both were silently absent here, so "the browser refuses the click" could only ever
+    // be tested as "our own `if (btn.disabled) return` works".
+    if (this.disabled) return;
+    this.dispatchEvent({ type: 'click' });
+    if (this.type === 'submit') {
+      const form = this.closest?.('form');
+      if (form) form.dispatchEvent({ type: 'submit', target: form });
+    }
+  }
   focus() { this.ownerDocument.activeElement = this; }
   blur() { if (this.ownerDocument.activeElement === this) this.ownerDocument.activeElement = null; }
   scrollIntoView() {}
@@ -440,6 +473,14 @@ export function createDocument(htmlString, url = 'chrome-extension://test/reader
   appendText(htmlString.slice(textCursor));
 
   if (!doc.body) doc.body = doc.querySelector('body') || root;
+  // A real document exposes both of these, and code depends on them: `popup.js` sets
+  // `document.title`, and `browser-api.js` resolves discovered feed hrefs against
+  // `document.baseURI`. Leaving them empty meant a test had to inject the values by hand, so the
+  // popup's own `<title>` and any base-URI regression were invisible.
+  const titleEl = doc.querySelector('title');
+  if (titleEl && !doc.title) doc.title = titleEl.textContent.trim();
+  const baseEl = doc.querySelector('base[href]');
+  doc.baseURI = baseEl ? new URL(baseEl.getAttribute('href'), url).href : url;
   return doc;
 }
 

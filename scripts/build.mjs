@@ -4,7 +4,7 @@
  * Works identically on Linux, macOS, Windows, and GitHub Actions without external CLI tools.
  *
  * Usage:
- *   node scripts/build.mjs                  # builds v1.0.0
+ *   node scripts/build.mjs                  # builds the package.json version
  *   node scripts/build.mjs --version 1.2.3  # builds v1.2.3
  *
  * Tests import buildAll(version, outDir) and build into a temp dir, so a test run never
@@ -20,6 +20,25 @@ const ROOT = path.resolve(__dirname, '..');
 const SRC_DIR = path.join(ROOT, 'src');
 const MANIFESTS_DIR = path.join(ROOT, 'manifests');
 const DIST_DIR = path.join(ROOT, 'dist');
+
+/**
+ * The version declared by `package.json`.
+ *
+ * `package.json`, both manifests and the CLI default are four copies of one number; making this
+ * one the source means a bump cannot leave a stale default behind. Read lazily so importing this
+ * module (the tests do) never depends on the file being present.
+ */
+function packageVersion() {
+  try {
+    const pkg = JSON.parse(fs.readFileSync(path.join(ROOT, 'package.json'), 'utf8'));
+    if (typeof pkg.version === 'string' && /^\d+\.\d+\.\d+(?:\.\d+)?$/.test(pkg.version.trim())) {
+      return pkg.version.trim();
+    }
+  } catch (_) {
+    // Fall through to the historical default.
+  }
+  return '1.0.0';
+}
 
 // Standard IEEE 802.3 CRC-32 table
 const CRC_TABLE = new Uint32Array(256);
@@ -262,8 +281,13 @@ export function validateManifest(manifest, outDir) {
 
 // ---------------------------------------------------------------- asset reference checks
 
-// Both quote styles: hand-written HTML mixes them and a single-quoted typo used to slip past.
-const HTML_ASSET_ATTR = /\b(?:src|href)\s*=\s*(?:"([^"]*)"|'([^']*)')/g;
+// Attribute references in all three HTML spellings: double-quoted, single-quoted and unquoted
+// (`<script src=nope.js>` is valid HTML and was never checked at all).
+//
+// The boundary is `(?:^|\s)`, not `\b`: `\b` matches after a `-`, so `data-src="placeholder.json"`
+// — a runtime placeholder, not a packaged file — was validated as an asset and failed the build.
+// `xlink:href` is excluded by the same boundary, which is what we want for `<use href="#id">`.
+const HTML_ASSET_ATTR = /(?:^|\s)(?:src|href)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+))/g;
 // `url(...)` in all three CSS forms, plus the bare `@import "…"` form that has no url().
 const CSS_URL_REF = /\burl\(\s*(?:"([^"]*)"|'([^']*)'|([^)\s"']*))\s*\)/g;
 const CSS_IMPORT_REF = /@import\s+(?:url\(\s*)?(?:"([^"]*)"|'([^']*)')/g;
@@ -311,7 +335,9 @@ export function validateHtmlAssets(dir) {
   for (const { full, rel } of collectFiles(dir)) {
     if (rel.endsWith('.html')) {
       const html = fs.readFileSync(full, 'utf8');
-      for (const match of html.matchAll(HTML_ASSET_ATTR)) check(rel, path.dirname(full), match[1] ?? match[2]);
+      for (const match of html.matchAll(HTML_ASSET_ATTR)) {
+        check(rel, path.dirname(full), match[1] ?? match[2] ?? match[3]);
+      }
     } else if (rel.endsWith('.css')) {
       const css = fs.readFileSync(full, 'utf8');
       for (const match of css.matchAll(CSS_URL_REF)) check(rel, path.dirname(full), match[1] ?? match[2] ?? match[3]);
@@ -334,6 +360,12 @@ const MODULE_IMPORT_PATTERNS = [
   /(?:\bimport|\bexport)\b[^'"]*\bfrom\s*['"](\.{1,2}\/[^'"]+)['"]/g,
   /\bimport\s*['"](\.{1,2}\/[^'"]+)['"]/g,
   /\bimport\s*\(\s*['"](\.{1,2}\/[^'"]+)['"]\s*\)/g,
+  // Root-relative specifiers (`/lib/x.js`) are valid in an extension page: they resolve against
+  // the package root. They were not checked at all, so a page could import a file that never
+  // shipped and only fail at runtime.
+  /(?:\bimport|\bexport)\b[^'"]*\bfrom\s*['"](\/[^'"]+)['"]/g,
+  /\bimport\s*['"](\/[^'"]+)['"]/g,
+  /\bimport\s*\(\s*['"](\/[^'"]+)['"]\s*\)/g,
 ];
 
 /**
@@ -346,7 +378,10 @@ export function validateModuleImports(dir) {
     const code = fs.readFileSync(full, 'utf8');
     for (const pattern of MODULE_IMPORT_PATTERNS) {
       for (const match of code.matchAll(pattern)) {
-        const target = path.resolve(path.dirname(full), match[1]);
+        // A leading `/` is the package root, exactly as it is in `resolveLocalRef`.
+        const target = match[1].startsWith('/')
+          ? path.join(dir, match[1])
+          : path.resolve(path.dirname(full), match[1]);
         const inside = path.relative(dir, target);
         // An import that resolves outside the package is unreachable in the browser even when
         // the file happens to exist on the build machine.
@@ -367,19 +402,36 @@ export function validateModuleImports(dir) {
  * at install time, after the ZIP had already been published.
  */
 export function parseVersionArg(argv) {
-  let version = '1.0.0';
+  // Default to the version the repository already declares.
+  //
+  // This was a hardcoded `'1.0.0'`. Bumping `package.json` (and the manifests) and running
+  // `npm run build` then produced zips named `…-v1.0.0.zip` whose `manifest.version` was
+  // `1.0.0` — a release candidate stamped with the previous number, and no test caught it
+  // because every suite passes an explicit version to `buildAll()`.
+  let version = packageVersion();
+  let sawVersionFlag = false;
   for (let i = 0; i < argv.length; i++) {
     // `--version ''` is a value the user did pass, so it goes through validation (and fails);
     // a bare trailing `--version` has no value at all and keeps the default.
     if (argv[i] === '--version' && i + 1 < argv.length) {
       version = argv[i + 1].trim().replace(/^v/i, '');
+      sawVersionFlag = true;
       break;
     }
     if (argv[i].startsWith('--version=')) {
       version = argv[i].slice('--version='.length).trim().replace(/^v/i, '');
+      sawVersionFlag = true;
       break;
     }
+    // A positional argument is not a version. `npm run build -- 1.1.0` used to be silently
+    // ignored, which looked exactly like a successful build of the wrong version.
+    if (!argv[i].startsWith('-')) {
+      throw new Error(
+        `Unexpected argument "${argv[i]}". Pass the version as --version ${argv[i]} (or --version=${argv[i]}).`
+      );
+    }
   }
+  if (sawVersionFlag) version = version.trim().replace(/^v/i, '');
   const parts = version.split('.');
   if (parts.length < 3 || parts.length > 4) {
     throw new Error(`Invalid extension version "${version}". Expected 3 or 4 dot-separated numbers like 1.0.0`);
@@ -404,10 +456,32 @@ export function parseVersionArg(argv) {
   return version;
 }
 
-export function buildAll(version = '1.0.0', outDir = DIST_DIR) {
+export function buildAll(version = packageVersion(), outDir = DIST_DIR) {
   const outRoot = path.resolve(outDir);
-  // The target dir is wiped before every build, and it is now caller-supplied.
-  if (outRoot === ROOT) throw new Error('refusing to build into the repository root: pass a dedicated output directory');
+  // The target dir is wiped before every build, and it is caller-supplied — so it must be
+  // refused when it *is*, or *contains*, anything the build reads from.
+  //
+  // Checking only `outRoot === ROOT` was not enough: `buildAll(v, '<repo>/src')` deleted `src/`
+  // and then failed with "Cannot copy … to a subdirectory of self", leaving an empty source
+  // tree; `buildAll(v, '<parent of the checkout>')` deleted the whole checkout including `.git`.
+  // A mistyped temp path in a test, or a future `--out` flag, is all it takes.
+  const protectedDirs = [
+    ROOT,
+    SRC_DIR,
+    MANIFESTS_DIR,
+    path.join(ROOT, 'scripts'),
+    path.join(ROOT, 'tests'),
+    path.join(ROOT, '.git'),
+    path.join(ROOT, '.github'),
+  ];
+  const coversProtected = protectedDirs.some(
+    (dir) => outRoot === dir || dir.startsWith(outRoot + path.sep)
+  );
+  if (coversProtected) {
+    throw new Error(
+      `refusing to build into "${outRoot}": it is, or contains, part of the repository. Pass a dedicated output directory.`
+    );
+  }
   // Rebuild from scratch: a stale target dir would keep modules deleted from src/ and hide
   // exactly the dangling reference the validators below exist to catch.
   fs.rmSync(outRoot, { recursive: true, force: true });

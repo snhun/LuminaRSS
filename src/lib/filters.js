@@ -19,9 +19,12 @@ const MAX_PATTERN_LEN = 200;
 // Three shapes are rejected. All three are "the same character can be consumed by more than one
 // unbounded repeat", which is what makes the backtracker explore combinations:
 //
-//  1. a nested *unbounded* quantifier: `(a+)+`, `(a*)*`, `(a{2,})*`. The inner quantifier can
-//     split a run every way there is, and the outer one repeats that count. A *bounded* outer
-//     quantifier (`(a+){2}`, `(ab){2}`) only repeats a fixed number of times and is safe.
+//  1. a nested quantifier under a repeated group: `(a+)+`, `(a*)*`, `(a{2,})*` — and equally
+//     `(a+){10}`, `(a{1,3})+`, `(a{2,3})+`. A *bounded* outer quantifier is only cheap when it
+//     is small: `(a+){2}` is fine, but the backtracker explores `C(n-1, 9)` ways to split a run
+//     of `n` under `{10}`, so `/(a+){10}b/` cost 868 ms on a 30-character title and grows
+//     exponentially (the same for a bounded *inner* repeat under an unbounded group:
+//     `/(a{1,3})+b/` was 926 ms at 30 characters).
 //  2. an unbounded quantifier on an alternation: `(a|aa)+` — every branch can eat the same
 //     character, so each step has two ways to proceed.
 //  3. a flat run of adjacent unbounded quantifiers: `a+a+a+a+b`. There are no parentheses at
@@ -35,8 +38,16 @@ const MAX_PATTERN_LEN = 200;
 // cannot go lower: the shipped digest rule itself contains `\s*#?\s*\d+`, so a stricter scan
 // would reject a built-in pattern and disable a feature.
 const UNSAFE_FLAT_RUN = 3;
+// How many repetitions of a group that already contains a quantifier are still "obviously
+// cheap". `{2}` and `{3}` are; from 4 on the combinatorial blow-up is real, and the fallback is
+// only a literal search, so the line is drawn well before the measured danger.
+const UNSAFE_GROUP_REPEAT = 4;
 // `{n,}` is the only brace form that is still unbounded; `{n}` and `{n,m}` are finite.
 const UNBOUNDED_BRACE = /^\{\d+,\}/;
+// A bounded brace with its repetition count, for the group-repetition rule above.
+const BOUNDED_BRACE = /^\{(\d+)(?:,(\d*))?\}/;
+// Any quantifier at all — used to decide whether a group's body can split a run.
+const ANY_QUANTIFIER = /[+*]|\{\d+(?:,\d*)?\}/;
 // Only the flags whose *shape* can be a regex tail; anything else means "this was not a /regex/".
 const VALID_REGEX_FLAGS = /^[dgimsuvy]*$/;
 
@@ -135,11 +146,69 @@ function hasUnsafeQuantifiers(body) {
     // the previous guard gave, and the cost of being wrong here is one literal search against a
     // frozen page. Inside a class the scan cannot tell the two apart without parsing further.
     if (site.groupBody.includes('|')) return true;
-    if (collectUnboundedQuantifiers(site.groupBody).length > 0) return true;
+    // *Any* quantifier inside, not only an unbounded one: `(a{1,3})+` has no `+`/`*`/`{n,}` in
+    // its body, yet the bounded inner repeat can still split a run, and it cost 926 ms on a
+    // 30-character title.
+    if (ANY_QUANTIFIER.test(site.groupBody)) return true;
   }
 
-  // Shape 3: three or more unbounded quantifiers in a row with nothing required between them.
-  //
+  // Shape 1b: a group that contains a quantifier, repeated a bounded but large number of times.
+  // `collectUnboundedQuantifiers` only records `+`, `*` and `{n,}`, so a `{10}` outer repeat was
+  // never inspected at all — `/(a+){10}b/` compiled and ran, at 868 ms for 30 characters.
+  if (hasHeavilyRepeatedGroup(body)) return true;
+
+  return hasUnsafeFlatRun(body, sites);
+}
+
+/**
+ * Does the pattern repeat a group that itself quantifies, `UNSAFE_GROUP_REPEAT` times or more?
+ *
+ * Walks the same group nesting the quantifier collector does, but keeps *bounded* outer repeats,
+ * which that collector deliberately ignores.
+ */
+function hasHeavilyRepeatedGroup(body) {
+  const stack = [];
+  let i = 0;
+  while (i < body.length) {
+    const ch = body[i];
+    if (ch === '\\') {
+      i += 2;
+      continue;
+    }
+    if (ch === '[') {
+      let j = i + 1;
+      if (body[j] === '^') j += 1;
+      if (body[j] === ']') j += 1;
+      while (j < body.length && body[j] !== ']') j += body[j] === '\\' ? 2 : 1;
+      i = j + 1;
+      continue;
+    }
+    if (ch === '(') {
+      stack.push(i);
+      i += 1;
+      continue;
+    }
+    if (ch === ')') {
+      const start = stack.pop();
+      i += 1;
+      if (start === undefined || body[i] !== '{') continue;
+      const brace = BOUNDED_BRACE.exec(body.slice(i));
+      // `{n,}` is handled by the unbounded rule above.
+      if (!brace || brace[0].endsWith(',')) continue;
+      const min = Number(brace[1]);
+      const max = brace[2] === undefined || brace[2] === '' ? min : Number(brace[2]);
+      if (Math.max(min, max) < UNSAFE_GROUP_REPEAT) continue;
+      // `i` already points at the `{`, so `i - 1` is the closing `)` of the group.
+      if (ANY_QUANTIFIER.test(body.slice(start + 1, i - 1))) return true;
+      continue;
+    }
+    i += 1;
+  }
+  return false;
+}
+
+/** Shape 3: three or more unbounded quantifiers in a row with nothing required between them. */
+function hasUnsafeFlatRun(body, sites) {
   // The gap is measured with `requiredCharsBetween`, not by its raw length. Group syntax is
   // *not* text: `(?:)` and `(?i)` are zero-width, so `a+(?:)a+(?:)a+b` has no required character
   // between the three quantifiers — but a raw length count read `(?:)` as three of them and let
@@ -179,7 +248,16 @@ const STRUCTURAL_CHAR = /[()[\]{}?:|^$*+\\\s]/g;
  * three "required" characters — and that pattern takes 586 ms on a 200-character title.
  */
 function requiredCharsBetween(gap) {
-  return gap.replace(ZERO_WIDTH_GROUP, '').replace(STRUCTURAL_CHAR, '').length;
+  return gap
+    .replace(ZERO_WIDTH_GROUP, '')
+    // `\b` and `\B` are zero-width assertions. `\b` genuinely requires a word boundary, which is
+    // why ordinary patterns use it — but `\B` requires a *non*-boundary between word characters,
+    // which constrains nothing at all. Leaving its `B` in place made it count as one required
+    // character, so `/\w+\B\w+\B\w+\Bz/` looked like a safe flat pattern and compiled: 3.8 s on a
+    // 512-character title. (The built-in pack's `\b`-separated rules still pass — measured safe,
+    // and `\b` is a *real* separator, so only `\B` is stripped here.)
+    .replace(/\\B/g, '')
+    .replace(STRUCTURAL_CHAR, '').length;
 }
 
 // --- built-in pack vocabulary ----------------------------------------------

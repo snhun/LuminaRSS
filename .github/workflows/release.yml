@@ -115,6 +115,11 @@ jobs:
           path: dist/lumina-rss-reader-*-v${{ steps.meta.outputs.version }}.zip
           if-no-files-found: error
           retention-days: 30
+          # Artifacts are immutable since upload-artifact@v4: without this, "Re-run failed jobs"
+          # on the same run fails with `Conflict: an artifact with this name already exists on
+          # the workflow run` (409) and never reaches the publish job. Re-running is exactly the
+          # recovery path this workflow is built around, so the retry has to work.
+          overwrite: true
 
   # Publishing is a separate job so that the write token only exists here: the build job above
   # runs `npm test`, downloads a third-party tool with npx, and diffs the unpacked archives —

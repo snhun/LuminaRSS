@@ -72,7 +72,11 @@ const ENTITY_RE = /&(#x[0-9a-fA-F]+|#\d+|[a-zA-Z][a-zA-Z0-9]*);/g;
 // Unquoted values are accepted too. A well-formed OPML always quotes them, but requiring quotes
 // meant a readable file (`<outline text=Tech xmlUrl=http://a.test/f>`) imported as an empty list
 // with no error at all.
-const ATTR_RE = /([a-zA-Z0-9_:-]{1,64})[ \t\n\r\f]{0,16}=[ \t\n\r\f]{0,16}(?:"([^"]*)"|'([^']*)'|([^\s>"'=]+))/g;
+// A bare value includes `=`: attribute boundaries are whitespace, `>` and a quote, exactly as a
+// browser reads them. Excluding `=` truncated every unquoted query string, so
+// `xmlUrl=https://a.test/rss?x=1&y=2` was imported as `https://a.test/rss?x` — a silent
+// subscription to the wrong address.
+const ATTR_RE = /([a-zA-Z0-9_:-]{1,64})[ \t\n\r\f]{0,16}=[ \t\n\r\f]{0,16}(?:"([^"]*)"|'([^']*)'|([^\s>"']+))/g;
 /**
  * MIME types that identify a feed.
  *
@@ -305,6 +309,18 @@ function forEachBlock(xml, name, limit, onBlock) {
     }
     const bodyStart = lower.indexOf('>', start);
     if (bodyStart < 0) return;
+    // A self-closing `<item/>` is an empty block, not the opening of the next one.
+    //
+    // Without this the scanner looked for `</item>` and found the *next* item's closing tag, so
+    // `<item/><item>…</item>` produced one item whose body was the second one's — the real first
+    // item vanished and the second was silently duplicated as its own content. `-2` skips the
+    // `>` that was just located.
+    if (lower.charCodeAt(bodyStart - 1) === 0x2f) {
+      onBlock('');
+      count += 1;
+      cursor = bodyStart + 1;
+      continue;
+    }
     const end = lower.indexOf(closeToken, bodyStart + 1);
     // No closing tag left: the rest of the document is not a usable block.
     if (end < 0) return;
@@ -489,6 +505,13 @@ const CDATA_PLACEHOLDER_RE = /\u0000(\d+)\u0000/g;
  * @returns {{masked: string, restore: (text: string) => string}}
  */
 function maskCdata(xml) {
+  // A literal NUL cannot appear in XML (it is not a legal character), but a JSON Feed or a
+  // hand-written file can carry one, and this module's placeholders are `\u0000<n>\u0000`. A body
+  // containing that shape was restored as *another field's* CDATA: `<item><title>&#0;0&#0;</title>`
+  // came back with the channel's `<title>` text, so one field's content leaked into another's.
+  // Mapping it to U+FFFD first is what the HTML tokenizer does anyway, and it removes the whole
+  // collision class.
+  const source = String(xml).replace(/\u0000/g, '\uFFFD');
   // A section is stored as its *content*, without the `<![CDATA[` / `]]>` markers: a restored
   // value is what the author wrote inside the section, verbatim (CDATA is not entity-decoded),
   // and `stripCdata` already reports it that way.
@@ -496,17 +519,17 @@ function maskCdata(xml) {
   const parts = [];
   let i = 0;
   for (;;) {
-    const start = xml.indexOf('<![CDATA[', i);
+    const start = source.indexOf('<![CDATA[', i);
     if (start === -1) {
-      parts.push(xml.slice(i));
+      parts.push(source.slice(i));
       break;
     }
-    const end = xml.indexOf(']]>', start + 9);
-    parts.push(xml.slice(i, start));
+    const end = source.indexOf(']]>', start + 9);
+    parts.push(source.slice(i, start));
     if (end === -1) {
       // Unterminated: the section never closes, so the tail is its content. Masking it keeps
       // the tail from being read as markup — the same reason the terminated case is masked.
-      sections.push(xml.slice(start + 9));
+      sections.push(source.slice(start + 9));
       parts.push(`\u0000${sections.length - 1}\u0000`);
       break;
     }
@@ -525,8 +548,24 @@ function maskCdata(xml) {
  */
 export function discoverFeedsFromHtml(html, baseUrl) {
   if (!html || typeof html !== 'string') return [];
-  const headMatch = html.match(/<head\b[^>]*>([\s\S]*?)<\/head>/i);
-  const scope = headMatch ? headMatch[1] : html.slice(0, 32_768);
+  // The `<head>` window is found with two linear scans, not a lazy regex.
+  //
+  // `/<head\b[^>]*>([\s\S]*?)<\/head>/i` rescans to the end of the document at *every* `<head`
+  // when the closing tag is missing, so a hostile page of unclosed `<head` elements was
+  // quadratic — 234 KB took 2.6 s, and this runs in the worker on the 5 MB body of a page that
+  // failed to parse as a feed. `indexOf` from a fixed start is linear; the fallback window is the
+  // same one the old code used for a page with no `<head>` at all.
+  const headOpen = html.search(/<head\b[^>]*>/i);
+  let scope;
+  if (headOpen < 0) {
+    scope = html.slice(0, 32_768);
+  } else {
+    const headClose = html.indexOf('</head>', headOpen);
+    const headTagEnd = html.indexOf('>', headOpen) + 1;
+    scope = headClose > headTagEnd
+      ? html.slice(headTagEnd, headClose)
+      : html.slice(headTagEnd, headTagEnd + 32_768);
+  }
   // Quotes are matched as a unit so a `>` inside an attribute value (a title such as
   // "A > B") cannot truncate the tag and hide the feed behind it. `<` is excluded from the
   // unquoted run for the same reason as in `getTagRegex`: a tag body never contains one, and
@@ -850,8 +889,15 @@ function findRootElement(text) {
  */
 function stripNamespacePrefix(xml, prefix) {
   if (!prefix) return xml;
+  // CDATA sections are masked first, so a post *about* markup survives.
+  //
+  // The rewrite used to run on the raw document, so `content_html` reading
+  // `A post about <atom:entry> tags` was rewritten to `A post about <entry> tags` — the reader
+  // silently edited the author's text (and the same happened inside any attribute value). Masking
+  // keeps CDATA verbatim while the tags around it are still normalised.
+  const { masked, restore } = maskCdata(xml);
   const open = new RegExp(`<(/?)${prefix}:`, 'gi');
-  return xml.replace(open, '<$1');
+  return restore(masked.replace(open, '<$1'));
 }
 
 /**

@@ -155,36 +155,50 @@ export function addArticleGraves(articles, { lowPriority = false } = {}) {
   return enqueueStorageWrite(async () => {
     const data = await extApi.storage.local.get('articleGraves');
     const graves = sanitizeArticleGraves(data.articleGraves);
-    // Oldest first, so that after the cap the *newest* deletions are the ones remembered —
-    // they are the articles most likely to still be inside their feed's window. (Callers
-    // hand us newest-first arrays, which is the order the store keeps.)
-    const added = {};
-    for (const [id, feedId] of [...rows].reverse()) {
-      delete graves[id];
-      added[id] = feedId;
-    }
-    let next;
-    if (lowPriority) {
-      // Front of the map: `capArticleGraves` keeps the tail, so these go first. At the cap this
-      // means a machine-generated tombstone can itself be discarded immediately — which is the
-      // intended trade: the user's own deletions are the ones that must survive, and the worst
-      // case for a dropped one is that the article reappears once.
-      next = { ...added };
-      for (const [id, feedId] of Object.entries(graves)) {
-        // `hasOwnProperty`, not `in`: an id spelled `toString` would otherwise be treated as
-        // already present and silently dropped (the same prototype-chain hazard
-        // `GRAVE_UNSAFE_KEYS` guards on the read side).
-        if (!Object.prototype.hasOwnProperty.call(next, id)) next[id] = feedId;
-      }
-    } else {
-      // Re-inserting moves the id to the end, so the map stays ordered by recency.
-      for (const [id, feedId] of Object.entries(added)) graves[id] = feedId;
-      next = graves;
-    }
-    const capped = capArticleGraves(next);
+    const capped = capArticleGraves(mergeGraves(graves, rows, { lowPriority }));
     await extApi.storage.local.set({ articleGraves: capped });
     return capped;
   });
+}
+
+/**
+ * Merge freshly recorded tombstones into the stored map, newest-aware.
+ *
+ * Extracted because `graveDroppedRows()` had a hand-copied second implementation: the recency
+ * rule (a user's own deletion outlives a machine-generated one) has to hold in both places, and
+ * a fix to one copy would have silently diverged from the other.
+ *
+ * @param {object} graves sanitised stored map, mutated when `lowPriority` is false
+ * @param {Array<[string, string]>} rows `[articleId, feedId]`, newest first
+ * @param {{lowPriority?: boolean}} options
+ * @returns {object} the merged map, uncapped
+ */
+function mergeGraves(graves, rows, { lowPriority = false } = {}) {
+  // Oldest first, so that after the cap the *newest* deletions are the ones remembered — they
+  // are the articles most likely to still be inside their feed's window. (Callers hand us
+  // newest-first arrays, which is the order the store keeps.)
+  const added = {};
+  for (const [id, feedId] of [...rows].reverse()) {
+    delete graves[id];
+    added[id] = feedId;
+  }
+  if (!lowPriority) {
+    // Re-inserting moves the id to the end, so the map stays ordered by recency.
+    for (const [id, feedId] of Object.entries(added)) graves[id] = feedId;
+    return graves;
+  }
+  // Front of the map: `capArticleGraves` keeps the tail, so these go first. At the cap this
+  // means a machine-generated tombstone can itself be discarded immediately — which is the
+  // intended trade: the user's own deletions are the ones that must survive, and the worst case
+  // for a dropped one is that the article reappears once.
+  const next = { ...added };
+  for (const [id, feedId] of Object.entries(graves)) {
+    // `hasOwnProperty`, not `in`: an id spelled `toString` would otherwise be treated as already
+    // present and silently dropped (the same prototype-chain hazard `GRAVE_UNSAFE_KEYS` guards
+    // on the read side).
+    if (!Object.prototype.hasOwnProperty.call(next, id)) next[id] = feedId;
+  }
+  return next;
 }
 
 /**
@@ -511,14 +525,23 @@ function repairFeedRow(feed) {
   const lastFetched = Number(feed.lastFetched);
   const nextFailCount = Number.isFinite(failCount) ? failCount : 0;
   const nextLastFetched = Number.isFinite(lastFetched) ? lastFetched : 0;
+  // A field that is *absent* is already in the shape this function would write, so it is not a
+  // repair.
+  //
+  // Comparing the coerced value against the raw one treated every missing field as a mismatch:
+  // `'' === undefined` is false and `0 === undefined` is false, so a row written before
+  // `folder`/`failCount`/`lastFetched` existed was rebuilt into a fresh object on *every* read —
+  // defeating the array-identity contract this function exists to keep (the reader compares
+  // array identity to decide whether its cached derivations are still valid).
+  const unchanged = (raw, next) => raw === undefined || raw === next;
   if (
-    title === feed.title
-    && folder === feed.folder
-    && icon === feed.icon
-    && siteUrl === feed.siteUrl
-    && lastError === feed.lastError
-    && nextFailCount === feed.failCount
-    && nextLastFetched === feed.lastFetched
+    unchanged(feed.title, title)
+    && unchanged(feed.folder, folder)
+    && unchanged(feed.icon, icon)
+    && unchanged(feed.siteUrl, siteUrl)
+    && unchanged(feed.lastError, lastError)
+    && unchanged(feed.failCount, nextFailCount)
+    && unchanged(feed.lastFetched, nextLastFetched)
   ) {
     return feed;
   }
@@ -720,13 +743,23 @@ export function saveFeedsOnly(feeds) {
   });
 }
 
-// `storage.local.getKeys()` (Chromium 130+, Firefox 63+) answers from the key index. Older
-// Chromium has no such method, and the only other way to enumerate keys is `get(null)` —
-// which deserialises *every* body into the worker's heap at once. That is the one call that
-// could turn a routine cleanup into an out-of-memory worker kill, so it is bounded below.
-const ORPHAN_SCAN_MAX_BYTES = 8 * 1024 * 1024;
+// `storage.local.getKeys()` (Chromium 130+, **Firefox 143**) answers from the key index. It is
+// missing on the whole Firefox 140–142 range the manifest still allows, where the only way to
+// enumerate keys is `get(null)` — which deserialises *every* body into the worker's heap at
+// once. A size guard used to skip the sweep above 8 MB, which is ≈27 full bodies: on any real
+// store the orphan sweep silently did nothing at all, and orphan keys are exactly what the
+// budget pass cannot reclaim (it only removes bodies whose article row still exists).
+//
+// So the fallback is bounded by *count*, not skipped: a store that cannot be enumerated cheaply
+// is swept over the newest `ORPHAN_SCAN_MAX_KEYS` keys, which is where a body orphaned by a
+// cleanup or a retention eviction actually lives (bodies are written newest-first).
+const ORPHAN_SCAN_MAX_KEYS = 4000;
 
-/** @returns {Promise<string[]|null>} every stored key, or null when that is too expensive. */
+/**
+ * Every stored key, or the newest `ORPHAN_SCAN_MAX_KEYS` of them.
+ *
+ * @returns {Promise<string[]|null>} null when the store cannot be enumerated at all
+ */
 async function getAllStorageKeys() {
   const area = extApi.storage ? extApi.storage.local : null;
   if (!area) return null;
@@ -734,14 +767,21 @@ async function getAllStorageKeys() {
     try {
       return await area.getKeys();
     } catch (_) {
-      // Fall through to the bounded dump below.
+      // Fall through to the dump below.
     }
   }
-  const used = await getStorageUsage();
-  if (used > ORPHAN_SCAN_MAX_BYTES) return null;
   try {
+    // Exactly one dump. Asking `getStorageUsage()` first paid for a *second* whole-store
+    // deserialisation just to decide whether the first was affordable, and measuring the dump
+    // here would walk every body a third time for a number no caller uses.
     const all = await area.get(null);
-    return Object.keys(all || {});
+    if (!all || typeof all !== 'object') return null;
+    const keys = Object.keys(all);
+    // The bounded form keeps the *newest* keys: bodies are written newest-first, so that is
+    // where a body orphaned by a cleanup or a retention eviction lives.
+    return keys.length <= ORPHAN_SCAN_MAX_KEYS
+      ? keys
+      : keys.slice(keys.length - ORPHAN_SCAN_MAX_KEYS);
   } catch (_) {
     return null;
   }
@@ -757,8 +797,6 @@ async function getAllStorageKeys() {
 async function pruneOrphanBodies(articles) {
   const validKeys = new Set(articles.map((a) => bodyKey(a.id)));
   const allKeys = await getAllStorageKeys();
-  // A store too large to enumerate stays as it is: the bodies are a cache, and the budget
-  // pass in `trimBodyStorage` still bounds the total.
   if (!allKeys) return new Set();
   const stale = allKeys.filter(
     (k) => (k.startsWith(BODY_KEY_PREFIX) && !validKeys.has(k)) || k === 'articleBodies'
@@ -833,16 +871,10 @@ async function graveDroppedRows(rows) {
     // *front* of the map exactly like the retention/cleanup ones in `addArticleGraves`. Appending
     // them at the tail made a quota event evict the oldest entries — which are the user's own
     // deletions — and those articles came back as brand-new unread items with notifications.
-    const added = {};
-    for (const row of [...rows].reverse()) {
-      if (!row || !isNonEmptyString(row.id)) continue;
-      delete graves[row.id];
-      added[row.id] = isNonEmptyString(row.feedId) ? row.feedId : '';
-    }
-    const next = { ...added };
-    for (const [id, owner] of Object.entries(graves)) {
-      if (!Object.prototype.hasOwnProperty.call(next, id)) next[id] = owner;
-    }
+    const pairs = rows
+      .filter((row) => row && isNonEmptyString(row.id))
+      .map((row) => [row.id, isNonEmptyString(row.feedId) ? row.feedId : '']);
+    const next = mergeGraves(graves, pairs, { lowPriority: true });
     await extApi.storage.local.set({ articleGraves: capArticleGraves(next) });
   } catch (_) {
     // Out of quota again — nothing more can be done from here.
@@ -876,8 +908,34 @@ export function saveFeedsAndArticles(
     // before would lose the information the retry needs.
     const prunedBodies = new Set();
 
+    // The payload is built from a per-attempt *copy* of the article objects.
+    //
+    // `buildPayload()` records each body's fingerprint on the row it is about to write, and
+    // `trimBodyStorage()` (run after this) clears a `bodyKey` only on rows that still carry one
+    // in memory. Writing that fingerprint straight onto the caller's objects was therefore wrong
+    // in both directions: a body this save wrote and the budget pass then evicted kept its
+    // fingerprint on disk (permanent excerpt-only article), and a body that survived could have
+    // its fresh fingerprint thrown away by the trim's rewrite from the pre-save snapshot. A copy
+    // keeps the caller's array untouched until a write has actually landed, so a recovery stage
+    // that fails leaves the old state — and the retry — exactly as it found them.
+    const fingerprintRows = new Map();
+    const payloadFor = (list, ...args) => {
+      const copies = list.map((article) => ({ ...article }));
+      const payload = buildPayload(feeds, copies, ...args);
+      for (const copy of copies) fingerprintRows.set(copy.id, copy.bodyKey);
+      return payload;
+    };
+    // Apply the fingerprints of a payload that has been written successfully.
+    const commitFingerprints = () => {
+      for (const article of savedArticles) {
+        if (fingerprintRows.has(article.id)) article.bodyKey = fingerprintRows.get(article.id);
+      }
+      fingerprintRows.clear();
+    };
+
     try {
-      await extApi.storage.local.set(buildPayload(feeds, savedArticles, newBodies, MAX_BODY_CHARS));
+      await extApi.storage.local.set(payloadFor(savedArticles, newBodies, MAX_BODY_CHARS));
+      commitFingerprints();
     } catch (err) {
       if (!/quota/i.test(String(err?.message || err))) throw err;
 
@@ -888,8 +946,9 @@ export function saveFeedsAndArticles(
 
       try {
         await extApi.storage.local.set(
-          buildPayload(feeds, savedArticles, newBodies, QUOTA_BODY_CHARS, QUOTA_BODY_CHARS_PER_SAVE)
+          payloadFor(savedArticles, newBodies, QUOTA_BODY_CHARS, QUOTA_BODY_CHARS_PER_SAVE)
         );
+        commitFingerprints();
       } catch (err2) {
         if (!/quota/i.test(String(err2?.message || err2))) throw err2;
 
@@ -899,7 +958,8 @@ export function saveFeedsAndArticles(
         savedArticles = [...pinned, ...unread.slice(0, Math.max(20, Math.floor(unread.length / 2)))]
           .sort((a, b) => (b.publishedAt || 0) - (a.publishedAt || 0));
         for (const id of await pruneOrphanBodies(savedArticles)) prunedBodies.add(id);
-        await extApi.storage.local.set(buildPayload(feeds, savedArticles, null));
+        await extApi.storage.local.set(payloadFor(savedArticles, null));
+        commitFingerprints();
       }
     }
 
@@ -962,8 +1022,14 @@ export async function updateUnreadBadge(articlesArg = null, filterRulesArg = nul
     // `maintainStorage`'s caller has) deserialised and re-hydrated every article row and the
     // tombstone map once per refresh — the exact read this function's callers were trying to
     // avoid by handing their rows over.
-    if (!articles) articles = (await getArticlesOnly()).articles;
-    if (!filterRules) filterRules = (await extApi.storage.local.get('filterRules')).filterRules;
+    // One read for whichever of the two is missing: `getArticlesOnly()` already returns the
+    // rules, and asking for them again was a second whole-key read on the path the comment above
+    // says it exists to avoid.
+    if (!articles || !filterRules) {
+      const only = await getArticlesOnly();
+      if (!articles) articles = only.articles;
+      if (!filterRules) filterRules = only.filterRules;
+    }
     const compiled = compileFilterRules(filterRules, settings || settingsCache || await getSettings());
     let unread = 0;
     for (const a of articles) {
@@ -983,9 +1049,12 @@ export async function updateUnreadBadge(articlesArg = null, filterRulesArg = nul
 }
 
 /**
- * Evict the oldest cached article bodies when local storage exceeds the global budget.
- * Starred and unread articles are never touched; eviction stops after a bounded number
- * of passes so a single refresh cannot stall on storage accounting.
+ * Evict cached article bodies when local storage exceeds the global budget.
+ *
+ * Starred and "kept" (filter-exempt) articles are never touched — their full text is exactly
+ * what the user asked to keep. Everything else goes oldest-first, read bodies before unread
+ * ones, so a library nobody reads still cannot fill the disk. Eviction stops after a bounded
+ * number of passes so a single refresh cannot stall on storage accounting.
  *
  * @param {Array<object>} articles current article metadata
  * @returns {Promise<number>} number of body entries removed
@@ -1032,10 +1101,13 @@ export async function trimBodyStorage(articles) {
       await extApi.storage.local.remove(batch.map((a) => bodyKey(a.id)));
       removed += batch.length;
       for (const article of batch) {
-        if (article && article.bodyKey) {
-          delete article.bodyKey;
-          evictedRows.push(article);
-        }
+        // Every evicted row is recorded, not only the ones that already carried a fingerprint.
+        // A body written by the save that is running this pass has its fingerprint on the
+        // *stored* row, which the caller's array may not reflect; clearing only rows that
+        // already had one left that fingerprint on disk with no body behind it.
+        if (!article) continue;
+        delete article.bodyKey;
+        evictedRows.push(article);
       }
     } catch (_) {
       break;
@@ -1164,9 +1236,14 @@ export async function getStorageUsage() {
     try {
       const bytes = await area.getBytesInUse(null);
       if (Number.isFinite(bytes) && bytes > 0) return bytes;
-      // A genuine 0 means an empty store; fall through so an engine that stubs the method
-      // out does not silently disable the budget.
-      if (bytes === 0) return 0;
+      // A genuine 0 means an empty store — but a stubbed method that always answers 0 looks
+      // identical, and returning it there silently disabled the 200 MB budget (the cache grew
+      // until the quota broke). Only trust the 0 when there really is nothing stored; otherwise
+      // fall through to the estimate below.
+      if (bytes === 0) {
+        const probe = await area.get('articles');
+        if (!probe || !probe.articles || probe.articles.length === 0) return 0;
+      }
     } catch (_) {
       // Fall through to the estimate below.
     }

@@ -600,6 +600,22 @@ assert.equal(byId('articleList').querySelectorAll('.article-card[data-article-id
   await publishFlags({});
 }
 
+// The accessible name names the read state, the star state and the kept state, so a patch that
+// only rebuilt it on a read change left a card announcing the opposite of what it showed.
+{
+  const card = cardFor('a1');
+  const before = card.getAttribute('aria-label');
+  await publishFlags({ a1: FLAG_STARRED, a2: FLAG_READ | FLAG_STARRED });
+  const starredCard = cardFor('a1');
+  assert.equal(starredCard === card, true, 'premise: the star toggle patches in place');
+  assert.notEqual(starredCard.getAttribute('aria-label'), before, 'a star toggle updates the accessible name');
+  assert.ok(
+    starredCard.querySelector('[data-card-action="star"]').classList.contains('starred'),
+    'and the star control paints the new state'
+  );
+  await publishFlags({});
+}
+
 // ---------------------------------------------------------------- 12. subscribe in flight
 // Only the submit button was disabled: Esc, ×, 取消 and a backdrop click dismissed the dialog
 // while the fetch was still running, and the held reply then announced a subscription for a form

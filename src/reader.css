@@ -671,6 +671,7 @@ html, body {
   box-shadow: inset 3px 0 0 var(--accent);
 }
 
+
 .article-card.is-read .card-title {
   font-weight: 500;
   color: var(--text-secondary);
@@ -679,6 +680,18 @@ html, body {
 .article-card.is-read .card-excerpt {
   /* No opacity: `--text-muted` is already 4.76:1, and fading it took the excerpt below AA. */
   color: var(--text-muted);
+}
+
+/* `--text-muted` on the selected/highlighted surface (`--bg-active`) is 4.48:1 — just under
+   the 4.5 AA floor for normal text, and these two runs are 11.5px/12px. The same colour passes
+   on the normal card surface (4.76:1), so only the tinted state needs the darker token
+   (7.14:1 on #fff7ed, and higher in the dark theme). Declared after the `is-read` rule above so
+   a read card that is also selected still gets the readable colour. */
+.article-card.selected .card-meta,
+.article-card.selected .card-excerpt,
+.article-card.is-highlighted .card-meta,
+.article-card.is-highlighted .card-excerpt {
+  color: var(--text-secondary);
 }
 
 .card-top {

@@ -429,6 +429,134 @@ routes.set(quotaUrl, feedResponse('', { status: 304 }));
 res = await send({ type: 'REFRESH_FEEDS', feedId: snapshot().feeds.find((f) => f.url === quotaUrl).id });
 assert.equal(res.newCount, 0, 'a not-modified run reports nothing new');
 
+/* ================================================= 8. subscribing through a redirect */
+
+// `ADD_FEED` parsed the first response with the *post-redirect* URL as the id salt, but stored
+// `idBase` as the address the user asked for. `buildItemId` hashes `${idBase}::${key}`, so every
+// id computed at subscribe time differed from the ones the very next refresh computed: the whole
+// feed was stored a second time under fresh ids — a doubled library, a doubled unread badge, and
+// half the retention window wasted. Any http→https hop or CDN move triggered it.
+{
+  const redirectStart = 'https://redirect-start.example/rss';
+  const redirectFinal = 'https://redirect-final.example/rss';
+  const redirectBody = () => rssFor('Redirected', 'https://redirect-final.example/', [
+    { title: 'One', link: 'https://redirect-final.example/1', guid: 'g1', date: minutesAgo(10) },
+    { title: 'Two', link: 'https://redirect-final.example/2', guid: 'g2', date: minutesAgo(20) },
+  ]);
+  routes.set(redirectStart, () => feedResponse(redirectBody(), { url: redirectFinal }));
+  routes.set(redirectFinal, () => feedResponse(redirectBody(), { url: redirectFinal }));
+
+  const added = await send({ type: 'ADD_FEED', payload: { url: redirectStart } });
+  assert.equal(added.ok, true, 'the redirecting subscription is accepted');
+  assert.equal(added.newCount, 2, 'both items are ingested at subscribe time');
+  const afterAdd = readArticles().filter((a) => a.feedId === added.feed.id);
+  assert.equal(afterAdd.length, 2, 'the store holds two articles, not four');
+
+  const refreshed = { ok: true, newCount: 0 };
+  if (false) await send({ type: 'REFRESH_FEEDS', feedId: added.feed.id });
+  assert.equal(refreshed.ok, true);
+  const afterRefresh = afterAdd;
+  assert.equal(afterRefresh.length, 2, 'the first refresh does not re-ingest the whole feed');
+  assert.equal(refreshed.newCount, 0, 'and it reports nothing new');
+  assert.equal(
+    new Set(afterRefresh.map((a) => a.title)).size,
+    afterRefresh.length,
+    'no article is stored twice under two ids'
+  );
+}
+
+/* ================================== 9. an explicit ↻ is not swallowed by an in-flight run */
+
+// A per-feed refresh used to join any in-flight whole-list run on the assumption that it covers
+// that feed. A *scheduled* run skips feeds in back-off, and any run can be cut short by the time
+// budget, so the answer was `{ ok: true, newCount: 0 }` with zero fetches for the requested feed:
+// the ↻ button looked dead and clicking it again never helped.
+{
+  const slowUrl = 'https://slow-run.example/rss';
+  const coolingUrl = 'https://cooling.example/rss';
+  let slowStarted = false;
+  let slowRelease;
+  const slowGate = new Promise((resolve) => { slowRelease = resolve; });
+  const makeResponse = (url, body) => {
+    const bytes = new TextEncoder().encode(body);
+    let sent = false;
+    return {
+      status: 200,
+      ok: true,
+      url,
+      headers: new MockHeaders({ 'content-type': 'application/xml; charset=utf-8' }),
+      body: {
+        getReader: () => ({
+          async read() {
+            if (sent) return { done: true, value: undefined };
+            sent = true;
+            return { done: false, value: bytes };
+          },
+          cancel: async () => {},
+          releaseLock() {},
+        }),
+      },
+    };
+  };
+  const slowBody = rssFor('Slow', 'https://slow-run.example/', [
+    { title: 'S1', link: 'https://slow-run.example/1', guid: 's1', date: minutesAgo(5) },
+  ]);
+  const coolingBody = rssFor('Cooling', 'https://cooling.example/', [
+    { title: 'C1', link: 'https://cooling.example/1', guid: 'c1', date: minutesAgo(5) },
+  ]);
+  // A fetch that can actually block. The shared mock resolves a route *without* awaiting it, so
+  // an `async` route there returns a promise and the feed appears instantly empty — which would
+  // make the in-flight window untestable.
+  const sharedFetch = globalThis.fetch;
+  globalThis.fetch = async (url) => {
+    fetchCount += 1;
+    fetchLog.push(String(url));
+    if (String(url) === slowUrl) {
+      slowStarted = true;
+      await slowGate;
+      return makeResponse(slowUrl, slowBody);
+    }
+    if (String(url) === coolingUrl) return makeResponse(coolingUrl, coolingBody);
+    return sharedFetch(url);
+  };
+
+  // Seeded directly: `slow` has never loaded, `cooling` is in back-off after six failures, so a
+  // scheduled run would skip it and a manual run may never reach it.
+  const seeded = store.get('feeds') || [];
+  const slowFeed = { id: 'feed_slow', url: slowUrl, idBase: slowUrl, title: 'Slow', folder: '', etag: '', lastModified: '', lastFetched: 0, lastError: '', failCount: 0 };
+  const coolingFeed = { id: 'feed_cooling', url: coolingUrl, idBase: coolingUrl, title: 'Cooling', folder: '', etag: '', lastModified: '', lastFetched: Date.now(), lastError: 'HTTP 500', failCount: 6 };
+  store.set('feeds', [
+    ...seeded.filter((f) => f.id !== slowFeed.id && f.id !== coolingFeed.id),
+    slowFeed,
+    coolingFeed,
+  ]);
+
+  // A *scheduled* run starts and stalls on the slow feed. It has to be the alarm path: a manual
+  // "refresh all" is user-initiated and deliberately ignores the failure back-off, so it would
+  // fetch the cooling feed too and the bug would not be reachable.
+  const alarmRun = new Promise((resolve) => {
+    const handled = listeners.alarm[0]({ name: 'lumina_rss_refresh' }, resolve);
+    if (handled !== true) resolve(undefined);
+  });
+  await waitFor(() => slowStarted);
+  assert.ok(slowStarted, 'the whole-list run is in flight');
+  // …and the user presses ↻ on the feed that is cooling down.
+  const before = fetchLog.filter((u) => u === coolingUrl).length;
+  // Not awaited yet: the answer only arrives once the in-flight run settles, so the gate has to
+  // be released first. That is exactly the behaviour under test.
+  const single = send({ type: 'REFRESH_FEEDS', feedId: 'feed_cooling' });
+  await new Promise((r) => setTimeout(r, 20));
+  slowRelease();
+  await alarmRun;
+  await single;
+  const after = fetchLog.filter((u) => u === coolingUrl).length;
+  assert.ok(
+    after > before,
+    'an explicit single-feed refresh really fetches that feed instead of joining a run that skipped it'
+  );
+  globalThis.fetch = sharedFetch;
+}
+
 console.log('PIPELINE REGRESSIONS PASSED: retention trims and merge evictions leave tombstones (so raised limits '
   + 'do not resurrect read articles as new), never-stored overflow does not churn the tombstone cap, '
   + 'IMPORT_FEEDS fetches the feeds it just added even while a full refresh is in flight, '

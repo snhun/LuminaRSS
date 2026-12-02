@@ -88,8 +88,12 @@ await tick(30);
 
 const byId = (id) => doc.getElementById(id);
 const toast = byId('toast');
+// The literal used to be pinned as a Chinese string. Rewording `genericError` then turned this
+// assertion permanently true, silently retiring the "a failure path must not show the generic
+// error" guard. Compare against the dictionary the UI actually uses.
+const { t } = await import('../src/lib/i18n.js');
 const expectNoError = (label) => {
-  assert.notEqual(toast.textContent, '操作失败，请稍后重试', `${label} must not surface an error toast`);
+  assert.notEqual(toast.textContent, t('genericError'), `${label} must not surface an error toast`);
   assert.equal(failures.length, 0, `${label} rejected: ${failures.map(String).join(' | ')}`);
 };
 
@@ -138,9 +142,13 @@ assert.ok(sent.some((m) => m.type === 'REFRESH_FEEDS'), 'refresh asks the backgr
 expectNoError('refresh');
 
 byId('quickAddInput').value = 'https://new.example.com/feed.xml';
-byId('quickAddForm').dispatchEvent({ type: 'submit' });
+// Dispatched as a real browser would: the submit event is cancelable, and the handler must
+// cancel it. Without `preventDefault()` the browser performs a GET of the popup's own URL, the
+// document reloads, and the in-flight ADD_FEED feedback and its toast are lost.
+const quickAddEvent = byId('quickAddForm').dispatchEvent({ type: 'submit', cancelable: true });
 await tick(20);
 assert.ok(sent.some((m) => m.type === 'ADD_FEED'), 'quick add sends ADD_FEED');
+assert.equal(quickAddEvent.defaultPrevented, true, 'quick add cancels the form default action');
 expectNoError('quick add');
 
 const item = byId('articleList').querySelector('.article-item[data-article-id]');

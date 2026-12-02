@@ -144,9 +144,23 @@ try {
   const VERSION = '1.2.3';
   assert.throws(
     () => buildAll(VERSION, ROOT),
-    /refusing to build into the repository root/,
+    /refusing to build into/,
     'buildAll() wipes its target directory, so it must never be pointed at the repo root'
   );
+  // …and not at anything the build *reads* either. `outRoot === ROOT` alone let
+  // `buildAll(v, '<repo>/src')` delete the source tree (and then fail with "Cannot copy … to a
+  // subdirectory of self"), and `<parent of the checkout>` delete the checkout including `.git`.
+  assert.throws(
+    () => buildAll(VERSION, path.join(ROOT, 'src')),
+    /refusing to build into/,
+    'the source tree must survive a mistyped output directory'
+  );
+  assert.throws(
+    () => buildAll(VERSION, path.dirname(ROOT)),
+    /refusing to build into/,
+    'an output directory that contains the checkout must be refused'
+  );
+  assert.ok(fs.existsSync(path.join(ROOT, 'src', 'background.js')), 'the source tree is still there');
   const build = buildAll(VERSION, TMP);
   assert.equal(build.artifacts.length, 2, 'both browser targets are built');
   assert.equal(build.outDir, path.resolve(TMP), 'buildAll() honours the requested target directory');
@@ -369,7 +383,15 @@ try {
   fs.rmSync(path.join(imports, 'lib', 'nested.js'));
 
   // ------------------------------------------------------------ 8. version argument
-  assert.equal(parseVersionArg([]), '1.0.0', 'no --version keeps the default version');
+  // The default is the version `package.json` declares, not a literal: a bump there followed by
+  // `npm run build` used to produce zips stamped with the *previous* number.
+  const declaredVersion = JSON.parse(fs.readFileSync(path.join(ROOT, 'package.json'), 'utf8')).version;
+  assert.equal(parseVersionArg([]), declaredVersion, 'no --version uses the package.json version');
+  assert.throws(
+    () => parseVersionArg(['1.2.3']),
+    /Unexpected argument/,
+    'a positional argument is not silently ignored as a version'
+  );
   assert.equal(parseVersionArg(['--version', '1.2.3']), '1.2.3', 'a plain version is accepted');
   assert.equal(parseVersionArg(['--version=v2.0.0']), '2.0.0', 'the --version= form is accepted and a leading v stripped');
   assert.equal(parseVersionArg(['--version', '1.2.3.4']), '1.2.3.4', 'a fourth numeric part is accepted');

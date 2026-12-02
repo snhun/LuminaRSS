@@ -44,7 +44,6 @@ import {
   saveFeedsOnly,
   saveFeedsAndArticles,
   saveArticleFlags,
-  trimBodyStorage,
   updateUnreadBadge,
   uniqueFeedId,
   getFaviconUrl,
@@ -68,9 +67,10 @@ const MAX_REFRESH_MS = 3 * 60 * 1000;
 // A `304 Not Modified` response is a zero-write fast path, but a never-refreshed
 // `lastFetched` would keep the same feeds at the head of the stalest-first queue.
 const STALE_STAMP_MS = 10 * 60 * 1000;
-// Ceiling on article bodies collected across one refresh. Bodies are a cache (the excerpt
-// is always kept), so a full first sync must not pin hundreds of megabytes of HTML in
-// the worker before the write-side budget gets a chance to trim them.
+// Ceiling on article bodies collected by one *merge*, i.e. per batch. Bodies are a cache (the
+// excerpt is always kept), so a sync must not pin hundreds of megabytes of HTML in the worker
+// before the write-side budget gets a chance to trim them. The run-level bound is this constant
+// times the number of batches (each batch is at most `REFRESH_BATCH_FEEDS` feeds).
 const MAX_REFRESH_BODY_CHARS = 8_000_000;
 // A refresh fetches and merges in slices of this size, so peak memory stays proportional to
 // one slice instead of to the whole subscription list.
@@ -354,10 +354,17 @@ async function addFeedOnce({ url, title, folder }) {
   let res = await fetchFeedRaw(cleanUrl);
   let parsed;
   try {
-    // The response URL (after redirects) is both the base for relative item links and the
-    // salted identity for item ids.
+    // The response URL (after redirects) is the base for relative item links; the *requested*
+    // address is the salt for item ids, because it is the value stored as `idBase` below.
+    //
+    // Those two must be the same string. Salting with the post-redirect URL while storing the
+    // pre-redirect one made the very first refresh re-ingest the whole feed: `buildItemId` hashes
+    // `${idBase}::${key}`, so every id computed at subscribe time (`final.example`) differed from
+    // the ones the next refresh computed (`start.example`), and every article was stored a second
+    // time under a fresh id — a doubled library, a doubled unread badge, and half the retention
+    // window wasted. Any http→https hop or CDN move triggered it.
     const requestedUrl = canonicalUrlOf(res, cleanUrl);
-    parsed = parseFeed(res.text, requestedUrl, undefined, requestedUrl);
+    parsed = parseFeed(res.text, requestedUrl, undefined, cleanUrl);
   } catch (parseErr) {
     const discovered = discoverFeedsFromHtml(res.text, res.finalUrl || cleanUrl);
     if (discovered.length === 0) throw parseErr;
@@ -367,8 +374,10 @@ async function addFeedOnce({ url, title, folder }) {
       try {
         const candRes = await fetchFeedRaw(candidate.url);
         const candUrl = canonicalUrlOf(candRes, candidate.url);
-        parsed = parseFeed(candRes.text, candUrl, undefined, candUrl);
+        // Same rule as above, and in the same order: the address that will be stored as
+        // `idBase` is fixed *before* the parse, so the salt and the stored identity agree.
         cleanUrl = normalizeFeedUrl(candidate.url);
+        parsed = parseFeed(candRes.text, candUrl, undefined, cleanUrl);
         res = candRes;
         lastErr = null;
         break;
@@ -435,19 +444,16 @@ async function addFeedOnce({ url, title, folder }) {
       // A tombstone means this article was deleted on purpose earlier; the feed still lists
       // it, so adding it back would silently undo that.
       if (isGraveArticle(item.id, freshState.articleGraves)) continue;
-      if (addPruneCutoff > 0
-        && Number(item.publishedAt) > 0
-        && Number(item.publishedAt) < addPruneCutoff) {
-        continue;
-      }
       dedupedItems.push(item);
     }
     dedupedItems.sort((a, b) => (b.publishedAt || 0) - (a.publishedAt || 0));
 
-    const keptItems = dedupedItems.slice(0, maxPerFeed);
+    // Ingestion rules run *before* the age cutoff, for the same reason as in the refresh merge:
+    // an `auto-star` rule pins the article, and the cleanup this cutoff mirrors keeps pinned
+    // articles. Testing the cutoff first discarded exactly the items a rule had just claimed.
     const newBodies = {};
-    const newArticles = keptItems.map((item) => {
-      if (item.content) newBodies[item.id] = item.content;
+    const keptItems = [];
+    for (const item of dedupedItems.slice(0, maxPerFeed)) {
       const art = {
         id: item.id,
         feedId,
@@ -460,8 +466,16 @@ async function addFeedOnce({ url, title, folder }) {
         starred: false,
       };
       applyIngestionRules(art, compiledRules);
-      return art;
-    });
+      if (addPruneCutoff > 0
+        && Number(art.publishedAt) > 0
+        && Number(art.publishedAt) < addPruneCutoff
+        && !isPinnedArticle(art)) {
+        continue;
+      }
+      if (item.content) newBodies[item.id] = item.content;
+      keptItems.push(art);
+    }
+    const newArticles = keptItems;
 
     const feeds = [...freshState.feeds, feedObj];
     const articles = [...newArticles, ...freshState.articles].sort(
@@ -707,13 +721,6 @@ function mergeFeedResults(fetchResults, { final = true } = {}) {
         // cleanup removes it, and that is also the only place that writes its tombstone.
         // Dropping it here would delete the article silently — and the next refresh, or a
         // wider cleanup window, would bring it back as brand new.
-        if (pruneCutoff > 0
-          && !prev
-          && Number(item.publishedAt) > 0
-          && Number(item.publishedAt) < pruneCutoff) {
-          continue;
-        }
-
         const nextExcerpt = item.excerpt || makeExcerpt(item.summary || item.content);
         if (prev) {
           const nextTitle = item.title || prev.title;
@@ -746,7 +753,13 @@ function mergeFeedResults(fetchResults, { final = true } = {}) {
           });
         } else {
           newIds.add(item.id);
-          articlesMutated = true;
+          // `articlesMutated` is deliberately *not* set here. A feed that publishes more items
+          // than `maxArticlesPerFeed` keeps producing items this merge will never store, and
+          // retention is only applied further down — so marking the array dirty before that
+          // decision made every single refresh of a high-volume feed (HN, Reddit, any news site)
+          // re-serialise the whole article array plus the flags table, run the orphan sweep and
+          // recompute the badge, while `newCount` stayed 0 and nothing had changed. The flag is
+          // set below, from the rows retention actually kept.
           if (item.content) pendingBodies[item.id] = item.content;
           const nextArt = {
             id: item.id,
@@ -760,6 +773,22 @@ function mergeFeedResults(fetchResults, { final = true } = {}) {
             starred: false,
           };
           applyIngestionRules(nextArt, compiledRules);
+          // The age cutoff is applied *after* the ingestion rules, not before.
+          //
+          // `partitionExpiredArticles()` — the cleanup this cutoff mirrors — keeps anything the
+          // user pinned, and a `star` rule pins an article exactly like clicking the star does.
+          // Skipping the item earlier (which is where this check used to sit) meant an old
+          // article an auto-star rule had just claimed was dropped here while the very same
+          // article, stored one cycle earlier, was kept by the cleanup: the rule silently did
+          // nothing for any item older than the window.
+          if (pruneCutoff > 0
+            && Number(nextArt.publishedAt) > 0
+            && Number(nextArt.publishedAt) < pruneCutoff
+            && !isPinnedArticle(nextArt)) {
+            newIds.delete(item.id);
+            delete pendingBodies[item.id];
+            continue;
+          }
           mergedForFeed.push(nextArt);
         }
       }
@@ -782,6 +811,15 @@ function mergeFeedResults(fetchResults, { final = true } = {}) {
       }
       const retained = [...pinned, ...rest];
       const retainedIds = new Set(retained.map((a) => a.id));
+      // A genuinely new article that survives retention is a real change to the store. Items
+      // beyond the window are not: they are re-parsed as "unknown" on every run and would
+      // otherwise keep the whole array dirty forever (see the `newIds.add` comment above).
+      for (const art of retained) {
+        if (newIds.has(art.id)) {
+          articlesMutated = true;
+          break;
+        }
+      }
       // Evicting an article that *was* stored has to leave a tombstone, exactly like the
       // cleanup paths do: otherwise raising the limit again re-ingests it as a brand-new unread
       // article and announces it in a notification. Overflow that was never stored is
@@ -900,12 +938,20 @@ async function refreshFeedsJob(targetFeedId = null, isBackground = false, option
   // re-grant access. Report it as its own condition instead.
   if (!(await hasFeedAccess())) {
     return {
+      // `ok: false` so the reply cannot be read as a partial failure. `refreshSummary()` only
+      // prints `errors[0]` when *every* feed failed, so with two or more subscriptions this
+      // answer rendered as "刷新完成，新增 0 篇（1 个源失败）" — the actionable "re-grant access"
+      // sentence only appeared on a one-feed install. The handler spreads this over its own
+      // `ok: true`, so the flag wins.
+      ok: false,
+      error: 'NO_HOST_ACCESS',
       newCount: 0,
       visibleNewCount: 0,
       errors: [{ feedId: '', title: '', error: 'NO_HOST_ACCESS' }],
       skipped: 0,
       cooling: 0,
       notifyEnabled: false,
+      fetchedIds: [],
     };
   }
 
@@ -931,7 +977,7 @@ async function refreshFeedsJob(targetFeedId = null, isBackground = false, option
     : due;
 
   if (targetFeeds.length === 0) {
-    return { newCount: 0, errors: [], skipped: 0, cooling };
+    return { newCount: 0, errors: [], skipped: 0, cooling, fetchedIds: [] };
   }
 
   const articleCountByFeed = new Map();
@@ -952,6 +998,12 @@ async function refreshFeedsJob(targetFeedId = null, isBackground = false, option
   let totalNew = 0;
   let notifyCount = 0;
   let deferredMaintenance = false;
+  // Which subscriptions this run actually fetched. A single-feed refresh that arrives while a
+  // whole-list run is in flight rides along with it, and that is only correct when this run
+  // really covers the feed — a scheduled run skips feeds in back-off and can be cut short by the
+  // time budget before reaching them, so "a full refresh is running" is not the same as "your
+  // feed was refreshed".
+  const fetchedIds = [];
 
   // Fetch and merge in bounded batches: each batch's parsed payload (bodies included) is
   // released as soon as it is written, instead of every feed's payload being held until the
@@ -960,6 +1012,7 @@ async function refreshFeedsJob(targetFeedId = null, isBackground = false, option
     if (processed > 0 && Date.now() > deadline) break;
     const { results, nextIndex } = await fetchFeedBatch(targetFeeds, cursor, context);
     if (results.size === 0) break;
+    for (const id of results.keys()) fetchedIds.push(id);
     cursor = nextIndex;
     processed += results.size;
     const final = cursor >= targetFeeds.length;
@@ -1003,6 +1056,9 @@ async function refreshFeedsJob(targetFeedId = null, isBackground = false, option
     skipped: targetFeeds.length - processed,
     cooling,
     notifyEnabled: Boolean(initialState.settings.notifyNew),
+    // Consumed by `refreshFeeds()` to decide whether a concurrent single-feed refresh can ride
+    // along with this run or has to start its own.
+    fetchedIds,
   };
 }
 
@@ -1046,11 +1102,22 @@ function refreshFeeds(targetFeedId = null, isBackground = false, options = {}) {
   if (targetFeedId && !force) {
     const running = activeFeedRefreshes.get(targetFeedId);
     if (running) return running;
-    // A whole-list run already covers this feed, so starting a second job would download the
+    // A whole-list run may already cover this feed, so starting a second job would download the
     // same URL twice and have the two merges race for the same rows (the loser reports
-    // `newCount: 0` and rewrites the entire store for one feed). Ride along instead — the
-    // caller still gets an answer once that run finishes.
-    if (activeFullRefresh) return activeFullRefresh;
+    // `newCount: 0` and rewrites the store for one feed). Ride along — but only when that run
+    // really fetched this feed: a *scheduled* run skips feeds that are backing off after
+    // repeated failures, and any run can be cut short by the time budget before it reaches the
+    // end of the queue. Joining unconditionally answered the user's ↻ with
+    // `{ ok: true, newCount: 0 }` and zero fetches, so the button looked dead and clicking it
+    // again never helped — the per-feed path is exactly the one exempt from both limits.
+    if (activeFullRefresh) {
+      return activeFullRefresh.then((result) => {
+        const covered = Array.isArray(result?.fetchedIds)
+          && result.fetchedIds.includes(targetFeedId);
+        if (covered) return result;
+        return runRefreshFeeds(targetFeedId, isBackground, { force });
+      });
+    }
   } else if (!targetFeedId && activeFullRefresh) {
     if (!isBackground) return activeFullRefresh;
     // A scheduled run that lands on an in-flight manual run still owes its notification;
@@ -1332,9 +1399,9 @@ function deleteFeed(feedId) {
     // first and forgot the tombstones second, so an eviction in between left a feed that was
     // gone while its tombstones stayed — re-subscribing then showed an almost empty feed and
     // nothing ever cleared them (the second delete+re-add was the only way out).
-    if (nextFeeds.length < state.feeds.length) {
-      await forgetFeedGraves(feedId);
-    }
+    // Unconditional: the early return above already answered "not found", so reaching this line
+    // means the row was really there and its tombstones have to go with it.
+    await forgetFeedGraves(feedId);
     if (nextRules.length !== state.filterRules.length) {
       await saveFilterRules(nextRules);
     }
@@ -1342,7 +1409,7 @@ function deleteFeed(feedId) {
       await saveSettings({ builtinRuleEdits: nextBuiltinEdits });
     }
     await saveFeedsAndArticles(nextFeeds, nextArticles, null, true, nextRules);
-    return { deleted: nextFeeds.length < state.feeds.length };
+    return { deleted: true };
   });
 }
 
@@ -1445,14 +1512,18 @@ async function initBackground() {
     ]);
     await configureAlarm(settings.refreshInterval);
     await applyClickAction(settings.clickAction);
-    // Body sweep and badge run in the *storage* queue against a fresh read.
+    // Body sweep and badge run against a fresh read taken *inside* the storage write queue.
     //
-    // `trimBodyStorage` writes the article array itself, so it has to hold the same lock every
-    // other writer holds — running it from the mutation queue alone let a queued
-    // `saveFeedsAndArticles` interleave and have its rows (or a just-written `bodyKey`)
-    // clobbered by this pass's older snapshot. `maintainStorage()` re-reads the list *inside*
-    // the queued job and hands both the rows and the rules back, so the badge needs no further
-    // read either.
+    // `trimBodyStorage` rewrites the article array, so it must not run against a snapshot
+    // taken outside the queue: a queued `saveFeedsAndArticles` could interleave and have its
+    // rows (or a just-written `bodyKey`) clobbered by this pass's older list. `maintainStorage()`
+    // re-reads inside its own queued job and hands both the rows and the rules back, so the
+    // badge needs no further read either.
+    //
+    // Note this is the *write* queue, not the mutation queue: the two are separate, and a
+    // mutation job holds its lock across an `await` (tombstone writes). That window is narrow and
+    // only matters on an over-budget store, but it is a real interleaving — the comment here used
+    // to claim the stronger guarantee.
     const maintained = await maintainStorage();
     await enqueueStateMutation(async () => {
       // `settings` is handed over explicitly: the repair above may have validated the stored

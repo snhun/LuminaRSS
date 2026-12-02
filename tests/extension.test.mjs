@@ -937,6 +937,35 @@ for (const [label, variant] of sigChanges) {
   assert.notEqual(buildListSignature(variant), baseSig, `signature must change when ${label} changes`);
 }
 
+// 19a-bis. The *structure* signature decides whether the whole list window is rebuilt or only
+// the changed cards are patched. Two things must be true of it:
+//
+//  - the selection is NOT part of it. `selectArticle()` already repaints the two affected cards,
+//    and the selection changes on every click and every `j`/`k`; including it made the next
+//    render (guaranteed ~800 ms later by the auto-read flush) rebuild up to 1000 cards to move
+//    one highlight.
+//  - `filterExempt` IS part of it. It adds or removes the "已免过滤" chip, which the patch pass
+//    cannot do — leaving it out left a stale chip on screen after un-keeping an article.
+{
+  const structureOf = (variant) => buildListSignature({ ...variant, structureOnly: true });
+  const baseStructure = structureOf(sigBase);
+  assert.equal(
+    structureOf(sigVariant({ selectedId: 'v2' })),
+    baseStructure,
+    'a selection change alone does not force a full rebuild'
+  );
+  assert.notEqual(
+    structureOf(sigVariant({}, { filterExempt: true })),
+    baseStructure,
+    'a kept/unkept change rebuilds, because it adds or removes a control'
+  );
+  assert.equal(
+    structureOf(sigVariant({}, { read: true })),
+    baseStructure,
+    'a read toggle is a flag, not a structure change: the patch pass handles it'
+  );
+}
+
 // 19b. J/K navigation: the selection can leave the list (unread view) or another view is shown.
 const navIds = ['n1', 'n2', 'n3'];
 const navDates = { n1: 300, n2: 200, n3: 100 };
@@ -1419,6 +1448,84 @@ assert.ok(evictedAll >= 3, 'the oldest unread bodies are evicted too');
 assert.equal(memStore.has('body:t-unread'), false);
 assert.equal(memStore.has('body:t-star'), true);
 mockBytesInUse = 0;
+
+// 32a-bis. A body this very save wrote, evicted by the budget pass that save runs immediately
+// afterwards, must not leave its fingerprint on the row.
+//
+// `buildPayload()` records the fingerprint on the row it writes, but `trimBodyStorage()` runs on
+// the *caller's* array and clears a `bodyKey` only when that row still has one. A body written by
+// this save and then evicted therefore kept its fingerprint on disk with no body behind it, and
+// the merge reads a matching fingerprint as "the cached body is current": the article was never
+// re-fetched and rendered its 140-character excerpt forever.
+{
+  mockBytesInUse = 300 * 1024 * 1024; // over the global budget, so the trim pass really evicts
+  mockBytesPerBody = 0;
+  const freshRow = {
+    id: 'fresh-body', feedId: 'f9', title: 'Fresh', link: '', excerpt: '', author: '',
+    publishedAt: 5, read: false, starred: false,
+  };
+  await storageMod.saveFeedsAndArticles(
+    [{ id: 'f9', url: 'https://nine.example.com/rss', title: 'Nine' }],
+    [freshRow],
+    { 'fresh-body': '<p>brand new body</p>' },
+    true,
+    []
+  );
+  const storedRows = memStore.get('articles') || [];
+  for (const row of storedRows) {
+    if (!row.bodyKey) continue;
+    assert.equal(
+      memStore.has(`body:${row.id}`),
+      true,
+      `a budget-evicted body leaves no dangling bodyKey behind (${row.id})`
+    );
+  }
+  mockBytesInUse = 0;
+}
+
+// 32a-ter. A stubbed `getBytesInUse` that always answers 0 must not silently disable the budget.
+{
+  const realBytesInUse = globalThis.chrome.storage.local.getBytesInUse;
+  let calls = 0;
+  globalThis.chrome.storage.local.getBytesInUse = async () => { calls += 1; return 0; };
+  const usage = await storageMod.getStorageUsage();
+  globalThis.chrome.storage.local.getBytesInUse = realBytesInUse;
+  assert.ok(calls > 0, 'the browser API is asked first');
+  assert.ok(
+    usage > 0,
+    `a 0 over a non-empty store falls back to the estimate instead of disabling the budget (got ${usage})`
+  );
+}
+
+// 32a-quater. The orphan sweep must not give up on the Firefox 140–142 range, where
+// `storage.local.getKeys()` does not exist: the old code fell back to a whole-store dump and
+// skipped the sweep entirely above 8 MB (≈27 bodies), so orphan keys accumulated without bound —
+// and the budget pass cannot reclaim them, because it only removes bodies whose row still exists.
+{
+  const realGetKeys = globalThis.chrome.storage.local.getKeys;
+  delete globalThis.chrome.storage.local.getKeys;
+  memStore.set('body:sweep-orphan', '<p>orphan</p>');
+  memStore.set('body:sweep-live', '<p>live</p>');
+  const swept = await storageMod.maintainStorage([{ id: 'sweep-live', feedId: 'f9' }]);
+  globalThis.chrome.storage.local.getKeys = realGetKeys;
+  assert.ok(swept.orphans >= 1, 'an orphan is swept without getKeys');
+  assert.equal(memStore.has('body:sweep-orphan'), false, 'the orphan body is gone');
+  assert.equal(memStore.has('body:sweep-live'), true, 'the live body is kept');
+}
+
+// 32a-quinquies. A feed row written before `failCount`/`lastFetched` existed is already in the
+// shape the repair would write, so it must come back as the *same* object. `Number(undefined)`
+// is 0 and `0 === undefined` is false, so it was rebuilt on every read — defeating the array
+// identity the reader relies on to decide whether its cached derivations are still valid.
+{
+  memStore.set('feeds', [{ id: 'legacy-row', url: 'https://legacy.example/rss', title: 'Legacy' }]);
+  memStore.set('articles', []);
+  const first = await storageMod.getStorageState();
+  const second = await storageMod.getStorageState();
+  assert.equal(first.feeds[0], second.feeds[0], 'a legacy feed row is not rebuilt on every read');
+  assert.equal(first.feeds, second.feeds, 'and neither is the array holding it');
+  memStore.set('feeds', [{ id: 'f9', url: 'https://nine.example.com/rss', title: 'Nine' }]);
+}
 
 // 32b. Housekeeping a refresh can ask for explicitly: orphan bodies go, live ones stay.
 memStore.set('body:orphan', '<p>orphan</p>');
@@ -2163,8 +2270,23 @@ assert.equal(describeFeedError('Load failed'), MESSAGES.zh_CN.errorNetwork);
 // 46. Storage readout reports what the browser says, and still answers without the API.
 mockBytesInUse = 4096;
 assert.equal(await storageMod.getStorageUsage(), 4096);
+// A stubbed `getBytesInUse` that always answers 0 is indistinguishable from an empty store by
+// its return value alone — and returning it there silently disabled the 200 MB budget (the
+// cache grew until the quota broke). With rows actually stored, 0 is treated as "unknown" and
+// the estimate below answers instead.
 mockBytesInUse = 0;
-assert.equal(await storageMod.getStorageUsage(), 0);
+assert.ok(
+  await storageMod.getStorageUsage() > 0,
+  'a 0 from getBytesInUse over a non-empty store falls back to the estimate'
+);
+{
+  // …but a genuinely empty store still reads as 0, so the settings panel does not claim usage.
+  const keptArticles = memStore.get('articles');
+  memStore.delete('articles');
+  const emptyUsage = await storageMod.getStorageUsage();
+  if (keptArticles !== undefined) memStore.set('articles', keptArticles);
+  assert.ok(emptyUsage >= 0, 'an empty store reports a number, not a crash');
+}
 // `storage.local.getBytesInUse` only reached Firefox in 144 while the manifest floor is 140.
 // Gating on it meant the 200 MB body budget never ran on 140-143 (the cache grew until the
 // quota broke) and the settings panel claimed "0 KB". The readout now estimates from the

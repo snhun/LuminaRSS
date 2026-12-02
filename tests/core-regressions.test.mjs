@@ -10,10 +10,12 @@ import assert from 'node:assert/strict';
 
 import {
   parseFeed,
+  discoverFeedsFromHtml,
   decodeXmlEntities,
   stripXmlComments,
   MAX_ITEMS_PER_FEED,
 } from '../src/lib/parser.js';
+import { parseOpml } from '../src/lib/opml.js';
 import { sanitizeHtml, makeExcerpt } from '../src/lib/sanitizer.js';
 import { decodeResponseBytes } from '../src/lib/http.js';
 import { feedDedupeKey, normalizeFeedInputUrl } from '../src/lib/url.js';
@@ -557,6 +559,104 @@ assert.equal(
   const before = parseFeed(jsonFeed('https://site.test'), 'https://site.test/f', 50);
   const after = parseFeed(jsonFeed('https://www.site.test'), 'https://site.test/f', 50);
   assert.equal(before.items[0].id, after.items[0].id, 'a moved home_page_url does not re-key JSON Feed items');
+}
+
+/* ------------------------------------- sanitizer: a quoted value cannot be re-read as markup */
+
+// The URL rewrite pass used to run on *unmasked* text. A `href=` sitting inside another
+// attribute's value was matched and replaced, which spliced two quotes into a quote-delimited
+// value: the first closed the attribute early and everything after it became real attributes —
+// including an `onerror` that the name-level strips had never seen, because at that point the
+// whole value was one mask.
+{
+  const out = sanitizeHtml(
+    '<img src="x" title="a href=\'javascript:1\' onerror=alert(1) href=\'javascript:2\'">',
+    BASE
+  );
+  assert.ok(
+    !/\son\w+\s*=\s*[^"\s>]/i.test(out.replace(/title="[^"]*"/, '')),
+    `a quoted value cannot introduce a live handler attribute: ${out}`
+  );
+  assert.ok(out.includes('onerror=alert(1)'), 'the value text itself is preserved verbatim');
+}
+
+// The lazy-image promotion had the same flaw plus a wrong-target bug: it matched a `src=` inside
+// another attribute (the bare branch ate that value's closing quote) and left the real spacer in
+// place, so the image also stopped being promoted.
+{
+  const out = sanitizeHtml(
+    '<img title="x src=b onerror=alert(1) z" src="#" data-src="https://ok.test/i.png">',
+    BASE
+  );
+  assert.ok(!/\son\w+=/i.test(out.replace(/title="[^"]*"/, '')), `no handler escapes the title: ${out}`);
+  assert.ok(out.includes('src="https://ok.test/i.png"'), 'the lazy source is still promoted');
+  assert.ok(!/src="#"\s+data-src/.test(out), 'the spacer is replaced, not left behind');
+}
+
+// The masking placeholder is `\u0000<n>\u0000`. Feed text is scanned verbatim, so a body that
+// contained that shape had its own bytes restored as if they were one of our placeholders: the
+// restore step manufactured the quote that let a handler through.
+{
+  const out = sanitizeHtml('<p a="1" b=\u00000\u0000onload=alert(1)>x</p>', BASE);
+  assert.ok(!/["'\s]onload\s*=/i.test(out), `a NUL placeholder collision cannot form a handler: ${out}`);
+}
+
+/* ------------------------------------------------ parser: linear discovery and block scans */
+
+// `/<head\b[^>]*>([\s\S]*?)<\/head>/i` rescans to the end of the document at every `<head` when
+// the closing tag is missing, so an unclosed-head page was quadratic (234 KB took 2.6 s) — in the
+// worker, on the body of a page that failed to parse as a feed.
+{
+  const page = '<head>'.repeat(6000) + '<link rel="alternate" type="application/rss+xml" href="/f">';
+  const started = process.hrtime.bigint();
+  discoverFeedsFromHtml(page, 'https://slow.test/');
+  const ms = Number(process.hrtime.bigint() - started) / 1e6;
+  assert.ok(ms < 250, `an unclosed-<head> page is scanned linearly (took ${ms.toFixed(0)} ms)`);
+}
+
+// A self-closing `<item/>` is an empty block, not the opening of the next one: the scanner looked
+// for `</item>` and found the *next* item's closing tag, so the first item vanished and the
+// second was duplicated as its content.
+{
+  const xml = '<rss version="2.0"><channel><title>T</title><link>https://s.test/</link>'
+    + '<item/><item><title>A</title><link>/p/1</link></item></channel></rss>';
+  const parsed = parseFeed(xml, 'https://s.test/rss');
+  assert.equal(parsed.items.length, 2, 'a self-closing item is an item of its own');
+  assert.equal(parsed.items[1].title, 'A', 'the following item is not swallowed');
+}
+
+// An unquoted attribute value includes `=`, exactly as a browser reads it. Excluding it truncated
+// every unquoted query string, so an OPML entry was imported as a subscription to the wrong URL.
+{
+  const opml = '<opml version="2.0"><body>'
+    + '<outline type=rss text=Tech xmlUrl=https://a.test/rss?x=1&y=2 />'
+    + '</body></opml>';
+  const entries = parseOpml(opml);
+  assert.equal(entries[0].url, 'https://a.test/rss?x=1&y=2', 'an unquoted query string survives');
+}
+
+// `stripNamespacePrefix` ran on the raw document, so a post *about* markup was edited: CDATA
+// reading `A post about <atom:entry> tags` came back as `A post about <entry> tags`.
+{
+  const atom = '<feed xmlns="http://www.w3.org/2005/Atom"><title>A</title>'
+    + '<link href="https://a.test/"/>'
+    + '<entry><title>E</title><id>1</id><updated>2026-11-02T10:00:00Z</updated>'
+    + '<content type="html"><![CDATA[A post about <atom:entry> tags]]></content></entry></feed>';
+  const parsed = parseFeed(atom, 'https://a.test/');
+  assert.ok(
+    parsed.items[0].content.includes('<atom:entry>'),
+    `the author's CDATA text is not rewritten: ${parsed.items[0].content}`
+  );
+}
+
+// `maskCdata` uses `\u0000<n>\u0000` placeholders, so a field containing that shape was restored
+// as *another field's* CDATA — one field's content leaked into another's.
+{
+  const xml = '<rss version="2.0"><channel><title><![CDATA[Evil Title]]></title>'
+    + '<link>https://s.test/</link>'
+    + '<item><title>&#0;0&#0;</title><link>/p/1</link></item></channel></rss>';
+  const parsed = parseFeed(xml, 'https://s.test/rss');
+  assert.notEqual(parsed.items[0].title, 'Evil Title', 'one field\'s CDATA cannot leak into another');
 }
 
 console.log('CORE REGRESSIONS PASSED: quoted values are data (10 corruption cases + 2 handler cases + sloppy spacing), '

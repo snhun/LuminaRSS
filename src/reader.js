@@ -305,7 +305,8 @@ const inflightReadIds = new Set();
  *
  * `flushPendingReads` re-queues a failed batch wholesale. Pressing `m` to undo an auto-mark used
  * to be silently overridden by that retry a few seconds later, with the overlay making the UI
- * agree with it. An id leaves the set once its own write settles, or is rolled back.
+ * agree with it. The guard only has to outlive that retry, so an id leaves the set as soon as its
+ * own write settles — succeeded or rolled back — and the set cannot grow for the session.
  */
 const explicitlyUnreadIds = new Set();
 /**
@@ -1224,7 +1225,13 @@ function renderArticleList() {
   const { items: filtered, hiddenCount } = getFilteredArticlesWithStats();
   const sectionSize = sectionTotal(ui, currentCounts(), articleById.get(ui.stickyArticleId));
   const listCount = describeListCount(filtered.length, sectionSize);
-  els.listCount.textContent = listCount.text;
+  // Only assign when the value differs.
+  //
+  // `#listCount` is a `role="status" aria-live="polite"` region, and every `textContent` write
+  // is a childList mutation even when the string is identical. This runs on every render — every
+  // storage echo, every flag write, every `j`/`k` — so an unchanged count was re-announcing
+  // itself (or at least re-mutating the region) dozens of times a minute.
+  if (els.listCount.textContent !== listCount.text) els.listCount.textContent = listCount.text;
   els.listCount.title = listCount.hint;
   if (listCount.hint) els.listCount.setAttribute('aria-label', listCount.hint);
   else els.listCount.removeAttribute('aria-label');
@@ -1249,7 +1256,16 @@ function renderArticleList() {
     total: filtered.length,
     sectionSize,
     hiddenCount,
-    selectedId: ui.selectedArticleId,
+    // The selection is deliberately *not* part of the structure signature.
+    //
+    // `selectArticle()` already repaints the two affected cards itself ("O(1) incremental DOM
+    // update"), and the selection changes on every single click and every `j`/`k`. Including it
+    // here meant the next `renderArticleList()` — guaranteed ~800 ms later by the auto-read flush
+    // and its `articleFlags` echo — saw a different structure signature and rebuilt the whole
+    // window: up to 1 000 cards and ~10 000 nodes to move one highlight, on the most common
+    // interaction in the app. The full signature below still carries it, so the cheap patch path
+    // runs (and paints `selected` / `aria-current`) when only the selection moved.
+    selectedId: '',
     feedTitleOf: (feedId) => feedById.get(feedId)?.title || '',
     rulesKey: String(rulesGeneration),
     structureOnly: true,
@@ -1387,27 +1403,55 @@ function renderArticleList() {
  * the same place; the differences can only be the flags a card paints.
  */
 function patchRenderedCardFlags(visible) {
-  for (const art of visible) {
-    const card = els.articleList.querySelector(`[data-article-id="${CSS.escape(art.id)}"]`);
-    if (!card) continue;
-    card.classList.toggle('is-read', Boolean(art.read));
-    const dot = card.querySelector('.unread-dot');
-    if (art.read && dot) dot.remove();
-    else if (!art.read && !dot) {
-      const meta = card.querySelector('.card-meta');
-      if (meta) {
-        const next = document.createElement('span');
-        next.className = 'unread-dot';
-        meta.prepend(next);
+  // One pass over the rendered cards, in painted order.
+  //
+  // This used to run a `querySelector` per article (and another inside `refreshCardLabel`, and
+  // one for the star button) — about four full subtree scans per card, so a 1 000-card window
+  // paid ~4 000 scans for a single flag change. The structure signature has already proved the
+  // card set and its order are unchanged, so the nodes can be read once and zipped with
+  // `visible` positionally.
+  const cards = els.articleList.querySelectorAll('.article-card[data-article-id]');
+  const count = Math.min(cards.length, visible.length);
+  for (let i = 0; i < count; i += 1) {
+    const card = cards[i];
+    const art = visible[i];
+    // A defensive check only: a mismatch means the assumption above was wrong, and patching the
+    // wrong card would paint one article's state onto another's row.
+    if (card.dataset.articleId !== art.id) continue;
+
+    const wasRead = card.classList.contains('is-read');
+    const isRead = Boolean(art.read);
+    if (wasRead !== isRead) {
+      card.classList.toggle('is-read', isRead);
+      const dot = card.querySelector('.unread-dot');
+      if (isRead && dot) dot.remove();
+      else if (!isRead && !dot) {
+        const meta = card.querySelector('.card-meta');
+        if (meta) {
+          const next = document.createElement('span');
+          next.className = 'unread-dot';
+          meta.prepend(next);
+        }
       }
     }
+
     const starBtn = card.querySelector('[data-card-action="star"]');
-    if (starBtn) {
-      starBtn.classList.toggle('starred', Boolean(art.starred));
-      setLabel(starBtn, art.starred ? t('unstar') : t('star'));
+    const isStarred = Boolean(art.starred);
+    const starMoved = Boolean(starBtn) && starBtn.classList.contains('starred') !== isStarred;
+    if (starBtn && starMoved) {
+      starBtn.classList.toggle('starred', isStarred);
+      setLabel(starBtn, isStarred ? t('unstar') : t('star'));
     }
-    card.classList.toggle('selected', art.id === ui.selectedArticleId);
-    refreshCardLabel(art.id);
+
+    const selected = art.id === ui.selectedArticleId;
+    // `markCardSelected()` also writes `aria-current`; toggling only the class left a stale
+    // `aria-current="true"` on the previously selected card, so a screen reader announced two.
+    if (card.classList.contains('selected') !== selected) markCardSelected(card, selected);
+
+    // Only rebuild the accessible name when something it *says* actually moved. It names the
+    // read state, the star state and the kept state, so all three have to be considered — a
+    // star toggle that skipped this left a card announcing the opposite of what it showed.
+    if (wasRead !== isRead || starMoved) card.setAttribute('aria-label', articleCardLabel(art));
   }
 }
 
@@ -1472,10 +1516,15 @@ async function renderReaderPane(forceBodyRefresh = false) {
     els.readerFeedName.removeAttribute('title');
     els.readerFeedName.removeAttribute('aria-label');
   }
-  els.readerAuthor.textContent = art.author || '';
-  els.readerAuthor.hidden = !art.author;
-  els.readerDate.textContent = formatFullDateTime(art.publishedAt);
-  els.readerTitle.textContent = art.title;
+  // `#articleReader` is an `aria-live="polite"` region, and `renderReaderPane` runs on every
+  // storage echo (a star toggle in another tab is enough). Assigning identical text re-inserts
+  // the child node and so mutates the live region for no reason; only a real change is written.
+  const author = art.author || '';
+  if (els.readerAuthor.textContent !== author) els.readerAuthor.textContent = author;
+  els.readerAuthor.hidden = !author;
+  const date = formatFullDateTime(art.publishedAt);
+  if (els.readerDate.textContent !== date) els.readerDate.textContent = date;
+  if (els.readerTitle.textContent !== art.title) els.readerTitle.textContent = art.title;
   syncDocumentTitle();
 
   if (forceBodyRefresh || ui.renderedArticleId !== art.id) {
@@ -1714,7 +1763,14 @@ async function toggleArticleRead(articleId) {
   updateSidebarCounts();
   renderReaderPane(false).catch(() => {});
   if (await persistArticleFlags(articleId, { read: next })) {
-    if (next) explicitlyUnreadIds.delete(articleId);
+    // Release the id whichever way the toggle went.
+    //
+    // This only exists so a *failed auto-read batch* cannot resurrect a mark the user just undid
+    // (`flushPendingReads` skips these ids when it re-queues). Keeping it after a successful
+    // "mark unread" left it set for the rest of the session, so if that article was later opened
+    // again and its auto-read batch hit a restarting worker, the retry silently dropped it: the
+    // UI showed it read while the store still said unread.
+    explicitlyUnreadIds.delete(articleId);
     return;
   }
   // Rolled back, so the explicit decision no longer stands either.
@@ -2890,9 +2946,14 @@ on(els.filterCancelEditBtn, 'click', () => cancelRuleEdit(true));
 on(els.filterResetBtn, 'click', async () => {
   const editing = ui.editingRule;
   if (!editing || !editing.builtin) return;
-  const nextEdits = { ...state.settings.builtinRuleEdits };
-  delete nextEdits[editing.id];
-  const res = await sendMessage({ type: 'UPDATE_SETTINGS', settings: { builtinRuleEdits: nextEdits } });
+  // `builtinRuleEdits` is replaced wholesale by the store (unlike `builtinRuleState`), so two
+  // overlapping writes would each carry the other's stale map. The guard makes the second one a
+  // no-op instead of a silent overwrite.
+  const res = await withRuleWrite(async () => {
+    const nextEdits = { ...state.settings.builtinRuleEdits };
+    delete nextEdits[editing.id];
+    return sendMessage({ type: 'UPDATE_SETTINGS', settings: { builtinRuleEdits: nextEdits } });
+  });
   if (!res?.ok) {
     showToast(t('genericError'));
     return;
@@ -2927,8 +2988,17 @@ on(els.filterBuiltinList, 'change', async (e) => {
   const row = checkbox.closest('.filter-rule-item[data-rule-id]');
   if (!row) return;
   const ruleId = row.dataset.ruleId;
-  const nextState = { ...state.settings.builtinRuleState, [ruleId]: checkbox.checked };
-  const res = await sendMessage({ type: 'UPDATE_SETTINGS', settings: { builtinRuleState: nextState } });
+  // Only the key that changed.
+  //
+  // This used to post the whole `builtinRuleState` map, built from `state.settings` as it was
+  // when the click was handled. Two toggles a moment apart therefore both carried the pre-click
+  // snapshot, `saveSettings()`'s deep merge let the second one win wholesale, and the first
+  // rule's switch silently reverted (its checkbox flipped back on the next render). Sending one
+  // key makes concurrent writes to different rules order-independent.
+  const res = await sendMessage({
+    type: 'UPDATE_SETTINGS',
+    settings: { builtinRuleState: { [ruleId]: checkbox.checked } },
+  });
   if (!res?.ok) {
     checkbox.checked = !checkbox.checked;
     showToast(t('genericError'));

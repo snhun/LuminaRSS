@@ -435,4 +435,45 @@ assert.equal(unknownIcon.getAttribute('data-icon-unknown'), 'nope', 'and is tagg
   );
 }
 
+/* ------------------------------------- the ReDoS guard also covers bounded outer repeats */
+
+// The guard only inspected a group whose *own* quantifier was unbounded, and it documented
+// "a bounded outer quantifier only repeats a fixed number of times and is safe". That is false
+// from 4 on: `(a+){10}` gives the backtracker C(n-1, 9) ways to split a run of n. Measured on a
+// 30-character title: `/(a+){10}b/` 868 ms, `/(a{1,3})+b/` 926 ms, both growing exponentially —
+// and titles are capped at 512 characters.
+{
+  const downgraded = (pattern) => {
+    const compiled = compileFilterRules([
+      { id: 'r1', pattern, field: 'title', action: 'hide', feedId: '' },
+    ]);
+    return compiled.all[0]?.matcher?.type !== 'regex';
+  };
+  assert.ok(downgraded('/(a+){10}b/'), 'a bounded outer repeat of a quantified group is not compiled');
+  assert.ok(downgraded('/(a+){5}b/'), 'five repetitions are enough to blow up');
+  assert.ok(downgraded('/(a{1,3})+b/'), 'a bounded inner repeat under an unbounded group is not compiled');
+  assert.ok(downgraded('/(?:a{2,3})+b/'), 'and the same through a non-capturing group');
+  // …without over-reaching: a small repeat, a plain group and a literal all stay regexes.
+  assert.ok(!downgraded('/(a+){2}/'), 'two repetitions are cheap and stay a regex');
+  assert.ok(!downgraded('/(ab){2}/'), 'a group with no quantifier inside stays a regex');
+  assert.ok(!downgraded('/abc/i'), 'a plain pattern stays a regex');
+  // The shipped pack must still compile to regexes; a downgrade here would silently disable it.
+  const pack = compileFilterRules([], {});
+  assert.equal(pack.problems.length, 0, 'no built-in rule is reported as unsafe');
+}
+
+// `\B` is a zero-width assertion between word characters, so it constrains nothing — unlike
+// `\b`, which genuinely requires a boundary. Counting its `B` as a required character let
+// `/\w+\B\w+\B\w+\Bz/` look like a safe flat pattern: 3.8 s on a 512-character title.
+{
+  const compiled = compileFilterRules([
+    { id: 'r1', pattern: '/\\w+\\B\\w+\\B\\w+\\Bz/', field: 'title', action: 'hide', feedId: '' },
+  ]);
+  assert.notEqual(compiled.all[0]?.matcher?.type, 'regex', 'a \\B-separated quantifier run is not compiled');
+  const wordBoundary = compileFilterRules([
+    { id: 'r1', pattern: '/\\bsponsored\\s+post\\b/', field: 'title', action: 'hide', feedId: '' },
+  ]);
+  assert.equal(wordBoundary.all[0]?.matcher?.type, 'regex', 'a real \\b-separated pattern still compiles');
+}
+
 console.log('FILTER REGRESSIONS PASSED: ReDoS guard on ungrouped quantifier runs (timed) + zero-width-group disguises + bounded-group and shipped-pack safety, unsafe/syntax/flags descriptors and flag honouring (v/y refused, g/d dropped, no forced i), already-read hit counting, compile-key/compiler agreement (feedId 0 vs "0", pattern 0), untruncated regex haystack, unchanged hide/highlight/ingestion behaviour, formatFileSize boundaries, refreshSummary/importResultMessage interpolation, one-pass t(), OPML htmlUrl gate + control-character round trip, and icon re-hydration + unknown-name fallback verified.');

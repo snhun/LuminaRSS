@@ -657,10 +657,41 @@ function attributeReader(name) {
   return re;
 }
 
-/** Read one attribute value out of the raw attribute string (quoted or bare). */
+/**
+ * Read one attribute value out of the raw attribute string (quoted or bare).
+ *
+ * The scan runs with quoted values masked, so a `src=` appearing *inside* another attribute's
+ * value (`title="x src=b"`) can never be mistaken for the attribute itself — the masked form is
+ * a placeholder, and the placeholder is only ever compared, never parsed.
+ *
+ * @returns {string} the attribute's value as the feed wrote it, or '' when absent
+ */
 function readAttribute(attrs, name) {
-  const match = attributeReader(name).exec(attrs);
-  return match ? (match[1] ?? match[2] ?? match[3] ?? '') : '';
+  let found = '';
+  maskQuotedValues(attrs, (masked, held) => {
+    const match = attributeReader(name).exec(masked);
+    if (!match) return;
+    // Every quoted token was masked before the scan, so a quoted value reaches the reader as a
+    // `\u0000<index>\u0000` placeholder — through the bare branch (the mask keeps no quotes) or
+    // through a quoted branch if the source itself wrote one. Either way, a placeholder means
+    // "look up the original"; anything else is a genuinely bare value.
+    const token = match[1] ?? match[2] ?? match[3] ?? '';
+    found = MASKED_VALUE_RE.test(token)
+      ? stripQuotes(held[Number(token.slice(1, -1))] ?? '')
+      : token;
+  });
+  return found;
+}
+
+/** `"value"` / `'value'` -> `value`; anything else unchanged. */
+function stripQuotes(token) {
+  if (token.length >= 2) {
+    const first = token[0];
+    if ((first === '"' || first === "'") && token[token.length - 1] === first) {
+      return token.slice(1, -1);
+    }
+  }
+  return token;
 }
 
 // Lazy-loading themes park the real address in one of these and leave `src` empty or as a
@@ -691,36 +722,52 @@ function promoteLazyImageSource(attrs, baseUrl) {
     if (!isAllowedUrl(resolved, 'src')) continue;
     const replacement = `src="${escapeHtml(resolved)}"`;
     if (!current) return `${attrs} ${replacement}`;
-    // A function replacer, not a string: the resolved URL comes from feed text, and `$&`,
-    // `$'`, `` $` `` and `$$` in it are substitution patterns. A raw `"` then landed mid-tag
-    // and truncated `src`, turning the rest of the URL into junk attributes.
-    return attrs.replace(
+    // The rewrite runs on *masked* text, so the `src=` it finds is the tag's own and the URL it
+    // writes cannot be spliced into another attribute's value. Running it on the raw string made
+    // `title="x src=b onerror=…"` match first: the bare-value branch ate the closing quote, the
+    // real spacer `src` stayed in place, and the text that followed became live attributes.
+    return withQuotedValuesMasked(attrs, (masked) => masked.replace(
       /(?:^|[\s/])src[ \t\n\r\f]{0,16}=[ \t\n\r\f]{0,16}(?:"[^"]*"|'[^']*'|[^\s>]+)/i,
       () => ` ${replacement}`
-    );
+    ));
   }
   return attrs;
 }
 
 /**
- * Run `fn` over an attribute string with every quoted value replaced by an inert placeholder.
+ * Split an attribute string into "markup" and "quoted values".
  *
- * This is the fix for the whole class of "a value was read as markup" bugs: the name-level
- * passes (`on*`, `class`, `style`, `name = value`) only make sense between attributes, and a
- * quoted value is one opaque datum. Without the mask, `<a href="https://ex.com/online">` was
- * rewritten to `href="https://ex.com"` (the `/on…` looked like a handler) and
- * `title="part one"` became `title="part "`.
+ * This is the primitive behind the whole class of "a value was read as markup" fixes: the
+ * name-level passes (`on*`, `class`, `style`, `name = value`) only make sense *between*
+ * attributes, and a quoted value is one opaque datum. Without the mask,
+ * `<a href="https://ex.com/online">` was rewritten to `href="https://ex.com"` (the `/on…`
+ * looked like a handler) and `title="part one"` became `title="part "`.
+ *
+ * `fn` receives the masked text plus the held values, so a caller can read a value without
+ * handing raw value text back to a pattern — which is how a `href=` sitting inside
+ * `title="… href='javascript:1' …"` used to be rewritten, splicing quotes into a quoted value
+ * and turning the remainder into live attributes.
+ *
+ * @param {string} attrs
+ * @param {(masked: string, held: string[]) => string} fn
+ * @returns {string} `fn`'s result with the held values restored
  */
-function withQuotedValuesMasked(attrs, fn) {
+function maskQuotedValues(attrs, fn) {
   const held = [];
   const masked = attrs.replace(QUOTED_VALUE_RE, (value) => {
     held.push(value);
     return `\u0000${held.length - 1}\u0000`;
   });
-  const out = fn(masked);
+  // A reader callback returns nothing; it only inspects. Treat that as "text unchanged".
+  const out = fn(masked, held) ?? masked;
   // Nothing was masked: skip the restore pass entirely (the common case for a bare tag).
   if (held.length === 0) return out;
   return out.replace(MASKED_VALUE_RE, (whole, index) => held[Number(index)] ?? whole);
+}
+
+/** `maskQuotedValues()` for a pass that only rewrites markup and never reads a value. */
+function withQuotedValuesMasked(attrs, fn) {
+  return maskQuotedValues(attrs, (masked) => fn(masked));
 }
 
 /**
@@ -760,18 +807,26 @@ function sanitizeTagAttributes(tagName, rawAttrs, baseUrl) {
     .replace(UNSAFE_ATTR_RE, ' '));
 
   let isFragmentHref = false;
-  // This pass reads the values it rewrites, so it runs on the *unmasked* text; every pattern
-  // below that only strips attribute *names* runs masked. The quoted alternatives come first
-  // and the bare-value branch excludes both quote characters, so a quoted value can only ever
-  // be matched as a whole.
-  attrs = attrs.replace(
+  // This pass reads the values it rewrites, so it used to run on the *unmasked* text. That was
+  // the last way a quoted value could be read as markup: the pattern happily matched a `href=`
+  // sitting *inside* `title="… href='javascript:1' …"`, and replacing it spliced two quotes into
+  // a quote-delimited value. The first closed the attribute early, everything after it became
+  // real attributes — including an `onerror` the name-level passes had never seen, because at
+  // that point the whole value was one mask. It now runs masked too: the value is read back from
+  // the placeholder, and the replacement is written into masked text, where no attribute value
+  // can be reinterpreted.
+  attrs = maskQuotedValues(attrs, (masked, held) => masked.replace(
     // A bare value ends at whitespace, `>`, or `<` — `=` and `&` are ordinary characters in
     // it. Excluding `=` truncated every unquoted query string (`href=?q=1&x=2` became
     // `href="?q"` plus junk attributes). The scanner above already ends the run the same way.
-    /(^|[\s/])(href|src|xlink:href|poster|action)[ \t\n\r\f]{0,16}=[ \t\n\r\f]{0,16}(?:"([^"]*)"|'([^']*)'|([^\s"'<>`]+))/gi,
-    (_match, sep, attr, dVal, sVal, uVal) => {
+    /(^|[\s/])(href|src|xlink:href|poster|action)[ \t\n\r\f]{0,16}=[ \t\n\r\f]{0,16}(?:\u0000(\d+)\u0000|([^\s"'<>`]+))/gi,
+    (_match, sep, attr, placeholderIndex, uVal) => {
       const attrLower = attr.toLowerCase();
-      const rawVal = (dVal ?? sVal ?? uVal ?? '').trim();
+      // A quoted value arrives as its placeholder: the original text is what has to be checked,
+      // and the replacement below is written into masked text so it can never be re-read.
+      const rawVal = (placeholderIndex !== undefined
+        ? stripQuotes(held[Number(placeholderIndex)] ?? '')
+        : (uVal ?? '')).trim();
       const prefix = sep.includes('/') ? ' ' : sep;
       if (!isAllowedUrl(rawVal, attrLower)) {
         if (attrLower === 'href') isFragmentHref = true;
@@ -787,7 +842,7 @@ function sanitizeTagAttributes(tagName, rawAttrs, baseUrl) {
       }
       return `${prefix}${attrLower}="${escapeHtml(resolved)}"`;
     }
-  );
+  ));
 
   const lowerTag = tagName.toLowerCase();
   // `<img/onerror=…>` is parsed by browsers as a real attribute, so a `/` separator is
@@ -817,11 +872,23 @@ function sanitizeTagAttributes(tagName, rawAttrs, baseUrl) {
 
 export function sanitizeHtml(rawHtml, baseUrl = '') {
   if (!rawHtml) return '';
-  // Unwrap XML CDATA and strip comments *before* the tag walk, both linearly. Comments go
-  // first among the two because a comment can sit inside a tag name (`<scr<!-- -->ipt>`):
-  // browsers join the halves and run the result, so stripping comments afterwards re-assembled
-  // a live <script> out of a tag that had already been scanned past. A `>` inside a comment
-  // would also have ended the declaration run early.
-  const html = stripCommentsLinear(unwrapCdataLinear(String(rawHtml)));
+  // A literal NUL is replaced before anything else.
+  //
+  // Every masking pass in this module (and `maskCdata` in the parser) holds a quoted value
+  // aside behind a `\u0000<index>\u0000` placeholder. Feed text is scanned verbatim and NUL is
+  // not stripped anywhere, so a body that *contains* that shape had its own bytes restored as
+  // if they were one of our placeholders: `<p a="1" b=\u00000\u0000onload=alert(1)>` became
+  // `<p a="1" b="1"onload=alert(1)>`, i.e. the restore step manufactured the quote that let a
+  // handler through, past name-level strips that never saw it. The HTML tokenizer itself maps
+  // a NULL byte to U+FFFD, so this is faithful rather than merely defensive — and it removes the
+  // whole placeholder-collision class in one place.
+  //
+  // Unwrap XML CDATA and strip comments *before* the tag walk, both linearly. CDATA goes first:
+  // `<![CDATA[` and `]]>` are not markup in HTML, so unwrapping is what makes their contents
+  // ordinary text, and a comment sitting inside a tag name (`<scr<!-- -->ipt>`) then has to be
+  // stripped before the tag walk — browsers join the halves and run the result, so stripping
+  // comments afterwards re-assembled a live <script> out of a tag that had already been scanned
+  // past. A `>` inside a comment would also have ended the declaration run early.
+  const html = stripCommentsLinear(unwrapCdataLinear(String(rawHtml).replace(/\u0000/g, '\uFFFD')));
   return transformTags(html, baseUrl, false);
 }

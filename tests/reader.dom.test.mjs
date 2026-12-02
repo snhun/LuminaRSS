@@ -62,7 +62,19 @@ globalThis.chrome = {
     sendMessage: async (message) => {
       sent.push(message);
       if (message?.type === 'UPDATE_SETTINGS') {
-        const next = { ...store.get('settings'), ...(message.settings || {}) };
+        // Deep-merge the two nested fields the way `saveSettings()` does. A shallow spread here
+        // would replace the whole `builtinRuleState` map and hide the very race the concurrent
+        // toggle test exists to catch.
+        const patch = message.settings || {};
+        const next = {
+          ...store.get('settings'),
+          ...patch,
+          columnWidths: { ...(store.get('settings').columnWidths || {}), ...(patch.columnWidths || {}) },
+          builtinRuleState: {
+            ...(store.get('settings').builtinRuleState || {}),
+            ...(patch.builtinRuleState || {}),
+          },
+        };
         store.set('settings', next);
         return { ok: true, settings: next };
       }
@@ -422,6 +434,43 @@ assert.ok(
   'the row is active again'
 );
 assertNoToast('toggle a built-in rule');
+
+// Two toggles a moment apart must both survive. The handler used to post the whole
+// `builtinRuleState` map built from the settings as they were when the click was handled, so the
+// second message carried the first rule's *old* value; `saveSettings()` deep-merges the field, so
+// the second one won wholesale and the first switch silently reverted. Only the key that changed
+// is sent now, which makes the two writes order-independent.
+{
+  // An explicit map is what any profile that has ever toggled a rule holds. Without one, the
+  // "whole map" write and the "one key" write happen to agree, and the race is invisible.
+  store.get('settings').builtinRuleState = { builtinAd: true, builtinPromo: true };
+  for (const listener of storageListeners) listener({ settings: {} }, 'local');
+  await tick(200);
+  const otherRow = byId('filterBuiltinList').querySelector('[data-rule-id="builtinPromo"]');
+  const adRowNow = byId('filterBuiltinList').querySelector('[data-rule-id="builtinAd"]');
+  if (otherRow && adRowNow) {
+    const adBox = adRowNow.querySelector('input[data-builtin-action="toggle"]');
+    const otherBox = otherRow.querySelector('input[data-builtin-action="toggle"]');
+    adBox.checked = false;
+    adBox.dispatchEvent({ type: 'change' });
+    // Deliberately not awaited: both writes are in flight together, which is the failing case.
+    otherBox.checked = !otherBox.checked;
+    otherBox.dispatchEvent({ type: 'change' });
+    await tick(60);
+    const persisted = store.get('settings').builtinRuleState;
+    assert.equal(persisted.builtinAd, false, 'the first toggle is not undone by the second one');
+    assert.equal(
+      persisted.builtinPromo,
+      otherBox.checked,
+      'and the second toggle landed too'
+    );
+    // Restore the shipped default (every switch on): the "N/5 active" summary further down
+    // counts them, and this block is the only place that turns two of them off.
+    store.get('settings').builtinRuleState = { builtinAd: true, builtinPromo: true, builtinSpamTag: true };
+    for (const listener of storageListeners) listener({ settings: {} }, 'local');
+    await tick(200);
+  }
+}
 
 // The built-in pack has no master switch any more: its per-rule switches are the only control,
 // and the settings panel no longer carries a second, redundant on/off for the whole group.
