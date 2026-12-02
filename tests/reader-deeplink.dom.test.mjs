@@ -97,6 +97,8 @@ await tick(60);
 const byId = (id) => doc.getElementById(id);
 const cards = () => byId('articleList').querySelectorAll('.article-card');
 const selectedId = () => cards().filter((card) => card.classList.contains('selected')).map((c) => c.dataset.articleId);
+/** Is the article flagged read in the store (the bit table the background writes)? */
+const articleRead = (id) => Boolean((store.get('articleFlags') || {})[id] & 1);
 const activeView = () => byId('appShell').querySelectorAll('.nav-item.active').map((n) => n.dataset.view).join(',');
 
 // ---------------------------------------------------------------- the ?article= path
@@ -181,4 +183,74 @@ assert.equal(byId('currentViewTitle').textContent, before, 'and the current sect
   assert.equal(byId('currentViewTitle').textContent, before, 'and the user stays where they were');
 }
 
-console.log('DEEP LINK SMOKE PASSED: ?article= boot, SELECT_ARTICLE jumps (visible + rule-hidden), unknown ids, opening view on a reused tab.');
+// ---------------------------------------------------------------- the current section is kept
+// `jumpToArticle` used to force `ui.view = 'all'` for any non-hidden article. The popup's
+// "open this unread article" therefore threw a reader parked on Unread (the `openUnread`
+// default) back to All Articles on every click: the sidebar selection moved and the list
+// suddenly listed read articles the user had just filtered away. Only a target the current
+// section genuinely cannot show may switch the section.
+{
+  const jump = async (articleId) => {
+    const res = await deliver({ type: 'SELECT_ARTICLE', articleId });
+    await tick(40);
+    return res;
+  };
+  // Land on the unread section. `openUnread` was turned off by the block above, so turn it
+  // back on and *ask* for the view rather than assuming where the reader ended up: the earlier
+  // sections navigate it around, and `SHOW_OPENING_VIEW` is the supported way to place it.
+  store.set('settings', { ...store.get('settings'), openUnread: true });
+  for (const fn of storageListeners) fn({ settings: { newValue: store.get('settings') } }, 'local');
+  await tick(150);
+  await deliver({ type: 'SHOW_OPENING_VIEW' });
+  await tick(80);
+  assert.equal(activeView(), 'unread', 'premise: the reader is on the unread section');
+
+  // Reset the fixture deterministically. Earlier sections auto-marked `vis` and `other` read
+  // (`autoMarkRead: true`), and this block needs an article that is definitely unread — in the
+  // store *and* in the flags table, since that is what a reload reads.
+  store.set('articleFlags', { hid: 1 });
+  // Publish both keys so the reader takes the full-reload path: a flags-only change overlays
+  // the table onto rows whose `read` the earlier sections already mutated in memory, and that
+  // overlay is not the point of this test.
+  for (const fn of storageListeners) {
+    fn({ articles: { newValue: store.get('articles') }, articleFlags: { newValue: store.get('articleFlags') } }, 'local');
+  }
+  await tick(200);
+  await deliver({ type: 'SHOW_OPENING_VIEW' });
+  await tick(80);
+  assert.equal(activeView(), 'unread', 'premise: still on the unread section');
+  assert.ok(cards().length >= 2, `premise: the unread section lists the unread articles (got ${cards().length})`);
+
+  // An unread article is in this section, so jumping to it must not move the reader.
+  assert.deepEqual(await jump('vis'), { ok: true });
+  assert.equal(activeView(), 'unread', 'jumping to an unread article keeps the unread section');
+  assert.equal(byId('currentViewTitle').textContent, '未读文章', 'the header still says 未读文章');
+  assert.deepEqual(selectedId(), ['vis'], 'and the article is selected inside that section');
+
+  // A read article is *not* in the unread section, so the jump has to leave it. `hid` is also
+  // rule-hidden, and that takes precedence (the Filtered section is the only one that can show
+  // it and explain why), so this pins the rule-hidden branch rather than the unread fallback.
+  assert.equal(articleRead('hid'), true, 'premise: hid is read');
+  assert.deepEqual(await jump('hid'), { ok: true });
+  assert.equal(activeView(), 'hidden', 'a rule-hidden article always lands in the Filtered section');
+  assert.deepEqual(selectedId(), ['hid'], 'and the target is selected there');
+
+  // Back to unread, then jump to a *read, visible* article: nothing in the unread section can
+  // list it, so this is the case that must fall back to All Articles.
+  await deliver({ type: 'SHOW_OPENING_VIEW' });
+  await tick(80);
+  assert.equal(activeView(), 'unread', 'premise: back on the unread section');
+  store.set('articleFlags', { hid: 1, other: 1 });
+  for (const fn of storageListeners) {
+    fn({ articles: { newValue: store.get('articles') }, articleFlags: { newValue: store.get('articleFlags') } }, 'local');
+  }
+  await tick(200);
+  await deliver({ type: 'SHOW_OPENING_VIEW' });
+  await tick(80);
+  assert.equal(activeView(), 'unread', 'premise: still on the unread section');
+  assert.deepEqual(await jump('other'), { ok: true });
+  assert.equal(activeView(), 'all', 'a read article cannot be shown in the unread section, so it switches');
+  assert.deepEqual(selectedId(), ['other'], 'and the target is selected in the new section');
+}
+
+console.log('DEEP LINK SMOKE PASSED: ?article= boot, SELECT_ARTICLE jumps (visible + rule-hidden), the current section is kept when it can show the target, unknown ids, opening view on a reused tab.');

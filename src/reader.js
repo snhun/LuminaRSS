@@ -3471,10 +3471,23 @@ on(document, 'keydown', (e) => {
  */
 async function jumpToArticle(articleId) {
   if (!articleId || !articleById.has(articleId)) return false;
+  const target = articleById.get(articleId);
+  const hidden = isArticleHidden(target, compiledRules);
   // An article the rules hide has no card in the normal list, so the reader would open it with
   // nothing selected and no hint why. Its section is the one that shows it — and says which
   // rule hid it.
-  ui.view = isArticleHidden(articleById.get(articleId), compiledRules) ? 'hidden' : 'all';
+  if (hidden) {
+    ui.view = 'hidden';
+  } else if (ui.view !== 'hidden' && !viewShowsArticle(ui.view, target)) {
+    // Keep the section the user is already reading *when it contains the target*. The popup's
+    // "open this unread article" used to jump straight to All Articles, so a reader parked on
+    // Unread (the `openUnread` default) lost that section on every popup click — the sidebar
+    // selection moved and the list suddenly listed read articles the user had just filtered
+    // away. Only a target that the current section genuinely cannot show forces a switch.
+    ui.view = 'all';
+  }
+  // The remaining query state is reset either way: the article has to be findable, and a
+  // search/time-range/filter left over from earlier would hide it.
   ui.filter = 'all';
   ui.timeRange = 'all';
   ui.sortOrder = 'newest';
@@ -3523,6 +3536,26 @@ async function jumpToArticle(articleId) {
     : PAGE_SIZE;
   renderArticleList();
   await selectArticle(articleId);
+  return true;
+}
+
+/**
+ * Can `view` list this article at all?
+ *
+ * Mirrors the scope rules of `selectArticles` (`unread` hides read rows, `starred` hides
+ * unstarred ones, `feed:<id>` is one subscription, `hidden` is the rule-suppressed set).
+ * The filter/time-range/search dimensions are reset by the caller, so they are not considered
+ * here. Keeping this in one place means `jumpToArticle` cannot drift from what the list does.
+ */
+function viewShowsArticle(view, article) {
+  if (!article) return false;
+  if (view === 'hidden') return true;
+  if (view === 'unread') return !article.read;
+  if (view === 'starred') return Boolean(article.starred);
+  if (view === 'all') return true;
+  if (typeof view === 'string' && view.startsWith('feed:')) {
+    return article.feedId === view.slice(5);
+  }
   return true;
 }
 
