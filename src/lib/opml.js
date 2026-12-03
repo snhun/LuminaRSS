@@ -31,6 +31,20 @@ function escapeXml(str) {
     .replace(/\t/g, '&#9;');
 }
 
+/**
+ * The attribute that records whether a title is the user's own.
+ *
+ * OPML has no concept of "this name came from the feed", so a round trip through our own export
+ * used to turn every auto-titled subscription into a pinned custom one: `customTitle` became
+ * `true`, and the feed's later renames never reached the sidebar again. The flag is written on
+ * every exported outline (as `0` or `1`) so re-importing our own file is lossless. A file from
+ * another reader carries no such attribute, and there the title it declares is the only name we
+ * have — pinning it is the honest reading, and `parseOpml` keeps that behaviour.
+ */
+function customTitleAttr(feed) {
+  return ` luminaCustomTitle="${feed && feed.customTitle ? '1' : '0'}"`;
+}
+
 /** `http(s)`-only gate for a site address; anything else (javascript:, data:, relative) yields ''. */
 function httpSiteUrl(raw) {
   const trimmed = String(raw ?? '').trim();
@@ -100,9 +114,15 @@ export function parseOpml(xmlText, defaultFolder = '') {
       const normalizedKey = feedDedupeKey(xmlUrl);
       if (/^https?:\/\//i.test(xmlUrl) && !seen.has(normalizedKey)) {
         seen.add(normalizedKey);
+        // `undefined` when the file does not declare it (a foreign export); the importer then
+        // keeps its own rule for a title it can only take at face value.
+        const declaredCustom = Object.prototype.hasOwnProperty.call(attrs, 'luminacustomtitle')
+          ? attrs.luminacustomtitle === '1'
+          : undefined;
         results.push({
           url: xmlUrl,
           title: title || xmlUrl,
+          customTitle: declaredCustom,
           // `htmlUrl` becomes the base URL every relative link in the article body resolves
           // against, so it goes through the same http(s) gate as `xmlUrl`. An imported
           // `htmlUrl="javascript:alert(1)"` used to be stored as the feed's site and re-pointed
@@ -145,14 +165,14 @@ export function generateOpml(feeds, title = 'Lumina RSS Subscriptions') {
       lines.push(`    <outline text="${escapeXml(folder)}" title="${escapeXml(folder)}">`);
       for (const f of list) {
         lines.push(
-          `      <outline type="rss" text="${escapeXml(f.title)}" title="${escapeXml(f.title)}" xmlUrl="${escapeXml(f.url)}" htmlUrl="${escapeXml(f.siteUrl || '')}" />`
+          `      <outline type="rss" text="${escapeXml(f.title)}" title="${escapeXml(f.title)}" xmlUrl="${escapeXml(f.url)}" htmlUrl="${escapeXml(f.siteUrl || '')}"${customTitleAttr(f)} />`
         );
       }
       lines.push('    </outline>');
     } else {
       for (const f of list) {
         lines.push(
-          `    <outline type="rss" text="${escapeXml(f.title)}" title="${escapeXml(f.title)}" xmlUrl="${escapeXml(f.url)}" htmlUrl="${escapeXml(f.siteUrl || '')}" />`
+          `    <outline type="rss" text="${escapeXml(f.title)}" title="${escapeXml(f.title)}" xmlUrl="${escapeXml(f.url)}" htmlUrl="${escapeXml(f.siteUrl || '')}"${customTitleAttr(f)} />`
         );
       }
     }

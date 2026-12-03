@@ -5,6 +5,7 @@
  * Firefox MV3 Event Pages, browser UI pages, and Node.js tests.
  */
 import { fnv1a } from './hash.js';
+import { httpSiteUrl } from './url.js';
 
 const NAMED_ENTITIES = {
   amp: '&',
@@ -180,6 +181,17 @@ function escapePlainText(str) {
     .replace(/&/g, '&amp;')
     .replace(/</g, '&lt;')
     .replace(/>/g, '&gt;');
+}
+
+/**
+ * Escape a value for an HTML *attribute*.
+ *
+ * Kept here rather than imported from `sanitizer.js`: that module imports this one (for
+ * `decodeXmlEntities`), so reaching back would close a cycle. The quotes are what matter — this
+ * is only used for an address that has to sit inside `href="…"`.
+ */
+function escapeAttribute(str) {
+  return escapePlainText(str).replace(/"/g, '&quot;').replace(/'/g, '&#39;');
 }
 
 /**
@@ -410,6 +422,29 @@ function firstTag(xml, tagNames) {
       if (item.text.trim()) {
         return item;
       }
+    }
+  }
+  return null;
+}
+
+/**
+ * Like `firstTag`, but an element with no text is still a match when it carries attributes.
+ *
+ * `firstTag` skips empty ones on purpose (an empty `<title>` must not beat a populated one), and
+ * that is right for text lookups. It is wrong for the two elements whose whole payload is in
+ * their attributes: a self-closing `<content type="text/html" src="…"/>` (RFC 4287 §4.1.3.2 keeps
+ * the body out of line) and the root `<feed xml:base="…">`. Both came back `null`, so the
+ * out-of-line body rendered as an empty article and `xml:base` was ignored entirely.
+ *
+ * @param {string} xml
+ * @param {string[]} tagNames
+ * @returns {{attrs: object, inner: string, text: string}|null}
+ */
+function firstTagWithAttrs(xml, tagNames) {
+  for (const name of tagNames) {
+    const matches = extractTags(xml, name);
+    for (const item of matches) {
+      if (item.text.trim() || Object.keys(item.attrs || {}).length > 0) return item;
     }
   }
   return null;
@@ -686,7 +721,7 @@ function parseJsonFeed(text, feedUrl, maxItems, idBase) {
   ) {
     throw new Error('Invalid JSON Feed');
   }
-  const siteUrl = resolveUrl(data.home_page_url || '', feedUrl);
+  const siteUrl = httpSiteUrl(resolveUrl(data.home_page_url || '', feedUrl));
   const feedTitle = clampText(asText(data.title || siteUrl || feedUrl).trim(), MAX_TITLE_CHARS);
   const items = Array.isArray(data.items) ? data.items.filter((it) => it && typeof it === 'object') : [];
   const fallbackKey = makeFallbackKeyer();
@@ -700,10 +735,18 @@ function parseJsonFeed(text, feedUrl, maxItems, idBase) {
       const rawLink = item.url || item.external_url || '';
       const link = resolveUrl(rawLink, siteUrl || feedUrl);
       const title = clampText(asText(item.title || link || 'Untitled').trim(), MAX_TITLE_CHARS);
-      const summary = asText(item.summary).trim();
+      // `summary` is plain text in JSON Feed (1.0 and 1.1 alike), not HTML.
+      //
+      // It was stored raw and then tag-stripped by `makeExcerpt`, so a summary that *quoted* a
+      // tag lost the words inside it: "Comparing <article> and <section> semantics" reached the
+      // card, the reader's fallback text and excerpt search as "Comparing and semantics". It is
+      // escaped once here, at the point where the format's contract is known; RSS and Atom
+      // summaries really are HTML and must stay raw.
+      const rawSummary = asText(item.summary).trim();
+      const summary = rawSummary ? escapePlainText(rawSummary) : '';
       const content = asText(item.content_html)
-        || (item.content_text ? `<p>${escapePlainText(asText(item.content_text))}</p>` : '')
-        || (summary ? `<p>${escapePlainText(summary)}</p>` : '');
+        || (item.content_text ? plainTextToHtml(asText(item.content_text)) : '')
+        || (summary ? `<p>${summary}</p>` : '');
       const author = asText(item.author?.name)
         || (Array.isArray(item.authors)
           ? item.authors.map((a) => asText(a?.name)).filter(Boolean).join(', ')
@@ -762,6 +805,75 @@ function formatAtomContent(tag, restore = (text) => text) {
 }
 
 /**
+ * Turn a JSON Feed `content_text` value into HTML paragraphs.
+ *
+ * The value is plain text by definition, so it has to be escaped — that part was always right.
+ * But the whole body was wrapped in a single `<p>`, and `reader.css` sets no `white-space: pre*`
+ * on the reading pane, so the browser collapsed every newline: a two-paragraph post rendered as
+ * one run-on line. Blank lines become paragraphs, single newlines become `<br>`.
+ *
+ * @param {string} text
+ * @returns {string} HTML
+ */
+function plainTextToHtml(text) {
+  const str = asText(text);
+  if (!str.trim()) return '';
+  return str
+    .split(/\r?\n\s*\r?\n/)
+    .map((para) => `<p>${escapePlainText(para).replace(/\r?\n/g, '<br>')}</p>`)
+    .join('');
+}
+
+/**
+ * The text of a `<title>` element, with markup removed when the element declares itself HTML.
+ *
+ * Atom allows `type="html"` and `type="xhtml"` on `<title>`. The body path already honours that
+ * (see `formatAtomContent`), but the title was always read as plain text — so
+ * `<title type="html">A &lt;b&gt;bold&lt;/b&gt; claim</title>` put the literal characters
+ * `A <b>bold</b> claim` on the card, in the reading pane and in the document title, and an
+ * `xhtml` title showed a raw `<div xmlns=…>` wrapper. Titles are rendered with `textContent`, so
+ * the only correct form here is plain text.
+ *
+ * @param {{text: string, attrs: object}|null} tag the `<title>` element
+ * @param {(text: string) => string} restore CDATA/entity restorer
+ * @returns {string}
+ */
+function plainTitle(tag, restore) {
+  if (!tag) return '';
+  const type = (tag.attrs?.type || '').toLowerCase().split(';')[0].trim();
+  const text = restore(tag.text);
+  if (type === 'html' || type === 'text/html' || type === 'xhtml' || type === 'application/xhtml+xml') {
+    // `type="xhtml"` nests the real value inside a `<div>`; drop the wrapper's markup entirely.
+    return text.replace(/<[^>]*>/g, ' ').replace(/\s+/g, ' ').trim();
+  }
+  return text.trim();
+}
+
+/**
+ * The display name of one `<author>` element, or ''.
+ *
+ * Atom says `<author>` holds `<name>`, `<email>` and `<uri>`. When `<name>` is missing the old
+ * fallback took the *whole element's text*, child tags included, so the byline on screen read
+ * `<email>jane@a.test</email>` — and that string was also what author-scoped filter rules and
+ * author search compared against. A name is the only child worth showing; failing that, the
+ * email alone is better than a fragment of XML.
+ *
+ * @param {(text: string) => string} restore CDATA/entity restorer for the captured values
+ * @param {string} inner the `<author>` element's inner markup, already masked
+ * @returns {string} plain text, never containing markup
+ */
+function authorNameFrom(restore, inner) {
+  if (!inner) return '';
+  const name = restore(firstTagText(inner, ['name'])).trim();
+  if (name) return name;
+  const email = restore(firstTagText(inner, ['email'])).trim();
+  if (email && !email.includes('<')) return email;
+  // Last resort: the element's own text, but only if it carries no markup at all.
+  const plain = restore(inner).trim();
+  return plain.includes('<') ? '' : plain;
+}
+
+/**
  * Pick the link that points at the *article*.
  *
  * `rel` is a space-separated token list and is case-insensitive in Atom, so `rel="Alternate"`
@@ -796,9 +908,24 @@ function parseAtom(xml, feedUrl, maxItems, idBase) {
   const feedTitle = clampText(restore(firstTagText(headerXml, ['title'])) || feedUrl, MAX_TITLE_CHARS);
   const description = restore(firstTagText(headerXml, ['subtitle', 'tagline']));
 
+  // RFC 4287 §2: `xml:base` on the root rebases every relative IRI in the document. Ignoring it
+  // resolved `posts/1.html` against the site instead of the CDN prefix the feed declared, so
+  // every "open original" click 404'd and the body's relative links pointed at the wrong host.
+  //
+  // Read from the *document*, not `headerXml`: the header is cut at the first `<entry`, and the
+  // root `<feed …>` opening tag is a self-closing-shaped element with no text of its own — it is
+  // matched by `extractTags` on the full masked text, where its closing tag still exists.
+  const feedBase = resolveUrl(
+    restore(extractTags(masked, 'feed')[0]?.attrs?.['xml:base'] || ''),
+    feedUrl
+  ) || feedUrl;
   const altLink = pickAlternateLink(extractTags(headerXml, 'link'));
-  const siteUrl = resolveUrl(restore(altLink?.attrs?.href || ''), feedUrl);
+  const siteUrl = httpSiteUrl(resolveUrl(restore(altLink?.attrs?.href || ''), feedBase));
   const icon = resolveUrl(restore(firstTagText(headerXml, ['icon', 'logo'])), siteUrl || feedUrl);
+  // RFC 4287 §4.1.2: a feed may declare its authors *only* on `<feed>`, and every entry inherits
+  // them. Nothing read the header's `<author>`, so a perfectly conformant feed showed no byline at
+  // all — and author-scoped filter rules and author search could never match those articles.
+  const feedAuthor = authorNameFrom(restore, extractTags(headerXml, 'author')[0]?.inner || '');
 
   const items = [];
   const fallbackKey = makeFallbackKeyer();
@@ -810,23 +937,41 @@ function parseAtom(xml, feedUrl, maxItems, idBase) {
     // aggregator entry (`<source><title>Original Blog</title></source>` before the entry's own
     // title) was titled after the source feed instead of the article. Dropped before reading.
     const entry = block.replace(/<source(?=[\s/>])[\s\S]*?<\/source\s*>/gi, '');
-    const title = clampText(restore(firstTagText(entry, ['title'])) || 'Untitled', MAX_TITLE_CHARS);
+    const title = clampText(plainTitle(firstTag(entry, ['title']), restore) || 'Untitled', MAX_TITLE_CHARS);
     const guid = restore(firstTagText(entry, ['id']));
     const links = extractTags(entry, 'link');
     const chosenLink = pickAlternateLink(links);
     const rawLink = restore(chosenLink?.attrs?.href || chosenLink?.text || '');
-    const link = resolveUrl(rawLink, siteUrl || feedUrl);
+    const link = resolveUrl(rawLink, feedBase || siteUrl || feedUrl);
 
-    const contentTag = firstTag(block, ['content', 'summary', 'media:description']);
+    const contentTag = firstTagWithAttrs(block, ['content', 'summary', 'media:description']);
     const summaryTag = firstTag(block, ['summary', 'media:description']);
-    const content = formatAtomContent(contentTag, restore);
+    // `<content src="…"/>` keeps the body out of line (RFC 4287 §4.1.3.2). It has no text, so
+    // the body came out empty and the card showed a bare title with an empty reading pane. The
+    // address is the honest substitute, and it goes through the attribute escaper.
+    const contentSrc = restore(contentTag?.attrs?.src || '').trim();
+    const content = formatAtomContent(contentTag, restore)
+      || (contentSrc
+        ? `<p><a href="${escapeAttribute(contentSrc)}">${escapePlainText(contentSrc)}</a></p>`
+        : '');
     const summary = restore(summaryTag?.text || '').trim();
-    const authorBlock = extractTags(block, 'author')[0]?.inner || '';
+    // Read from `entry`, not `block`.
+    //
+    // The `<source>` strip above removed the original feed's `<title>`, `<link>` and `<id>`, but
+    // these two reads still went to the un-stripped block — so a `<source>` that also carried
+    // `<author>`/`<updated>` (every aggregator emits them) supplied the byline and the date. The
+    // article was credited to the source blog and dated by the *source feed's* last update, which
+    // put it above genuinely newer items. `content`/`summary` deliberately stay on `block`: the
+    // strip regex would also delete a media `<source src="…">` inside an HTML5 `<video>`.
     const author = clampText(
-      restore(firstTagText(authorBlock, ['name'])) || restore(firstTagText(block, ['dc:creator', 'author'])),
+      // `<author>` only ever goes through `authorNameFrom` (its text is child markup); the flat
+      // `dc:creator`/`author` lookup is the last resort for feeds that put a bare string there.
+      authorNameFrom(restore, extractTags(entry, 'author')[0]?.inner || '')
+        || authorNameFrom(restore, firstTagText(entry, ['dc:creator']))
+        || feedAuthor,
       MAX_AUTHOR_CHARS
     );
-    const dateInfo = parseDateInfo(restore(firstTagText(block, ['published', 'updated', 'dc:date'])));
+    const dateInfo = parseDateInfo(restore(firstTagText(entry, ['published', 'updated', 'dc:date'])));
     const publishedAt = dateInfo.ms;
 
     items.push({
@@ -872,7 +1017,8 @@ function parseRss(xml, feedUrl, maxItems, idBase) {
     ''
   );
   const feedTitle = clampText(restore(firstTagText(header, ['title'])) || feedUrl, MAX_TITLE_CHARS);
-  const siteUrl = resolveUrl(restore(firstTagText(header, ['link'])), feedUrl);
+  // http(s) only: this becomes the base for every relative link in the body (see url.js).
+  const siteUrl = httpSiteUrl(resolveUrl(restore(firstTagText(header, ['link'])), feedUrl));
   const description = restore(firstTagText(header, ['description']));
 
   const icon = resolveUrl(restore(firstTagText(imageBlock, ['url'])), siteUrl || feedUrl);

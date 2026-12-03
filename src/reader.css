@@ -1075,6 +1075,10 @@ html, body {
   line-height: 1.32;
   font-weight: 800;
   color: var(--text-primary);
+  /* Same rule as `.card-title`: a pasted URL or a hashtag in a headline must wrap, not turn the
+     whole reading column into a horizontal scrollport (`.article-reader` computes
+     `overflow-x: auto` because `overflow-y` is set). */
+  overflow-wrap: anywhere;
 }
 
 .reader-body {
@@ -1534,21 +1538,31 @@ button.filter-group-head:hover {
    (display only, like `fitColumnsToViewport`), so widening the window restores it exactly. */
 @media (max-width: 900px) {
   .app-shell {
-    grid-template-columns: minmax(150px, 0.55fr) 10px minmax(220px, 1fr) 10px minmax(320px, 1.6fr);
+    /* Minima sum to 610px, so a window between 610 and 900 no longer pushes the reading column
+       past the viewport edge. It used to sum to 710: with `overflow-x: hidden` there was no
+       scrollbar either, so at 640px the last ~19px of every line was cut off. */
+    grid-template-columns: minmax(140px, 0.55fr) 10px minmax(200px, 1fr) 10px minmax(270px, 1.6fr);
   }
 }
 
-/* A phone-sized window: one pane at a time, reading column first. */
+/* A phone-sized window: the sidebar folds away and the list sits above the reading column.
+   Both survive — hiding the list left a pointer user with no way to open a single article,
+   because the only other visible child (`main.reader-pane`) is the empty state until something
+   is selected, and nothing in the page can switch panes. */
 @media (max-width: 620px) {
   .app-shell {
     grid-template-columns: minmax(0, 1fr);
-    grid-template-rows: auto minmax(0, 1fr);
+    grid-template-rows: minmax(0, 0.42fr) minmax(0, 0.58fr);
     overflow: auto;
   }
 
+  /* Only the sidebar and its divider go: the two panes stack instead. */
   .app-shell > .sidebar,
-  .app-shell > .resizer,
-  .app-shell > .list-pane {
+  .app-shell > .resizer {
     display: none;
+  }
+
+  .list-pane {
+    border-bottom: 1px solid var(--border-color);
   }
 }

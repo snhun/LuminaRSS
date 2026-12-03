@@ -487,7 +487,12 @@ export function languageSwitchLabel() {
 
 export function t(key, vars = {}) {
   const dict = MESSAGES[currentLang] || MESSAGES[DEFAULT_LANG];
-  const str = dict[key] ?? MESSAGES[DEFAULT_LANG][key] ?? key;
+  // `Object.hasOwn`, not a plain index: `dict['constructor']` walks the prototype chain and hands
+  // back a *function*, which then blew up in `str.replace`. Not reachable from the shipped UI
+  // (every key is a literal or comes from the built-in pack), but `icons.js` already guards the
+  // identical hazard and the cost of being wrong is a thrown render.
+  const own = (obj, k) => (Object.hasOwn(obj, k) ? obj[k] : undefined);
+  const str = own(dict, key) ?? own(MESSAGES[DEFAULT_LANG], key) ?? String(key);
   if (!vars || typeof vars !== 'object') return str;
   // One pass over the template. Replacing variable by variable meant a value that itself
   // contained `{other}` was eaten by the next replacement, and a missing variable left the
@@ -548,12 +553,21 @@ export function describeFeedError(error, maxFeeds = 0) {
   // the funnel is correct no matter which entry point reaches it.
   if (raw.startsWith('FEED_LIMIT')) {
     // `maxFeeds` is threaded through rather than imported: `storage.js` imports this module, so
-    // reaching for `MAX_FEEDS` here would close a dependency cycle. A caller that does not know
-    // the cap still gets a correct message — only the number is generic.
-    return feedLimitMessage(raw, Number(maxFeeds) || 0) || t('genericError');
+    // reaching for `MAX_FEEDS` here would close a dependency cycle.
+    //
+    // With no usable cap, `feedLimitMessage()` renders "订阅源数量已达上限（0 个）" — and with a
+    // `FEED_LIMIT:12` suffix it printed the self-contradictory "上限（0 个），其中 12 个长期加载
+    // 失败". A count we do not know is worse than no count, so the generic message wins instead.
+    const cap = Number(maxFeeds);
+    if (!Number.isFinite(cap) || cap <= 0) return t('genericError');
+    return feedLimitMessage(raw, cap) || t('genericError');
   }
   if (/^[A-Z][A-Z0-9_]*$/.test(raw) || /^unknown message type$/i.test(raw)) {
-    if (/INVALID_URL|INVALID_ENTRIES/.test(raw)) return t('errorInvalidUrl');
+    // Only `INVALID_URL` is about a link. `INVALID_ENTRIES` means the *message* was malformed
+    // (an IMPORT_FEEDS payload that was not an array), and telling the user to "enter a valid
+    // http(s) link" while a perfectly good OPML file sits in the picker sends them after the
+    // wrong thing — the import failed for a reason no input can fix.
+    if (/INVALID_URL/.test(raw)) return t('errorInvalidUrl');
     return t('genericError');
   }
   return raw;
@@ -690,9 +704,18 @@ function getDateTimeFormatter(locale) {
   return fmt;
 }
 
+/**
+ * The largest magnitude `Intl.DateTimeFormat` accepts (ECMA-262 TimeClip: |ms| <= 8.64e15).
+ * Past it `format()` throws `RangeError: Invalid time value` instead of returning a string.
+ */
+const MAX_TIME_MS = 8.64e15;
+
 export function formatRelativeTime(timestamp) {
   const ms = Number(timestamp);
-  if (!Number.isFinite(ms) || ms <= 0) return '';
+  // A stored row can carry any finite number: `hydrateArticle` only checks `Number.isFinite`, so
+  // a corrupt or hand-edited timestamp of 1e16 passed the guard below and then threw inside
+  // `Intl.format`, aborting the whole repaint (the reader catches it and logs "render failed").
+  if (!Number.isFinite(ms) || ms <= 0 || ms > MAX_TIME_MS) return '';
   const now = Date.now();
   // A timestamp meaningfully in the future is not "just now": it is a broken date. `pubDate`
   // year typos (2062 for 2026) are common, and `Math.max(0, …)` below collapsed *any* future
@@ -743,7 +766,8 @@ export function formatFileSize(bytes) {
 
 export function formatFullDateTime(timestamp) {
   const ms = Number(timestamp);
-  if (!Number.isFinite(ms) || ms <= 0) return '';
+  // Same TimeClip guard as `formatRelativeTime`: past 8.64e15 `Intl.format` throws.
+  if (!Number.isFinite(ms) || ms <= 0 || ms > MAX_TIME_MS) return '';
   const locale = currentLang === 'zh_CN' ? 'zh-CN' : 'en-US';
   return getDateTimeFormatter(locale).format(ms);
 }

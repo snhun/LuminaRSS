@@ -231,8 +231,18 @@ assert.equal(byId('settingInterval').value, '45', 'and selected');
 byId('saveSettingsBtn').dispatchEvent({ type: 'click', target: byId('saveSettingsBtn') });
 await tick(30);
 const intervalSaved = sent.filter((m) => m.type === 'UPDATE_SETTINGS').pop();
-assert.equal(intervalSaved.settings.refreshInterval, 45, 'saving keeps the custom interval instead of resetting it');
-assert.equal(store.get('settings').refreshInterval, 45);
+// The contract is "saving something else does not reset it", not "the payload repeats it".
+//
+// This used to assert the full ten-key snapshot went out on every save. That snapshot is exactly
+// what reverted a change made in another tab while the dialog was open (the dialog's values are
+// frozen at open time), so the save now posts only the keys that actually differ. The interval is
+// therefore *absent* from this payload — which keeps it, instead of re-asserting a stale copy.
+assert.equal(
+  intervalSaved.settings.refreshInterval,
+  undefined,
+  'an untouched interval is not re-asserted by an unrelated save'
+);
+assert.equal(store.get('settings').refreshInterval, 45, 'and the stored custom interval survives');
 
 // Picking a standard value again drops the injected entry, so the list cannot grow.
 byId('settingsBtn').dispatchEvent({ type: 'click', target: byId('settingsBtn') });

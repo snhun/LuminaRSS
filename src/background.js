@@ -11,6 +11,7 @@
  * - Selective per-article body writes & automatic orphan pruning
  */
 import { extApi, openReaderPage, hasFeedAccess } from './lib/browser-api.js';
+import { fnv1a } from './lib/hash.js';
 import { parseFeed, discoverFeedsFromHtml } from './lib/parser.js';
 import { decodeResponseBytes, readResponseWithLimit, MAX_FEED_BYTES } from './lib/http.js';
 import { cooldownMsFor, selectFeedsForRefresh, FAIL_COOLDOWN_THRESHOLD } from './lib/schedule.js';
@@ -455,9 +456,26 @@ async function addFeedOnce({ url, title, folder }) {
         ? Date.now() - addPruneDays * 24 * 60 * 60 * 1000
         : 0;
       const seenIds = new Set();
+      // Ids already owned by another subscription (see `idOwners` in `mergeFeedResults`).
+      const idOwners = new Map();
+      for (const art of freshState.articles) {
+        if (!idOwners.has(art.id)) idOwners.set(art.id, art.feedId);
+      }
       const dedupedItems = [];
       for (const item of parsed.items) {
         if (seenIds.has(item.id)) continue;
+        // A colliding id must not fuse two subscriptions into one row (see `idOwners` above).
+        const owner = idOwners.get(item.id);
+        if (owner && owner !== feedId) {
+          let candidate = `${item.id}_${fnv1a(feedId).slice(0, 4)}`;
+          let suffix = 2;
+          while (idOwners.has(candidate) || seenIds.has(candidate)) {
+            candidate = `${item.id}_${fnv1a(feedId).slice(0, 4)}${suffix}`;
+            suffix += 1;
+          }
+          item.id = candidate;
+        }
+        idOwners.set(item.id, feedId);
         seenIds.add(item.id);
         // A tombstone means this article was deleted on purpose earlier; the feed still lists
         // it, so adding it back would silently undo that.
@@ -556,7 +574,7 @@ function runRefreshFeeds(targetFeedId = null, isBackground = false, options = {}
  * text, so the parsed payload (and the bodies kept for the merge) never grows with the size
  * of the whole subscription list.
  */
-async function fetchFeedBatch(feeds, start, { deadline, bodyLimit, articleCountByFeed, errors, force }) {
+async function fetchFeedBatch(feeds, start, { deadline, bodyLimit, articleCountByFeed, bodylessByFeed, errors, force }) {
   const results = new Map();
   let bytes = 0;
   let cursor = start;
@@ -583,7 +601,16 @@ async function fetchFeedBatch(feeds, start, { deadline, bodyLimit, articleCountB
       // where a `304` would leave us with nothing at all.
       const hasStoredRows = (articleCountByFeed.get(feed.id) || 0) > 0;
       const hasValidators = Boolean(feed.etag || feed.lastModified);
-      const hasExisting = !force && (hasValidators || hasStoredRows);
+      // A feed that still has a retained article with no cached body forces a real download.
+      //
+      // Bodies are written newest-first under a per-save character budget, so a large first fetch
+      // legitimately drops the tail — and the only thing that can ever re-queue a dropped body is
+      // a *fresh parse* (the merge compares the new content's fingerprint with the stored one).
+      // A `304` skips the parse entirely, so on a feed that always answers "not modified" those
+      // articles showed their 140-character excerpt for good, while the store sat at 4 MB against
+      // a 200 MB budget. Refetching until every retained row has its body converges in one run.
+      const hasBodyless = bodylessByFeed ? (bodylessByFeed.get(feed.id) || 0) > 0 : false;
+      const hasExisting = !force && !hasBodyless && (hasValidators || hasStoredRows);
       try {
         const result = await fetchAndParseFeed(feed, hasExisting, bodyLimit);
         results.set(feed.id, { ok: true, ...result });
@@ -655,6 +682,20 @@ function mergeFeedResults(fetchResults, { final = true } = {}) {
       urlOwners.set(nextKey, feed.id);
       return next;
     };
+
+    // Which feed owns each stored article id, across *all* feeds.
+    //
+    // An item id is a 32-bit hash of `idBase::key`, so two unrelated feeds can land on the same
+    // one — `normalizeArticles()` puts the birthday bound near 5% at the 20 000-row ceiling and
+    // drops the later row. Dropping is the wrong repair at ingestion: the dropped article never
+    // appears anywhere, shares the survivor's `articleFlags` entry, and is re-counted as "new"
+    // (with a notification) on every refresh, because the merge sees its row missing and adds it
+    // again. Re-keying the newcomer with a feed suffix keeps both articles, each with its own
+    // read state, its own body key, and a stable id from then on.
+    const idOwners = new Map();
+    for (const art of freshState.articles) {
+      if (!idOwners.has(art.id)) idOwners.set(art.id, art.feedId);
+    }
 
     let newCount = 0;
     let visibleNewCount = 0;
@@ -750,6 +791,12 @@ function mergeFeedResults(fetchResults, { final = true } = {}) {
         idBase: feed.idBase || feed.url,
         failCount: 0,
         title: feed.customTitle ? feed.title : (parsed.title || feed.title || feed.url),
+        // Keep the stored value when the feed stops declaring a usable one.
+        //
+        // `parsed.siteUrl` is now http(s)-gated (see `httpSiteUrl`), so a feed that starts
+        // advertising a malformed or `javascript:` channel link parses to `''` — and the plain
+        // `||` chain then replaced a good stored site with the empty string, which silently
+        // broke every relative link in that feed's bodies until the feed fixed itself.
         siteUrl: parsed.siteUrl || feed.siteUrl || '',
         icon: getFaviconUrl(parsed.siteUrl || feed.siteUrl, nextUrl, parsed.icon || feed.icon),
         etag: res.etag || '',
@@ -814,6 +861,18 @@ function mergeFeedResults(fetchResults, { final = true } = {}) {
             author: nextAuthor,
           });
         } else {
+          // A different feed already owns this id: keep both articles by giving this one its own.
+          const owner = idOwners.get(item.id);
+          if (owner && owner !== feed.id) {
+            let candidate = `${item.id}_${fnv1a(feed.id).slice(0, 4)}`;
+            let suffix = 2;
+            while (idOwners.has(candidate)) {
+              candidate = `${item.id}_${fnv1a(feed.id).slice(0, 4)}${suffix}`;
+              suffix += 1;
+            }
+            item.id = candidate;
+          }
+          idOwners.set(item.id, feed.id);
           newIds.add(item.id);
           // `articlesMutated` is deliberately *not* set here. A feed that publishes more items
           // than `maxArticlesPerFeed` keeps producing items this merge will never store, and
@@ -1063,8 +1122,11 @@ async function refreshFeedsJob(targetFeedId = null, isBackground = false, option
   }
 
   const articleCountByFeed = new Map();
+  // Rows that claim no cached body. See `hasBodyless` in `fetchFeedBatch`.
+  const bodylessByFeed = new Map();
   for (const a of initialState.articles) {
     articleCountByFeed.set(a.feedId, (articleCountByFeed.get(a.feedId) || 0) + 1);
+    if (!a.bodyKey) bodylessByFeed.set(a.feedId, (bodylessByFeed.get(a.feedId) || 0) + 1);
   }
 
   const errors = [];
@@ -1073,7 +1135,7 @@ async function refreshFeedsJob(targetFeedId = null, isBackground = false, option
   // `force` skips the conditional-request headers for an explicit single-feed refresh: the
   // caller wants fresh metadata (a cleared custom title, say), and a `304 Not Modified`
   // answers with no feed body at all.
-  const context = { deadline, bodyLimit, articleCountByFeed, errors, force: options.force === true };
+  const context = { deadline, bodyLimit, articleCountByFeed, bodylessByFeed, errors, force: options.force === true };
 
   let cursor = 0;
   let processed = 0;
@@ -1324,7 +1386,11 @@ async function importFeedList(entries) {
         // Salt for item ids; pinned now so a later redirect cannot re-key the articles.
         idBase: cleanUrl,
         title: textOrEmpty(entry.title) || cleanUrl,
-        customTitle: Boolean(textOrEmpty(entry.title)),
+        // A title the file explicitly marked as *the feed's own* stays unpinned, so a
+        // round trip through our own OPML export cannot freeze every subscription's name.
+        customTitle: entry.customTitle === false
+          ? false
+          : Boolean(textOrEmpty(entry.title)),
         siteUrl: entry.siteUrl || '',
         folder: textOrEmpty(entry.folder),
         icon: getFaviconUrl(entry.siteUrl, cleanUrl, ''),

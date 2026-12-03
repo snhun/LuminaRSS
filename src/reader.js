@@ -486,6 +486,23 @@ function fitToViewport(widths) {
 }
 
 /** Paint the split (view only). */
+/**
+ * True while the stylesheet owns the column template, i.e. the two dividers are inert.
+ *
+ * Below 900px `reader.css` replaces `grid-template-columns` with a fluid template that does not
+ * read `--sidebar-w`/`--list-w`, so a drag or an arrow key cannot move anything on screen. The
+ * handles were still live (cursor, role, tabindex, tooltip) and — worse — a drag still called
+ * `persistColumnWidths`, writing a split the user never saw; widening the window later restored
+ * it. This keeps the JS and the stylesheet agreeing about who owns the layout.
+ */
+function columnsAreFluid() {
+  try {
+    return window.matchMedia('(max-width: 900px)').matches;
+  } catch (_) {
+    return false;
+  }
+}
+
 function applyColumnWidths(raw) {
   const widths = fitToViewport(sanitizeColumnWidths(raw));
   // Remember the painted split: drag and keyboard steps are relative to what is on screen.
@@ -508,6 +525,8 @@ function applyColumnWidths(raw) {
 
 /** Persist the split the user actually chose. */
 function persistColumnWidths(raw) {
+  // Below 900px the template is fluid, so a "chosen" split would be one the user never saw.
+  if (columnsAreFluid()) return;
   const widths = sanitizeColumnWidths(raw);
   state.settings.columnWidths = widths;
   applyColumnWidths(widths);
@@ -777,7 +796,21 @@ async function flushPendingReads() {
     for (const id of ids) pendingReadIds.delete(id);
     for (const id of ids) explicitlyUnreadIds.delete(id);
     readFlushRetries = 0;
+    // Resync, like every other refused write.
+    //
+    // This branch used to toast and return, leaving the cards painted "read", the sidebar badge
+    // excluding them and the toolbar badge (computed from the store) still counting them unread —
+    // the same same-screen contradiction the flags-echo path treats as a bug. `reportWriteFailure`
+    // already carries the right wording for a dead context and reloads the store otherwise; the
+    // specific "the batch was dropped" line is kept by choosing it first.
     showToast(isExtensionAlive() ? t('readFlushFailed') : t('contextInvalidated'));
+    if (isExtensionAlive()) {
+      try {
+        await reloadState();
+      } catch (_) {
+        // The toast above already said it; a failing read means the page is unusable anyway.
+      }
+    }
     return;
   }
   readFlushRetries += 1;
@@ -3376,7 +3409,15 @@ on(els.feedForm, 'submit', async (e) => {
     if (feed) {
       const nextTitle = els.feedTitleInput.value.trim();
       const nextFolder = els.feedFolderInput.value.trim();
-      if (nextTitle) {
+      // Only claim the title as a custom name when the user actually changed it.
+      //
+      // The edit form is prefilled with the *current* title — which, for a feed the user never
+      // renamed, is the feed's own. Posting it back made `updateFeedMeta` see "a title was
+      // supplied" and pin it (`customTitle: true`), so renaming *only the folder* silently froze
+      // the feed's name: the site's later renames never reached the sidebar again, with nothing
+      // on screen to explain why. `customTitle` stays as it was unless the text really moved.
+      const titleChanged = nextTitle !== feed.title;
+      if (titleChanged && nextTitle) {
         feed.title = nextTitle;
         feed.customTitle = true;
       }
@@ -3388,7 +3429,9 @@ on(els.feedForm, 'submit', async (e) => {
       const res = await sendMessage({
         type: 'UPDATE_FEED',
         feedId: editId,
-        title: nextTitle,
+        // `''` with an unchanged title means "leave the naming alone"; the background only pins
+        // a title when it is given one.
+        title: titleChanged ? nextTitle : '',
         folder: nextFolder,
       });
       if (!res?.ok) await reportWriteFailure();
@@ -3464,7 +3507,23 @@ on(els.saveSettingsBtn, 'click', async () => {
     autoMarkRead: els.settingAutoMarkRead.checked,
     notifyNew: els.settingNotifyNew.checked,
   };
-  const res = await sendMessage({ type: 'UPDATE_SETTINGS', settings: nextSettings });
+  // Send only what this dialog actually changed.
+  //
+  // `saveSettings` merges a patch key by key, but it cannot tell "unchanged" from "stale": the
+  // form posts all ten fields as they were when the dialog *opened*, so a change made in another
+  // tab while it was open was reverted wholesale — including `refreshInterval`, whose new value
+  // the background had already applied to the alarm. Sending only the differing keys makes two
+  // overlapping saves order-independent, which is the same rule the rule panels already follow.
+  const patch = {};
+  for (const [key, value] of Object.entries(nextSettings)) {
+    if (value !== state.settings[key]) patch[key] = value;
+  }
+  if (Object.keys(patch).length === 0) {
+    // Nothing to save: close without a write, so an idle "保存" cannot clobber anything.
+    hideModal('settingsModal');
+    return;
+  }
+  const res = await sendMessage({ type: 'UPDATE_SETTINGS', settings: patch });
   if (res?.ok) {
     state.settings = res.settings;
     setLanguage(state.settings.lang);

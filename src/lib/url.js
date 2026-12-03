@@ -9,6 +9,26 @@
  */
 
 /**
+ * An http(s) site address, or '' for anything else.
+ *
+ * A feed's `<link>`/`home_page_url` is untrusted markup, and `resolveUrl()` returns whatever
+ * scheme it parsed — including `javascript:`. That value becomes the base every relative link and
+ * image in the article body resolves against (`reader.js`), the OPML `htmlUrl` on export, and the
+ * site the favicon is derived from. It was gated on import (`opml.js` has always used exactly
+ * this rule) but never at ingestion, so a `javascript:` channel link was stored, exported, and
+ * then silently dropped by our own importer on the way back in.
+ *
+ * Lives here so the parser, the importer and the store share one rule instead of three.
+ *
+ * @param {string} raw
+ * @returns {string} absolute http(s) URL, or ''
+ */
+export function httpSiteUrl(raw) {
+  const trimmed = String(raw ?? '').trim();
+  return /^https?:\/\//i.test(trimmed) ? trimmed : '';
+}
+
+/**
  * Canonical form of a feed address: trimmed, fragment dropped, scheme/host normalised by the
  * URL parser. `https://Example.com/rss` and `https://example.com/rss#top` are the same
  * subscription as `https://example.com/rss`, and the store must not hold both.

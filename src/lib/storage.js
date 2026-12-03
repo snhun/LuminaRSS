@@ -873,13 +873,25 @@ function buildPayload(
   // it is computed here, from the same string that goes into the payload, and written onto the
   // matching row. Iterating `articles` (newest first) instead of the body map means a tight
   // budget keeps the freshest bodies and simply skips the rest.
-  const rowsById = new Map(payload.articles.map((row) => [row.id, row]));
+  // The *first* row wins the body key, because it is the first row `normalizeArticles()` keeps.
+  //
+  // `new Map(...)` kept the last duplicate, so when two feeds' 32-bit item ids collided (the
+  // birthday bound at the 20 000-row ceiling is ~5%, as `normalizeArticles` itself notes) the
+  // surviving row was the *first* one while the cached body belonged to the *last*: the article
+  // that stayed on screen rendered the other feed's text, the second article never appeared, and
+  // both shared one `articleFlags` entry.
+  const rowsById = new Map();
+  for (const row of payload.articles) {
+    if (!rowsById.has(row.id)) rowsById.set(row.id, row);
+  }
   let budget = totalBodyBudget;
   const written = new Set();
   for (const article of articles) {
     if (budget <= 0) break;
     const html = newBodies[article.id];
     if (!html) continue;
+    // A duplicate id must not overwrite the body that the surviving row points at.
+    if (written.has(article.id)) continue;
     const body = capBody(html, bodyLimit);
     payload[bodyKey(article.id)] = body;
     const row = rowsById.get(article.id);

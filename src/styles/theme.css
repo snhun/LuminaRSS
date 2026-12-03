@@ -183,6 +183,10 @@ a:hover {
   color: var(--text-primary);
   font-size: 13px;
   font-weight: 500;
+  /* `.btn` is also used on an `<a>` (the reader's 查看原文). The global `a` rule underlines
+     links, so the app's only link-shaped button was drawn with an underline — and a 2px one on
+     hover — while every other button was not. */
+  text-decoration: none;
   cursor: pointer;
   transition: background 0.15s ease, border-color 0.15s ease, color 0.15s ease;
 }

@@ -304,10 +304,18 @@ for (const n of [3, 40, 5000]) {
   const source = fs.readFileSync(path.join(ROOT, 'src/background.js'), 'utf8');
   const block = source.slice(
     source.indexOf('const hasStoredRows'),
-    source.indexOf('const hasStoredRows') + 400
+    // Wide enough to reach the expression past the comments that explain the extra inputs.
+    source.indexOf('const hasStoredRows') + 1200
   );
   assert.match(block, /hasValidators/, 'the decision consults the stored validators');
+  // The guarantee is "a stored validator alone is enough", not the exact `||` expression.
+  //
+  // Round 10 added a third input (`hasBodyless`): a feed that still has a retained article whose
+  // body the per-save budget dropped must be downloaded again, because a 304 skips the parse and
+  // nothing else can ever re-queue that body. The `hasValidators || hasStoredRows` pair is still
+  // what decides, with that extra veto in front.
   assert.match(block, /hasValidators \|\| hasStoredRows/, 'and no longer requires a stored row');
+  assert.match(block, /!hasBodyless/, 'a missing cached body forces a real download');
 }
 
 /* ================================ a refused body loses its fingerprint =================== */
