@@ -5,6 +5,7 @@
  * instead of deserializing all stored bodies.
  */
 import { extApi } from './browser-api.js';
+import { fnv1a } from './hash.js';
 import { DEFAULT_LANG } from './i18n.js';
 import { formatBadgeCount } from './view.js';
 import {
@@ -337,7 +338,9 @@ function rememberSettings(settings) {
   return settings;
 }
 
-export const DEFAULT_SETTINGS = {
+/** The shipped defaults. Not exported: `sanitizeSettings()` is the only way in, so a caller
+ * cannot build a settings object that skipped validation. */
+const DEFAULT_SETTINGS = {
   lang: DEFAULT_LANG, // Default Chinese ('zh_CN'), supports 'en'
   theme: 'system',    // 'system' | 'light' | 'dark'
   fontSize: 'medium', // 'small' | 'medium' | 'large'
@@ -413,23 +416,6 @@ export function sanitizeSettings(raw) {
 }
 
 /**
- * FNV-1a over a string, as base 36.
- *
- * Shared by the body fingerprint and the feed id: both need a cheap, stable, short identity
- * for a string, and having two hand-copied loops meant a fix to one (or a change of seed)
- * could silently desynchronise the other. The parser keeps its own copy on purpose — it must
- * stay free of storage imports to remain unit-testable without a browser.
- */
-function fnv1a(str) {
-  let hash = 2166136261;
-  for (let i = 0; i < str.length; i += 1) {
-    hash ^= str.charCodeAt(i);
-    hash = Math.imul(hash, 16777619);
-  }
-  return (hash >>> 0).toString(36);
-}
-
-/**
  * A tiny fingerprint of an article body, stored on the row.
  *
  * Change detection used to compare the 140-character *excerpt*, so an edit deeper in the body
@@ -440,13 +426,21 @@ function fnv1a(str) {
  * on both length and hash is possible but harmless — the failure mode is exactly today's
  * behaviour, a stale body for one article.
  *
+ * The middle field is the body's **UTF-8 byte length**, and it exists for the storage budget.
+ * The first field is `String.length` (UTF-16 code units), which is what the fingerprint compares;
+ * charging it as `length * 2` bytes against a budget measured in UTF-8 made the eviction pass
+ * stop at the wrong point in both directions — a CJK body was under-charged by a third (so the
+ * pass ran 33% too deep and permanently evicted bodies it did not need to), an ASCII body was
+ * over-charged 2× (so a 400 MB store stopped after three of its five passes, still 80 MB over
+ * target). The byte count cannot be recovered from the character count, so it is recorded here.
+ *
  * @param {string} html body as it will be stored
- * @returns {string} `length:hash`, or '' for an empty body
+ * @returns {string} `length:bytes:hash`, or '' for an empty body
  */
 export function bodyFingerprint(html) {
   const str = typeof html === 'string' ? html : '';
   if (!str) return '';
-  return `${str.length}:${fnv1a(str)}`;
+  return `${str.length}:${utf8Length(str)}:${fnv1a(str)}`;
 }
 
 /**
@@ -469,21 +463,28 @@ function bodyKey(articleId) {
 }
 
 /**
- * Character length recorded in a row's `bodyKey` (`length:hash`), or 0.
+ * Bytes a row's cached body is charged, read from its `bodyKey` (`length:bytes:hash`), or 0.
  *
- * The budget pass has to know how many bytes a body it just deleted was worth, and re-reading the
- * body to find out would defeat the point. The length is already on the row.
+ * The budget pass has to know how much a body it just deleted was worth, and re-reading the body
+ * to find out would defeat the point. The number is already on the row.
+ *
+ * Rows written before the byte field existed carry `length:hash`, so the UTF-16 estimate is kept
+ * as the fallback rather than reporting 0 (which would make those bodies look free and the pass
+ * would never converge).
  *
  * @param {object} article
  * @returns {number}
  */
-function bodyCharsOf(article) {
+function bodyBytesOf(article) {
   const key = article && article.bodyKey;
   if (typeof key !== 'string') return 0;
-  const colon = key.indexOf(':');
-  if (colon <= 0) return 0;
-  const chars = Number(key.slice(0, colon));
-  return Number.isFinite(chars) && chars > 0 ? chars : 0;
+  const parts = key.split(':');
+  if (parts.length >= 3) {
+    const bytes = Number(parts[1]);
+    if (Number.isFinite(bytes) && bytes > 0) return bytes;
+  }
+  const chars = Number(parts[0]);
+  return Number.isFinite(chars) && chars > 0 ? chars * 2 : 0;
 }
 
 function isNonEmptyString(value) {
@@ -966,18 +967,16 @@ export function saveFeedsAndArticles(
       }
       return storedIdsBefore;
     };
-    // Captured *before* the first write, which is the only moment it is still "what was on
-    // disk". Reading it afterwards returns this save's own (already narrowed) payload, so every
-    // genuinely dropped row looked like it had never been stored and lost its tombstone.
-    const onDiskAtStart = await idsOnDisk();
+    // Read lazily, from the `catch` below — see the comment on `idsOnDisk`.
+    //
+    // It used to be awaited here, unconditionally, which defeated the laziness the comment
+    // promised: *every* save paid a `storage.local.get('articles')` plus a `Set` of up to
+    // 20 000 ids over a row array the caller had already deserialised — every refresh batch,
+    // every delete, every retention save. The only consumer is the tombstone pass at the bottom,
+    // which runs solely when a recovery stage dropped rows, and a rejected `set` writes nothing,
+    // so the store is still "what was on disk" when the catch runs.
+    let onDiskAtStart = null;
     let prunedAlready = false;
-    // Bodies whose `body:<id>` entry this recovery had to delete. Pruning happens *before* the
-    // write that decides which rows survive, so a retry that then fails would leave the old rows
-    // on disk still claiming a `bodyKey` — and a matching fingerprint means "the cached body is
-    // current", so the item would never be re-fetched and would render a body that does not
-    // exist. The keys are cleared on the rows *after* the write succeeds (see below): doing it
-    // before would lose the information the retry needs.
-    const prunedBodies = new Set();
 
     // The payload is built from a per-attempt *copy* of the article objects.
     //
@@ -1047,15 +1046,30 @@ export function saveFeedsAndArticles(
     } catch (err) {
       if (!/quota/i.test(String(err?.message || err))) throw err;
 
+      // The rejected `set` wrote nothing, so this is the last moment the store still holds
+      // "what was on disk" — exactly what the tombstone pass at the bottom has to compare
+      // against. Reading it there instead would see this save's own narrowed payload and every
+      // genuinely dropped row would look like it had never been stored, losing its tombstone
+      // (and so re-downloading the article as brand new on the next refresh).
+      onDiskAtStart = await idsOnDisk();
+
       // Stage 1: drop read, unpinned articles + prune orphan bodies + tighter body cap
       savedArticles = articles.filter((a) => !a.read || isPinnedArticle(a));
-      for (const id of await pruneOrphanBodies(savedArticles)) prunedBodies.add(id);
+      await pruneOrphanBodies(savedArticles);
       prunedAlready = true;
 
       try {
-        await extApi.storage.local.set(
-          payloadFor(savedArticles, newBodies, QUOTA_BODY_CHARS, QUOTA_BODY_CHARS_PER_SAVE)
-        );
+        // Reconciled exactly like the first attempt: a recovery stage rebuilds its payload from
+        // the caller's snapshot, and that snapshot can carry a `bodyKey` whose body a concurrent
+        // `maintainStorage()` (a write-queue job, not under the mutation lock) has just evicted.
+        // Writing it back re-created the row that claims a cached body which does not exist, and
+        // the merge reads a matching fingerprint as "the cached body is current" — so the
+        // article showed its 140-character excerpt for good, and the repair below could not see
+        // it (it only clears keys the *second* prune removed, and that prune only removes keys
+        // whose ids are absent from the rows it is given).
+        const stage1 = payloadFor(savedArticles, newBodies, QUOTA_BODY_CHARS, QUOTA_BODY_CHARS_PER_SAVE);
+        await reconcileBodyKeys(stage1, newBodies);
+        await extApi.storage.local.set(stage1);
         commitFingerprints();
       } catch (err2) {
         if (!/quota/i.test(String(err2?.message || err2))) throw err2;
@@ -1065,8 +1079,10 @@ export function saveFeedsAndArticles(
         const unread = savedArticles.filter((a) => !isPinnedArticle(a));
         savedArticles = [...pinned, ...unread.slice(0, Math.max(20, Math.floor(unread.length / 2)))]
           .sort((a, b) => (b.publishedAt || 0) - (a.publishedAt || 0));
-        for (const id of await pruneOrphanBodies(savedArticles)) prunedBodies.add(id);
-        await extApi.storage.local.set(payloadFor(savedArticles, null));
+        await pruneOrphanBodies(savedArticles);
+        const stage2 = payloadFor(savedArticles, null);
+        await reconcileBodyKeys(stage2, null);
+        await extApi.storage.local.set(stage2);
         commitFingerprints();
       }
     }
@@ -1115,7 +1131,9 @@ export function saveFeedsAndArticles(
       const keptIds = new Set(savedArticles.map((a) => a.id));
       const dropped = articles.filter((a) => a && !keptIds.has(a.id));
       if (dropped.length > 0) {
-        const previouslyStored = dropped.filter((a) => onDiskAtStart.has(a.id));
+        // Captured at the top of the quota catch; empty when no recovery ran, which is also the
+        // only case where `savedArticles !== articles` cannot be true.
+        const previouslyStored = dropped.filter((a) => onDiskAtStart && onDiskAtStart.has(a.id));
         if (previouslyStored.length > 0) await graveDroppedRows(previouslyStored);
       }
     }
@@ -1284,8 +1302,9 @@ export async function trimBodyStorage(articles) {
         // *stored* row, which the caller's array may not reflect; clearing only rows that
         // already had one left that fingerprint on disk with no body behind it.
         if (!article) continue;
-        // `bodyKey` is `length:hash`, so the size of the body this row held is already on it.
-        freedBytes += bodyCharsOf(article) * 2;
+        // `bodyKey` records the body's real UTF-8 byte length, which is the unit the budget is
+        // measured in — see `bodyFingerprint`.
+        freedBytes += bodyBytesOf(article);
         delete article.bodyKey;
         evictedRows.push(article);
       }

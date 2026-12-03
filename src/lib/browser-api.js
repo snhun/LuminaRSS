@@ -89,7 +89,19 @@ export function createToast(el, durationMs = 2400) {
     el.textContent = msg;
     el.classList.add('show');
     clearTimeout(timer);
-    timer = setTimeout(() => el.classList.remove('show'), durationMs);
+    timer = setTimeout(() => {
+      el.classList.remove('show');
+      // Clearing the text is not cosmetic.
+      //
+      // `#toast` is `role="status" aria-live="polite"`, and hiding it only drops a class that
+      // sets `opacity: 0` — the node stays laid out and *in the accessibility tree*, so the last
+      // message ("已成功订阅「…」", "操作失败，请稍后重试") lingered as page content a screen-reader
+      // user would still encounter, with nothing saying it was a past transient status. It also
+      // makes a repeated message a real content change again: assigning the same string left the
+      // live region unchanged, so the second identical toast ("已是最新，暂无新文章" after clicking
+      // 刷新 twice) had nothing new to announce.
+      el.textContent = '';
+    }, durationMs);
   };
 }
 

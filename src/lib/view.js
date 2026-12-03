@@ -157,7 +157,7 @@ export function countArticles(articles, compiledRules) {
  * @param {{view: string}} ui
  * @param {ReturnType<typeof countArticles>} counts
  */
-export function sectionTotal(ui, counts, stickyArticle = null) {
+export function sectionTotal(ui, counts, stickyArticle = null, compiledRules = null) {
   if (!counts) return 0;
   const view = (ui && ui.view) || 'all';
   const feedId = viewFeedId(view);
@@ -178,6 +178,12 @@ export function sectionTotal(ui, counts, stickyArticle = null) {
     && (view === 'unread' || view === 'starred')
     && isInScope(stickyArticle, { ...ui, view }, feedId)
     && (view === 'unread' ? stickyArticle.read : !stickyArticle.starred)
+    // A rule added while the article is open takes it out of the section: `countArticles` stops
+    // counting it and `selectArticles` stops listing it, but this `+1` did neither — so the
+    // header read "1 / 2" over a single row, with the sidebar and the list both saying 1. That
+    // is the "more in the denominator than the section holds" shape this function exists to
+    // prevent, from the other side.
+    && !isArticleHidden(stickyArticle, compiledRules)
   ) {
     total += 1;
   }
@@ -433,6 +439,7 @@ export function buildListSignature({
   total,
   sectionSize = 0,
   hiddenCount,
+  globalHidden = null,
   selectedId,
   feedTitleOf,
   rulesKey = '',
@@ -446,6 +453,10 @@ export function buildListSignature({
     String(total),
     String(sectionSize),
     String(hiddenCount),
+    // The "N hidden by rules" notice prints the *global* hidden count while the list is a view,
+    // so a change to it has to repaint even when nothing else moved (keeping an article in
+    // another tab moved the 被过滤 badge and left the notice stale).
+    globalHidden === null ? '' : String(globalHidden),
     // The selection belongs to the *full* signature only.
     //
     // It is not part of what decides which cards exist: `selectArticle()` repaints the two

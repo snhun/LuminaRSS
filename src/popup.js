@@ -115,10 +115,18 @@ function collectSubscribedKeys(feeds) {
  * combination is decided — the failure paths used to restore only `disabled` and left the
  * button looking like a secondary action instead of the primary one.
  */
-function paintDetectedButton(btn, subscribed) {
+function paintDetectedButton(btn, subscribed, feedTitle = '') {
   btn.disabled = subscribed;
   btn.className = subscribed ? 'btn btn-sm' : 'btn btn-primary btn-sm';
   btn.textContent = subscribed ? t('subscribed') : t('subscribe');
+  // The feed's name lives in a *sibling* div, which contributes nothing to a button's
+  // accessible name: with up to eight detected feeds the panel exposed eight buttons all called
+  // "订阅" (or "已订阅", disabled), so a screen-reader user could not tell which feed each one
+  // subscribed to. The row's own text is never associated with the control.
+  const label = feedTitle
+    ? `${subscribed ? t('subscribed') : t('subscribe')}: ${feedTitle}`
+    : (subscribed ? t('subscribed') : t('subscribe'));
+  btn.setAttribute('aria-label', label);
 }
 
 /**
@@ -243,8 +251,9 @@ function renderAllUnsafe() {
       if (dedupeKey && subscribingKeys.has(dedupeKey)) {
         btn.disabled = true;
         btn.textContent = t('subscribing');
+        btn.setAttribute('aria-label', `${t('subscribing')}: ${df.title}`);
       } else {
-        paintDetectedButton(btn, Boolean(dedupeKey) && subscribedKeys.has(dedupeKey));
+        paintDetectedButton(btn, Boolean(dedupeKey) && subscribedKeys.has(dedupeKey), df.title);
       }
 
       row.append(info, btn);
@@ -371,10 +380,21 @@ els.detectedList.addEventListener('click', async (e) => {
   // a redirect target or an `idBase` identity the local comparison cannot see, so the store's
   // verdict wins over ours whichever way our own comparison went.
   if (subscribingKey) subscribingKeys.delete(subscribingKey);
+  // Paint the button that is *currently* in the list, not the one that was clicked.
+  //
+  // `renderAll()` rebuilds `#detectedList` with `replaceChildren`, so any storage change during
+  // the in-flight `ADD_FEED` (another tab marking an article read is enough — that is the
+  // flags-only fast path) replaces this node. The captured `btn` then refers to a detached
+  // element, and painting it left the live row stuck on a disabled 正在订阅 that could never be
+  // clicked again — while the toast said the subscription had failed (or succeeded).
+  const liveBtn = () => els.detectedList.querySelector(
+    `button[data-detected-index="${CSS.escape(String(btn.dataset.detectedIndex))}"]`
+  );
   if (res?.ok || res?.error === 'ALREADY_EXISTS') {
     if (res.ok) showToast(t('feedAddedSuccess', { title: res.feed?.title || df.url }));
     else showToast(t('feedAlreadyExists'));
-    paintDetectedButton(btn, true);
+    const target = liveBtn();
+    if (target) paintDetectedButton(target, true, df.title);
     const key = feedDedupeKey(df.url);
     // Until a read proves otherwise, remember the confirmation: any repaint that cannot re-read
     // the store (the flags fast path below) must keep this row subscribed.
@@ -384,7 +404,8 @@ els.detectedList.addEventListener('click', async (e) => {
   }
   // Every failure path restores the button to its clickable 订阅 state, or the user would be
   // left with a disabled control that never retries.
-  paintDetectedButton(btn, false);
+  const failedBtn = liveBtn();
+  if (failedBtn) paintDetectedButton(failedBtn, false, df.title);
   const limitMessage = feedLimitMessage(res?.error, MAX_FEEDS);
   if (limitMessage) {
     showToast(limitMessage);

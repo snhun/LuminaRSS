@@ -4,6 +4,7 @@
  * Zero DOMParser dependency so it runs identically in Chromium MV3 Service Workers,
  * Firefox MV3 Event Pages, browser UI pages, and Node.js tests.
  */
+import { fnv1a } from './hash.js';
 
 const NAMED_ENTITIES = {
   amp: '&',
@@ -534,13 +535,7 @@ function buildItemId(idBase, guid, link, fallbackKey) {
   // the title-based fallback key was used instead. Editing the title then re-added the article.
   const stable = asText(guid).trim() || asText(link).trim();
   const key = stable || fallbackKey;
-  let hash = 2166136261;
-  const full = `${idBase}::${key}`;
-  for (let i = 0; i < full.length; i++) {
-    hash ^= full.charCodeAt(i);
-    hash = Math.imul(hash, 16777619);
-  }
-  return `art_${(hash >>> 0).toString(36)}`;
+  return `art_${fnv1a(`${idBase}::${key}`)}`;
 }
 
 /**
@@ -622,20 +617,30 @@ function maskCdata(xml) {
  */
 export function discoverFeedsFromHtml(html, baseUrl) {
   if (!html || typeof html !== 'string') return [];
-  // The `<head>` window is found with two linear scans, not a lazy regex.
+  // The `<head>` window is found with linear scans, not a lazy regex.
   //
   // `/<head\b[^>]*>([\s\S]*?)<\/head>/i` rescans to the end of the document at *every* `<head`
   // when the closing tag is missing, so a hostile page of unclosed `<head` elements was
   // quadratic — 234 KB took 2.6 s, and this runs in the worker on the 5 MB body of a page that
-  // failed to parse as a feed. `indexOf` from a fixed start is linear; the fallback window is the
-  // same one the old code used for a page with no `<head>` at all.
-  const headOpen = html.search(/<head\b[^>]*>/i);
+  // failed to parse as a feed.
+  //
+  // Replacing the *body* search with `indexOf` left the opener itself quadratic: `[^>]*` happily
+  // crosses `<`, so at every `<head` with no `>` after it the scan runs to EOF and backtracks
+  // before retrying at the next occurrence. Measured on `<head` repeated: 19 KB 21 ms, 39 KB
+  // 84 ms, 78 KB 335 ms, 156 KB 1 366 ms — 4× per doubling, i.e. ~25 minutes at the 5 MB
+  // ceiling, on the subscribe path where the body did not parse as a feed.
+  //
+  // The quoted-value shape below bounds the run to one tag (a tag body never contains `<`), and
+  // the search is anchored to `<head` followed by a real tag delimiter so `<header>` is not it.
+  const headTagRe = /<head(?=[\s/>])((?:[^>"'<]|"[^"]*"|'[^']*')*)>/i;
+  const headMatch = headTagRe.exec(html);
+  const headOpen = headMatch ? headMatch.index : -1;
   let scope;
   if (headOpen < 0) {
     scope = html.slice(0, 32_768);
   } else {
     const headClose = html.indexOf('</head>', headOpen);
-    const headTagEnd = html.indexOf('>', headOpen) + 1;
+    const headTagEnd = headOpen + headMatch[0].length;
     scope = headClose > headTagEnd
       ? html.slice(headTagEnd, headClose)
       : html.slice(headTagEnd, headTagEnd + 32_768);
@@ -799,9 +804,15 @@ function parseAtom(xml, feedUrl, maxItems, idBase) {
   const fallbackKey = makeFallbackKeyer();
   forEachBlock(masked, 'entry', maxItems, (block) => {
     // Same rule as the header: read tags from the masked block, restore only the values.
-    const title = clampText(restore(firstTagText(block, ['title'])) || 'Untitled', MAX_TITLE_CHARS);
-    const guid = restore(firstTagText(block, ['id']));
-    const links = extractTags(block, 'link');
+    //
+    // `<source>` describes the *original* feed of a republished entry and carries its own
+    // `<title>`, `<link>` and `<id>`. The tag readers are name-based and depth-blind, so an
+    // aggregator entry (`<source><title>Original Blog</title></source>` before the entry's own
+    // title) was titled after the source feed instead of the article. Dropped before reading.
+    const entry = block.replace(/<source(?=[\s/>])[\s\S]*?<\/source\s*>/gi, '');
+    const title = clampText(restore(firstTagText(entry, ['title'])) || 'Untitled', MAX_TITLE_CHARS);
+    const guid = restore(firstTagText(entry, ['id']));
+    const links = extractTags(entry, 'link');
     const chosenLink = pickAlternateLink(links);
     const rawLink = restore(chosenLink?.attrs?.href || chosenLink?.text || '');
     const link = resolveUrl(rawLink, siteUrl || feedUrl);
@@ -843,11 +854,27 @@ function parseRss(xml, feedUrl, maxItems, idBase) {
   // Masked, not restored: markup inside a CDATA `<description>` is text, and restoring the
   // region before reading tags let it hijack `<title>`/`<link>` (see `maskCdata`).
   const headerXml = firstItemIdx >= 0 ? masked.slice(0, firstItemIdx) : masked;
-  const feedTitle = clampText(restore(firstTagText(headerXml, ['title'])) || feedUrl, MAX_TITLE_CHARS);
-  const siteUrl = resolveUrl(restore(firstTagText(headerXml, ['link'])), feedUrl);
-  const description = restore(firstTagText(headerXml, ['description']));
+  // Read the channel's own fields, not "the first tag of that name anywhere in the header".
+  //
+  // `<image>` is required by RSS 2.0 to carry a `<title>`, `<link>` and `<url>` of its own, and
+  // `<textInput>` carries a `<title>`/`<description>`/`<link>` too. The tag readers are
+  // name-based and depth-blind, so a channel whose `<image>` (or `<textInput>`) precedes its
+  // `<link>` reported the *image's* address as the site: the feed's `siteUrl` was overwritten on
+  // every refresh, its favicon came from another host, relative article links resolved against
+  // the wrong domain (`/a` became `https://cdn.test/a`), and the reader used that base for the
+  // relative links and images inside every article body. Dropping the sub-blocks before reading
+  // the channel fields fixes all four; `imageBlock` is captured first because it is the only
+  // legitimate reader of them.
+  const channelBlock = extractTags(headerXml, 'channel')[0]?.inner || headerXml;
+  const imageBlock = extractTags(channelBlock, 'image')[0]?.inner || '';
+  const header = channelBlock.replace(
+    /<(image|textInput|textinput|cloud|skipHours|skipDays)(?=[\s/>])[\s\S]*?<\/\1\s*>/gi,
+    ''
+  );
+  const feedTitle = clampText(restore(firstTagText(header, ['title'])) || feedUrl, MAX_TITLE_CHARS);
+  const siteUrl = resolveUrl(restore(firstTagText(header, ['link'])), feedUrl);
+  const description = restore(firstTagText(header, ['description']));
 
-  const imageBlock = extractTags(headerXml, 'image')[0]?.inner || '';
   const icon = resolveUrl(restore(firstTagText(imageBlock, ['url'])), siteUrl || feedUrl);
 
   const items = [];
@@ -935,18 +962,49 @@ function classifyRoot(root) {
  */
 function findRootElement(text) {
   if (!text) return '';
-  // No `^` anchor. With it the pattern could only ever match at index 0, so the loop below ran
-  // exactly once and a prolog with two constructs (`<?xml?><!-- … --><!DOCTYPE …>`) stopped the
-  // scan on the second one — leaving a comment's own text as the "root element". A feed whose
-  // licence blurb contains `<br>` was then rejected as "Unsupported feed format" forever.
-  const prolog = /<\?[\s\S]*?\?>|<!DOCTYPE[^>[]*(?:\[[\s\S]*?\])?\s*>|<!--[\s\S]*?-->/gi;
-  // The leading whitespace `^` used to absorb is skipped once, here.
+  // A cursor walk, not a lazy-star alternation.
+  //
+  // The pattern this replaces was `/<\?[\s\S]*?\?>|<!DOCTYPE…|<!--[\s\S]*?-->/gi` re-run from an
+  // advancing `lastIndex`. Each alternative restarts at *every* unterminated opener and scans to
+  // the end of the document, so the cost is quadratic in the number of markers — the exact class
+  // `stripXmlComments` was rewritten to avoid (see its comment above), left behind here. This
+  // runs on the *whole* body, up to the 5 MB download ceiling, whenever the root element is not
+  // inside the 8 KB fast-path window. Measured: `<!--` × 16 000 (62 KB) 134 ms, × 32 000
+  // 525 ms — 4× per doubling, i.e. minutes at the ceiling, inside the MV3 worker, on every
+  // refresh of that feed. `<!DOCTYPE` × 16 000 (140 KB) took 2.4 s.
+  //
+  // Every construct is skipped with `indexOf` from a cursor that only moves forward, so the walk
+  // is linear for any input.
   let from = /^\s*/.exec(text)[0].length;
   for (;;) {
-    prolog.lastIndex = from;
-    const skipped = prolog.exec(text);
-    if (!skipped || skipped.index !== from) break;
-    from = prolog.lastIndex;
+    if (text.startsWith('<?', from)) {
+      const end = text.indexOf('?>', from + 2);
+      if (end === -1) return '';
+      from = end + 2;
+      continue;
+    }
+    if (text.startsWith('<!--', from)) {
+      const end = text.indexOf('-->', from + 4);
+      if (end === -1) return '';
+      from = end + 3;
+      continue;
+    }
+    if (text.startsWith('<!DOCTYPE', from) || text.startsWith('<!doctype', from)) {
+      // A DOCTYPE may carry an internal subset whose `>` characters are legal: skip to the
+      // matching `]` first, then to the closing `>`.
+      let i = from + 9;
+      let depth = 0;
+      for (; i < text.length; i += 1) {
+        const ch = text[i];
+        if (ch === '[') depth += 1;
+        else if (ch === ']') depth -= 1;
+        else if (ch === '>' && depth <= 0) break;
+      }
+      if (i >= text.length) return '';
+      from = i + 1;
+      continue;
+    }
+    break;
   }
   const match = /<([a-zA-Z_][\w:.-]*)[\s/>]/.exec(text.slice(from));
   return match ? match[1] : '';

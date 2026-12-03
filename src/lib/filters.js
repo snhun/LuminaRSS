@@ -5,6 +5,7 @@
  * Uses WeakMap-backed lowercase field caching so evaluating thousands of articles
  * across multiple rules stays fast with minimal allocations.
  */
+import { fnv1a } from './hash.js';
 
 const VALID_FILTER_ACTIONS = new Set(['hide', 'markRead', 'star', 'highlight']);
 const VALID_FILTER_FIELDS = new Set(['all', 'title', 'author']);
@@ -318,6 +319,18 @@ function firstAtomRanges(body) {
  */
 function lastAtomRanges(body) {
   let end = body.length;
+  // A *nullable* trailing atom means the group can stop before it, so the split point is not
+  // the atom's own character set at all: the repeat can hand over wherever it likes.
+  //
+  // This reported the ranges of the atom the quantifier was attached to, so `[A-Za-z]+\s?`
+  // looked like "letters" and `(?:[A-Za-z]+\s?){10}z` was accepted as a regex because `\s`
+  // does not overlap letters. With the optional space *absent* from the title every repetition
+  // can stop anywhere in one unbroken letter run, which is exactly the ambiguity the split test
+  // exists to find. Measured on a title of one letter repeated: 278 ms at 24 characters,
+  // 1 197 ms at 32, 16 197 ms at 40 — i.e. never returning at the parser's 512-character cap.
+  // "Everything" is the conservative answer, and it is the correct one: an atom that can match
+  // nothing imposes no constraint on where the previous repetition ends.
+  if (isNullableTail(body)) return ANY_RANGES;
   // Strip the trailing quantifier (`+`, `*`, `?`, `{n,m}`) and a lazy marker.
   if (end > 0 && body[end - 1] === '?') end -= 1;
   const brace = /\{(\d+)(?:,(\d*))?\}$/.exec(body.slice(0, end));
@@ -330,11 +343,74 @@ function lastAtomRanges(body) {
     if (open === -1) return null;
     return classRanges(body.slice(open + 1, last));
   }
-  if (body[last] === ')') return null;
+  // A body that ends in `)` is a *group*, and a quantifier on it repeats whatever the group
+  // matches — so the split point is decided by the group's own edges, not by "unknown".
+  //
+  // Returning null here (which `rangesOverlap` reads as "overlaps everything", so it looked
+  // conservative) only helped when `canSplitRun` was reached at all. It was not: the caller
+  // first asks `endsWithVariableAtom`, which looks at the last *character* and saw `)`, so
+  // `((a+)){10}z` skipped the whole split test and compiled as a regex — 373 ms at 24
+  // characters, 1 156 ms at 32, 15 393 ms at 40, while the unwrapped `(a+){10}z` is correctly
+  // refused. One extra pair of parentheses was enough to get a catastrophic rule into the store.
+  if (body[last] === ')') {
+    const open = matchingGroupStart(body, last);
+    if (open === -1) return null;
+    return lastAtomRanges(body.slice(open + 1, last));
+  }
   if (last > 0 && body[last - 1] === '\\') return escapeRanges(body[last]);
   const ch = body[last];
   if ('.*+?{|^$'.includes(ch)) return null;
   return [[ch.charCodeAt(0), ch.charCodeAt(0)]];
+}
+
+/**
+ * Is the last atom of `body` optional, i.e. can the body stop before consuming it?
+ *
+ * `a?`, `a*`, `a{0,3}` and `(a)?` are; `a+`, `a{2,3}`, `ab` are not. `{0,}` is the `*` case.
+ * @param {string} body
+ */
+function isNullableTail(body) {
+  if (!body) return false;
+  let tail = body;
+  // A lazy marker does not change how much is consumed.
+  if (tail.endsWith('?') && /[+*}]/.test(tail[tail.length - 2] || '')) tail = tail.slice(0, -1);
+  if (tail.endsWith('*')) return true;
+  // `{0}` and `{0,n}` are nullable; `{1}` and `{2,3}` are not. The minimum is what decides.
+  const brace = /\{(\d+)(?:,(\d*))?\}$/.exec(tail);
+  if (brace) return Number(brace[1]) === 0;
+  return tail.endsWith('?');
+}
+
+/**
+ * Index of the `(` that opens the group closed by the `)` at `closeIndex`, or -1.
+ * Scans backwards, skipping escapes and character classes, so `[)]` and `\)` are not counted.
+ * @param {string} body
+ * @param {number} closeIndex
+ */
+function matchingGroupStart(body, closeIndex) {
+  let depth = 0;
+  for (let i = closeIndex; i >= 0; i -= 1) {
+    const ch = body[i];
+    // A character class is opaque: its brackets and parens are members, not structure.
+    if (ch === ']') {
+      let open = i - 1;
+      while (open > 0 && body[open] !== '[') {
+        open -= body[open] === '\\' ? 2 : 1;
+      }
+      if (open >= 0 && body[open] === '[') i = open;
+      continue;
+    }
+    if (ch === '\\') {
+      i -= 1;
+      continue;
+    }
+    if (ch === ')') depth += 1;
+    else if (ch === '(') {
+      depth -= 1;
+      if (depth === 0) return i;
+    }
+  }
+  return -1;
 }
 
 /** Do two range lists share at least one character? Unknown input counts as "yes". */
@@ -371,6 +447,17 @@ function canSplitRun(inner) {
 function endsWithVariableAtom(inner) {
   let body = String(inner || '');
   if (!body) return false;
+  // A body that ends in a group is decided by that group's own last atom.
+  //
+  // This looked only at the final *character*, so `((a+)){10}z` ended in `)` and was answered
+  // "no variable atom" — which skipped the split test entirely and let the pattern compile as a
+  // regex (373 ms at 24 characters, 15 393 ms at 40), while the unwrapped `(a+){10}z` is refused.
+  // One redundant pair of parentheses was all it took.
+  if (body.endsWith(')')) {
+    const open = matchingGroupStart(body, body.length - 1);
+    if (open === -1) return false;
+    return endsWithVariableAtom(body.slice(open + 1, -1));
+  }
   // A lazy marker (`+?`, `*?`, `{2,3}?`) does not change how much the quantifier consumes.
   if (body.endsWith('?') && /[+*}]/.test(body[body.length - 2] || '')) {
     body = body.slice(0, -1);
@@ -397,15 +484,128 @@ function hasUnsafeFlatRun(body, sites) {
   // and the four-group spelling took 23 s: the guard's own worst case, reachable from one stored
   // rule, which is exactly what this function exists to prevent.
   const singles = sites.filter((site) => site.kind === 'single');
+  // A quantifier that can match nothing (`\s*`, `#?`, `x{0,2}`) is not a split point of its
+  // own: it belongs to the gap between the repeats that really consume. Leaving it in the chain
+  // made the run reset at every one of them — `a+\s*a+\s*a+b` has three unbounded `a+` repeats
+  // with only whitespace between them (the documented 586 ms shape) and it came back as a
+  // regex, because `a` and `\s` do not overlap.
+  const chain = singles.filter((site) => !isNullableSite(body, site));
   let run = 1;
-  for (let i = 1; i < singles.length; i += 1) {
-    const required = requiredCharsBetween(
-      body.slice(singles[i - 1].quantEnd, singles[i].atomStart)
-    );
-    run = required === 0 ? run + 1 : 1;
+  for (let i = 1; i < chain.length; i += 1) {
+    const gap = body.slice(chain[i - 1].quantEnd, chain[i].atomStart);
+    if (gapRequiresChar(gap)) {
+      run = 1;
+      continue;
+    }
+    // A zero-width gap only extends the run when the two quantifiers can consume the *same*
+    // characters. That is the difference between the shipped digest rule and a bomb:
+    // `\s*#?\s*\d+` has the same zero-width `#?` gap as `[a-z]+[0-9]?[a-z]+…`, but its chain
+    // stops at `\d+` because a digit is not whitespace. Counting gaps alone made the digest
+    // rule look like a three-deep run (it is two, and that is why it is safe), while
+    // `/[a-z]+[0-9]?[a-z]+[0-9]?[a-z]+[0-9]?[a-z]+z/` — four overlapping repeats separated by
+    // nullable atoms — compiled as a real regex and cost 260 ms at 80 characters, 894 ms at
+    // 160 and 23 s at 320, i.e. never returning at the parser's 512-character title cap.
+    const prev = firstAtomRanges(body.slice(chain[i - 1].atomStart, chain[i - 1].quantEnd));
+    const next = firstAtomRanges(body.slice(chain[i].atomStart, chain[i].quantEnd));
+    run = rangesOverlap(prev, next) ? run + 1 : 1;
     if (run >= UNSAFE_FLAT_RUN) return true;
   }
 
+  return false;
+}
+
+/**
+ * Can this quantifier match nothing at all?
+ * `*`, `{0,}`, `{0,3}` and `?`-style zero counts can; `+` and `{n,}` with n > 0 cannot.
+ * @param {string} body
+ * @param {{atomStart: number, quantEnd: number}} site
+ */
+function isNullableSite(body, site) {
+  const quant = body.slice(site.quantEnd - 1, site.quantEnd);
+  if (quant === '*') return true;
+  const open = body.lastIndexOf('{', site.quantEnd);
+  if (open >= site.atomStart) {
+    const brace = /^\{(\d+)(?:,(\d*))?\}/.exec(body.slice(open, site.quantEnd));
+    if (brace) return Number(brace[1]) === 0;
+  }
+  return false;
+}
+
+/**
+ * Does this gap between two quantifiers force the input to contain at least one character?
+ *
+ * Walks atoms rather than characters: `[0-9]?`, `\d*` and `(?:x)?` are *nullable*, so they
+ * impose no constraint on where the neighbouring repeats can split a run — but the previous
+ * implementation stripped the `?` as "structure" and then counted the atom's own text as
+ * required, which is why four `[a-z]+` separated by `[0-9]?` looked safe.
+ *
+ * `\b` counts as required (it is a real boundary and ordinary patterns rely on it); `\B` is
+ * zero-width and was already handled by the caller's strip.
+ *
+ * @param {string} gap
+ * @returns {boolean}
+ */
+function gapRequiresChar(gap) {
+  let i = 0;
+  while (i < gap.length) {
+    const ch = gap[i];
+    // A class is a single atom and must be read as one: treating its `[` as structure (the
+    // first version of this walk did) left its members to be scanned as literals, so `[0-9]?`
+    // read as "0 is required" and the nullable separator counted as a real one again.
+    if (ch === '[') {
+      let j = i + 1;
+      if (gap[j] === '^') j += 1;
+      if (gap[j] === ']') j += 1;
+      while (j < gap.length && gap[j] !== ']') j += gap[j] === '\\' ? 2 : 1;
+      if (j >= gap.length) return true;
+      const rest = gap.slice(j + 1);
+      if (rest.startsWith('?') || rest.startsWith('*')) {
+        i = j + 2;
+        continue;
+      }
+      const brace = /^\{(\d+)(?:,(\d*))?\}/.exec(rest);
+      if (brace && Number(brace[1]) === 0) {
+        i = j + 1 + brace[0].length;
+        continue;
+      }
+      return true;
+    }
+    // Group punctuation, quantifier modifiers, alternation, anchors and whitespace never
+    // require a character of their own.
+    if ('(){}}?:|^$*+'.includes(ch)) {
+      i += 1;
+      continue;
+    }
+    let atomEnd = i + 1;
+    if (ch === '\\') {
+      const code = gap[i + 1] || '';
+      atomEnd = i + 2;
+      // `\B` is a zero-width non-boundary: it constrains nothing.
+      if (code === 'B') {
+        i = atomEnd;
+        continue;
+      }
+      // `\b` is a real boundary; every other escape is one consuming atom.
+      if (code === 'b') return true;
+    } else if (/\s/.test(ch)) {
+      i += 1;
+      continue;
+    }
+    // What follows the atom decides whether it is nullable.
+    const rest = gap.slice(atomEnd);
+    if (rest.startsWith('?') || rest.startsWith('*')) {
+      i = atomEnd + 1;
+      continue;
+    }
+    const brace = /^\{(\d+)(?:,(\d*))?\}/.exec(rest);
+    if (brace) {
+      const min = Number(brace[1]);
+      i = atomEnd + brace[0].length;
+      if (min === 0) continue;
+      return true;
+    }
+    return true;
+  }
   return false;
 }
 
@@ -642,13 +842,7 @@ export function getArticleSearchText(article) {
 
 /** FNV-1a over the rule's own content, so a repaired id survives a page reload. */
 function ruleIdFrom(pattern, field, action, feedId) {
-  let hash = 2166136261;
-  const seed = `${pattern}\u0001${field}\u0001${action}\u0001${feedId}`;
-  for (let i = 0; i < seed.length; i++) {
-    hash ^= seed.charCodeAt(i);
-    hash = Math.imul(hash, 16777619);
-  }
-  return `rule_${(hash >>> 0).toString(36)}`;
+  return `rule_${fnv1a(`${pattern}\u0001${field}\u0001${action}\u0001${feedId}`)}`;
 }
 
 /**

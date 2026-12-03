@@ -143,6 +143,38 @@ await tick(20);
 assert.deepEqual(missing, { ok: false }, 'an unknown id is reported, not swallowed');
 assert.equal(byId('currentViewTitle').textContent, before, 'and the current section stays put');
 
+// ---------------------------------------------------------------- a jump out of the Filtered section
+// `viewShowsArticle('hidden', …)` answered `true` for *any* article, which `jumpToArticle` read as
+// "this section can list it" — so a popup click on a visible article while the reader sat on
+// 被过滤 kept that section: the pane opened the article, the list still held only hidden rows,
+// nothing was selected, the header still described the hidden section, and the reply said
+// `ok: true` so the caller did not even navigate. The next `j` then selected a hidden article the
+// pane was not showing.
+{
+  // Park the reader on the Filtered section first.
+  const hiddenNav = byId('appShell').querySelector('.nav-item[data-view="hidden"]');
+  hiddenNav.dispatchEvent({ type: 'click' });
+  await tick(30);
+  assert.equal(activeView(), 'hidden', 'premise: the reader is on the Filtered section');
+  // Whatever is selected there now (an earlier section left `hid` open), the target below is a
+  // *visible* article, which this section can never list.
+  assert.deepEqual(selectedId(), ['hid'], 'premise: the Filtered card is the one selected');
+
+  const jump = await deliver({ type: 'SELECT_ARTICLE', articleId: 'other' });
+  await tick(30);
+  assert.deepEqual(jump, { ok: true }, 'the jump reports success');
+  assert.equal(activeView(), 'all', 'and it leaves the Filtered section, which cannot show a visible article');
+  assert.equal(byId('currentViewTitle').textContent, '全部文章');
+  assert.deepEqual(selectedId(), ['other'], 'with the target actually selected in the list');
+  assert.equal(byId('readerTitle').textContent, '另一篇', 'and open in the pane');
+  // The header must describe the list that is on screen, not the section left behind.
+  assert.equal(
+    byId('listCount').textContent,
+    '2',
+    'the header counts the section the list is actually showing'
+  );
+}
+
 // ---------------------------------------------------------------- opening view on a reused tab
 // `applyOpeningView` is one-shot: it runs at the page's first load and never again. A reader tab
 // that was already open therefore ignored the "start on unread" preference, so the popup's
@@ -253,4 +285,4 @@ assert.equal(byId('currentViewTitle').textContent, before, 'and the current sect
   assert.deepEqual(selectedId(), ['other'], 'and the target is selected in the new section');
 }
 
-console.log('DEEP LINK SMOKE PASSED: ?article= boot, SELECT_ARTICLE jumps (visible + rule-hidden), the current section is kept when it can show the target, unknown ids, opening view on a reused tab.');
+console.log('DEEP LINK SMOKE PASSED: ?article= boot, SELECT_ARTICLE jumps (visible + rule-hidden), the current section is kept when it can show the target and left for All Articles when it cannot (including out of 被过滤), unknown ids, opening view on a reused tab.');

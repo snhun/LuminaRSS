@@ -337,166 +337,187 @@ function addFeed(payload) {
 async function addFeedOnce({ url, title, folder }) {
   // `feed://` and the podcast spellings are accepted here too: the OPML importer has always
   // rewritten them, and a URL pasted from an older reader should not be rejected as invalid.
+  //
+  // The payload is untrusted: a non-string (`{url: {toString: 1}}`, a page script) reached
+  // `String(raw)` inside `normalizeFeedUrl` and threw "Cannot convert object to primitive value",
+  // which the handler's catch-all forwarded to the user as the error text. Anything that is not a
+  // string is simply not a URL.
+  if (typeof url !== 'string') throw new Error('INVALID_URL');
   let cleanUrl = normalizeFeedInputUrl(url);
   if (!/^https?:\/\//i.test(cleanUrl)) {
     throw new Error('INVALID_URL');
   }
-  const initialState = await getStorageState();
-  // Report the more specific outcome first: re-adding an existing feed at the cap is
-  // "already subscribed", not "limit reached".
-  if (initialState.feeds.some((f) => isSameFeedUrl(f, cleanUrl))) {
-    throw new Error('ALREADY_EXISTS');
-  }
-  if (initialState.feeds.length >= MAX_FEEDS) {
-    throw new Error(limitError(initialState.feeds));
-  }
-
-  let res = await fetchFeedRaw(cleanUrl);
-  let parsed;
+  // A subscribe can outlive the MV3 idle timer on its own.
+  //
+  // The refresh path has kept a worker alive since it was written (`startWorkerKeepAlive`), but
+  // this path did not: it touches an extension API for the state read below and then performs one
+  // to four fetches (the URL, plus up to `MAX_DISCOVER_CANDIDATES` advertised feeds) with no API
+  // activity at all. Chrome stops a service worker after ~30 s without one, and the per-fetch
+  // budgets are 15 s for headers and 90 s for a body — so a slow site URL or one 5 MB feed on a
+  // slow link was killed mid-add: nothing was stored, and the popup reported
+  // `contextInvalidated` ("the extension was reloaded"), which invites a retry that repeats the
+  // whole download.
+  const stopKeepAlive = startWorkerKeepAlive();
   try {
-    // The response URL (after redirects) is the base for relative item links; the *requested*
-    // address is the salt for item ids, because it is the value stored as `idBase` below.
-    //
-    // Those two must be the same string. Salting with the post-redirect URL while storing the
-    // pre-redirect one made the very first refresh re-ingest the whole feed: `buildItemId` hashes
-    // `${idBase}::${key}`, so every id computed at subscribe time (`final.example`) differed from
-    // the ones the next refresh computed (`start.example`), and every article was stored a second
-    // time under a fresh id — a doubled library, a doubled unread badge, and half the retention
-    // window wasted. Any http→https hop or CDN move triggered it.
-    const requestedUrl = canonicalUrlOf(res, cleanUrl);
-    parsed = parseFeed(res.text, requestedUrl, undefined, cleanUrl);
-  } catch (parseErr) {
-    const discovered = discoverFeedsFromHtml(res.text, res.finalUrl || cleanUrl);
-    if (discovered.length === 0) throw parseErr;
-
-    let lastErr = parseErr;
-    for (const candidate of discovered.slice(0, MAX_DISCOVER_CANDIDATES)) {
-      try {
-        const candRes = await fetchFeedRaw(candidate.url);
-        const candUrl = canonicalUrlOf(candRes, candidate.url);
-        // Same rule as above, and in the same order: the address that will be stored as
-        // `idBase` is fixed *before* the parse, so the salt and the stored identity agree.
-        cleanUrl = normalizeFeedUrl(candidate.url);
-        parsed = parseFeed(candRes.text, candUrl, undefined, cleanUrl);
-        res = candRes;
-        lastErr = null;
-        break;
-      } catch (err) {
-        lastErr = err;
-      }
-    }
-    if (lastErr) throw lastErr;
-  }
-
-  return await enqueueStateMutation(async () => {
-    const freshState = await getStorageState();
-    const canonicalUrl = canonicalUrlOf(res, cleanUrl);
-    // No `.toLowerCase()` here: `feedDedupeKey` already lower-cases the *host* and deliberately
-    // keeps the path's case, because `/RSS` and `/rss` are different addresses on a
-    // case-sensitive server. Lower-casing the whole URL made a genuinely different feed look
-    // like a duplicate and refused the subscription.
-    if (freshState.feeds.some((f) => isSameFeedUrl(f, cleanUrl) || isSameFeedUrl(f, canonicalUrl))) {
+    const initialState = await getStorageState();
+    // Report the more specific outcome first: re-adding an existing feed at the cap is
+    // "already subscribed", not "limit reached".
+    if (initialState.feeds.some((f) => isSameFeedUrl(f, cleanUrl))) {
       throw new Error('ALREADY_EXISTS');
     }
-    if (freshState.feeds.length >= MAX_FEEDS) {
-      throw new Error(limitError(freshState.feeds));
+    if (initialState.feeds.length >= MAX_FEEDS) {
+      throw new Error(limitError(initialState.feeds));
     }
 
-    const feedId = uniqueFeedId(canonicalUrl, freshState.feeds);
-    const feedObj = {
-      id: feedId,
-      url: canonicalUrl,
-      // Item ids are salted with this and never rewritten, so a later redirect cannot
-      // re-key (and duplicate) the whole back catalogue.
+    let res = await fetchFeedRaw(cleanUrl);
+    let parsed;
+    try {
+      // The response URL (after redirects) is the base for relative item links; the *requested*
+      // address is the salt for item ids, because it is the value stored as `idBase` below.
       //
-      // It is the address the user *asked for*, not the post-redirect one. `url` follows the
-      // redirect so later fetches go straight to the real location; `idBase` is an identity, and
-      // storing the redirect target here meant the popup's "已订阅" comparison (which looks at
-      // `url` and `idBase` only) could not see the address the page actually advertises — the
-      // row offered 订阅 again, re-downloaded the feed and then answered "该订阅源已在列表中".
-      // The OPML importer has always stored the requested address for the same reason.
-      idBase: cleanUrl,
-      title: textOrEmpty(title) || parsed.title || cleanUrl,
-      customTitle: Boolean(textOrEmpty(title)),
-      siteUrl: parsed.siteUrl || '',
-      folder: textOrEmpty(folder),
-      icon: getFaviconUrl(parsed.siteUrl, canonicalUrl, parsed.icon),
-      etag: res.etag || '',
-      lastModified: res.lastModified || '',
-      lastFetched: Date.now(),
-      lastError: '',
-      failCount: 0,
-    };
+      // Those two must be the same string. Salting with the post-redirect URL while storing the
+      // pre-redirect one made the very first refresh re-ingest the whole feed: `buildItemId` hashes
+      // `${idBase}::${key}`, so every id computed at subscribe time (`final.example`) differed from
+      // the ones the next refresh computed (`start.example`), and every article was stored a second
+      // time under a fresh id — a doubled library, a doubled unread badge, and half the retention
+      // window wasted. Any http→https hop or CDN move triggered it.
+      const requestedUrl = canonicalUrlOf(res, cleanUrl);
+      parsed = parseFeed(res.text, requestedUrl, undefined, cleanUrl);
+    } catch (parseErr) {
+      const discovered = discoverFeedsFromHtml(res.text, res.finalUrl || cleanUrl);
+      if (discovered.length === 0) throw parseErr;
 
-    const maxPerFeed = freshState.settings.maxArticlesPerFeed || DEFAULT_MAX_ARTICLES_PER_FEED;
-    const compiledRules = compileFilterRules(freshState.filterRules, freshState.settings);
-    // A subscription whose whole catalogue is older than the cleanup window would otherwise
-    // report every item as new and then lose all of them at the next cleanup.
-    const addPruneDays = Number(freshState.settings.autoPruneDays) || 0;
-    const addPruneCutoff = addPruneDays > 0
-      ? Date.now() - addPruneDays * 24 * 60 * 60 * 1000
-      : 0;
-    const seenIds = new Set();
-    const dedupedItems = [];
-    for (const item of parsed.items) {
-      if (seenIds.has(item.id)) continue;
-      seenIds.add(item.id);
-      // A tombstone means this article was deleted on purpose earlier; the feed still lists
-      // it, so adding it back would silently undo that.
-      if (isGraveArticle(item.id, freshState.articleGraves)) continue;
-      dedupedItems.push(item);
-    }
-    dedupedItems.sort((a, b) => (b.publishedAt || 0) - (a.publishedAt || 0));
-
-    // Ingestion rules run *before* the age cutoff, for the same reason as in the refresh merge:
-    // an `auto-star` rule pins the article, and the cleanup this cutoff mirrors keeps pinned
-    // articles. Testing the cutoff first discarded exactly the items a rule had just claimed.
-    const newBodies = {};
-    const keptItems = [];
-    for (const item of dedupedItems.slice(0, maxPerFeed)) {
-      const art = {
-        id: item.id,
-        feedId,
-        title: item.title,
-        link: item.link,
-        excerpt: makeExcerpt(item.summary || item.content),
-        author: item.author || '',
-        publishedAt: item.publishedAt || Date.now(),
-        read: false,
-        starred: false,
-      };
-      applyIngestionRules(art, compiledRules);
-      if (addPruneCutoff > 0
-        && Number(art.publishedAt) > 0
-        && Number(art.publishedAt) < addPruneCutoff
-        && !isPinnedArticle(art)) {
-        continue;
+      let lastErr = parseErr;
+      for (const candidate of discovered.slice(0, MAX_DISCOVER_CANDIDATES)) {
+        try {
+          const candRes = await fetchFeedRaw(candidate.url);
+          const candUrl = canonicalUrlOf(candRes, candidate.url);
+          // Same rule as above, and in the same order: the address that will be stored as
+          // `idBase` is fixed *before* the parse, so the salt and the stored identity agree.
+          cleanUrl = normalizeFeedUrl(candidate.url);
+          parsed = parseFeed(candRes.text, candUrl, undefined, cleanUrl);
+          res = candRes;
+          lastErr = null;
+          break;
+        } catch (err) {
+          lastErr = err;
+        }
       }
-      if (item.content) newBodies[item.id] = item.content;
-      keptItems.push(art);
+      if (lastErr) throw lastErr;
     }
-    const newArticles = keptItems;
 
-    const feeds = [...freshState.feeds, feedObj];
-    const articles = [...newArticles, ...freshState.articles].sort(
-      (a, b) => (b.publishedAt || 0) - (a.publishedAt || 0)
-    );
-    const saved = await saveFeedsAndArticles(
-      feeds, articles, newBodies, false, freshState.filterRules
-    );
-    // Count what the write actually kept, not what it was asked to store.
-    //
-    // A quota-recovery stage can drop rows, and it tombstones them so they can never be
-    // re-ingested; reporting the pre-drop number then described articles that do not exist and
-    // never will. `mergeFeedResults` has always done this check; the subscribe path was the one
-    // place that answered from its own array. (`newCount` from ADD_FEED is not read by either UI
-    // today, so this is an API-correctness fix rather than a wrong toast.)
-    const savedIds = saved.length < articles.length ? new Set(saved.map((a) => a.id)) : null;
-    const keptNew = savedIds
-      ? newArticles.filter((a) => savedIds.has(a.id)).length
-      : newArticles.length;
-    return { feed: feedObj, newCount: keptNew };
-  });
+    return await enqueueStateMutation(async () => {
+      const freshState = await getStorageState();
+      const canonicalUrl = canonicalUrlOf(res, cleanUrl);
+      // No `.toLowerCase()` here: `feedDedupeKey` already lower-cases the *host* and deliberately
+      // keeps the path's case, because `/RSS` and `/rss` are different addresses on a
+      // case-sensitive server. Lower-casing the whole URL made a genuinely different feed look
+      // like a duplicate and refused the subscription.
+      if (freshState.feeds.some((f) => isSameFeedUrl(f, cleanUrl) || isSameFeedUrl(f, canonicalUrl))) {
+        throw new Error('ALREADY_EXISTS');
+      }
+      if (freshState.feeds.length >= MAX_FEEDS) {
+        throw new Error(limitError(freshState.feeds));
+      }
+
+      const feedId = uniqueFeedId(canonicalUrl, freshState.feeds);
+      const feedObj = {
+        id: feedId,
+        url: canonicalUrl,
+        // Item ids are salted with this and never rewritten, so a later redirect cannot
+        // re-key (and duplicate) the whole back catalogue.
+        //
+        // It is the address the user *asked for*, not the post-redirect one. `url` follows the
+        // redirect so later fetches go straight to the real location; `idBase` is an identity, and
+        // storing the redirect target here meant the popup's "已订阅" comparison (which looks at
+        // `url` and `idBase` only) could not see the address the page actually advertises — the
+        // row offered 订阅 again, re-downloaded the feed and then answered "该订阅源已在列表中".
+        // The OPML importer has always stored the requested address for the same reason.
+        idBase: cleanUrl,
+        title: textOrEmpty(title) || parsed.title || cleanUrl,
+        customTitle: Boolean(textOrEmpty(title)),
+        siteUrl: parsed.siteUrl || '',
+        folder: textOrEmpty(folder),
+        icon: getFaviconUrl(parsed.siteUrl, canonicalUrl, parsed.icon),
+        etag: res.etag || '',
+        lastModified: res.lastModified || '',
+        lastFetched: Date.now(),
+        lastError: '',
+        failCount: 0,
+      };
+
+      const maxPerFeed = freshState.settings.maxArticlesPerFeed || DEFAULT_MAX_ARTICLES_PER_FEED;
+      const compiledRules = compileFilterRules(freshState.filterRules, freshState.settings);
+      // A subscription whose whole catalogue is older than the cleanup window would otherwise
+      // report every item as new and then lose all of them at the next cleanup.
+      const addPruneDays = Number(freshState.settings.autoPruneDays) || 0;
+      const addPruneCutoff = addPruneDays > 0
+        ? Date.now() - addPruneDays * 24 * 60 * 60 * 1000
+        : 0;
+      const seenIds = new Set();
+      const dedupedItems = [];
+      for (const item of parsed.items) {
+        if (seenIds.has(item.id)) continue;
+        seenIds.add(item.id);
+        // A tombstone means this article was deleted on purpose earlier; the feed still lists
+        // it, so adding it back would silently undo that.
+        if (isGraveArticle(item.id, freshState.articleGraves)) continue;
+        dedupedItems.push(item);
+      }
+      dedupedItems.sort((a, b) => (b.publishedAt || 0) - (a.publishedAt || 0));
+
+      // Ingestion rules run *before* the age cutoff, for the same reason as in the refresh merge:
+      // an `auto-star` rule pins the article, and the cleanup this cutoff mirrors keeps pinned
+      // articles. Testing the cutoff first discarded exactly the items a rule had just claimed.
+      const newBodies = {};
+      const keptItems = [];
+      for (const item of dedupedItems.slice(0, maxPerFeed)) {
+        const art = {
+          id: item.id,
+          feedId,
+          title: item.title,
+          link: item.link,
+          excerpt: makeExcerpt(item.summary || item.content),
+          author: item.author || '',
+          publishedAt: item.publishedAt || Date.now(),
+          read: false,
+          starred: false,
+        };
+        applyIngestionRules(art, compiledRules);
+        if (addPruneCutoff > 0
+          && Number(art.publishedAt) > 0
+          && Number(art.publishedAt) < addPruneCutoff
+          && !isPinnedArticle(art)) {
+          continue;
+        }
+        if (item.content) newBodies[item.id] = item.content;
+        keptItems.push(art);
+      }
+      const newArticles = keptItems;
+
+      const feeds = [...freshState.feeds, feedObj];
+      const articles = [...newArticles, ...freshState.articles].sort(
+        (a, b) => (b.publishedAt || 0) - (a.publishedAt || 0)
+      );
+      const saved = await saveFeedsAndArticles(
+        feeds, articles, newBodies, false, freshState.filterRules
+      );
+      // Count what the write actually kept, not what it was asked to store.
+      //
+      // A quota-recovery stage can drop rows, and it tombstones them so they can never be
+      // re-ingested; reporting the pre-drop number then described articles that do not exist and
+      // never will. `mergeFeedResults` has always done this check; the subscribe path was the one
+      // place that answered from its own array. (`newCount` from ADD_FEED is not read by either UI
+      // today, so this is an API-correctness fix rather than a wrong toast.)
+      const savedIds = saved.length < articles.length ? new Set(saved.map((a) => a.id)) : null;
+      const keptNew = savedIds
+        ? newArticles.filter((a) => savedIds.has(a.id)).length
+        : newArticles.length;
+      return { feed: feedObj, newCount: keptNew };
+    });
+  } finally {
+    stopKeepAlive();
+  }
 }
 
 /**
@@ -637,6 +658,15 @@ function mergeFeedResults(fetchResults, { final = true } = {}) {
 
     let newCount = 0;
     let visibleNewCount = 0;
+    // Per-feed split of the two counts above.
+    //
+    // A single-feed ↻ that rides along with an in-flight whole-list run is answered with that
+    // run's result, so a click on one row used to report the whole library's numbers — and, if
+    // any *other* feed had failed, a failure toast naming a subscription the user never touched
+    // (`refreshSummary(res, 1)` compares the error count against a total of 1). Keeping the
+    // split here lets `refreshFeeds` project the reply down to the feed that was asked for.
+    const newByFeed = new Map();
+    const visibleNewByFeed = new Map();
     // Articles this merge considers new; turned into counts only once the write has settled.
     const newArticlesKept = [];
     let articlesMutated = false;
@@ -961,7 +991,11 @@ function mergeFeedResults(fetchResults, { final = true } = {}) {
       for (const art of newArticlesKept) {
         if (savedIds && !savedIds.has(art.id)) continue;
         newCount += 1;
-        if (!art.read && !isArticleHidden(art, compiledRules)) visibleNewCount += 1;
+        newByFeed.set(art.feedId, (newByFeed.get(art.feedId) || 0) + 1);
+        if (!art.read && !isArticleHidden(art, compiledRules)) {
+          visibleNewCount += 1;
+          visibleNewByFeed.set(art.feedId, (visibleNewByFeed.get(art.feedId) || 0) + 1);
+        }
       }
       maintained = final;
     } else if (feedsMutated) {
@@ -973,7 +1007,7 @@ function mergeFeedResults(fetchResults, { final = true } = {}) {
       // without being stored.
     }
 
-    return { totalNew: newCount, visibleNewCount, maintained };
+    return { totalNew: newCount, visibleNewCount, maintained, newByFeed, visibleNewByFeed };
   });
 }
 
@@ -1046,6 +1080,10 @@ async function refreshFeedsJob(targetFeedId = null, isBackground = false, option
   let totalNew = 0;
   let notifyCount = 0;
   let deferredMaintenance = false;
+  // Per-feed split of the run's counts, so a single-feed caller that rides along can be answered
+  // with its own feed's numbers instead of the whole library's.
+  const newByFeed = new Map();
+  const visibleNewByFeed = new Map();
   // Which subscriptions this run actually fetched. A single-feed refresh that arrives while a
   // whole-list run is in flight rides along with it, and that is only correct when this run
   // really covers the feed — a scheduled run skips feeds in back-off and can be cut short by the
@@ -1072,6 +1110,12 @@ async function refreshFeedsJob(targetFeedId = null, isBackground = false, option
     const merged = await mergeFeedResults(results, { final });
     totalNew += merged.totalNew;
     notifyCount += merged.visibleNewCount;
+    for (const [feedId, n] of merged.newByFeed || []) {
+      newByFeed.set(feedId, (newByFeed.get(feedId) || 0) + n);
+    }
+    for (const [feedId, n] of merged.visibleNewByFeed || []) {
+      visibleNewByFeed.set(feedId, (visibleNewByFeed.get(feedId) || 0) + n);
+    }
     // A final batch that skipped maintenance leaves the same debt a non-final one does.
     if (!merged.maintained) deferredMaintenance = true;
   }
@@ -1109,8 +1153,12 @@ async function refreshFeedsJob(targetFeedId = null, isBackground = false, option
     cooling,
     notifyEnabled: Boolean(initialState.settings.notifyNew),
     // Consumed by `refreshFeeds()` to decide whether a concurrent single-feed refresh can ride
-    // along with this run or has to start its own.
+    // along with this run or has to start its own — and, when it does, to answer with that
+    // feed's own counts and errors instead of the run's.
     fetchedIds,
+    newByFeed,
+    visibleNewByFeed,
+    errorsByFeed: new Map(errors.map((e) => [e.feedId, e])),
   };
 }
 
@@ -1166,7 +1214,29 @@ function refreshFeeds(targetFeedId = null, isBackground = false, options = {}) {
       return activeFullRefresh.then((result) => {
         const covered = Array.isArray(result?.fetchedIds)
           && result.fetchedIds.includes(targetFeedId);
-        if (covered) return result;
+        // Projected down to the feed that was asked for.
+        //
+        // The run's object describes the whole library: `newCount` is every feed's new articles
+        // and `errors` is every feed that failed. Handing it back verbatim made a click on one
+        // row report another feed's numbers, and — because `refreshSummary(res, 1)` compares the
+        // error count against a total of 1 — a failure toast naming a subscription the user
+        // never touched whenever some *other* feed in the run had failed, or a "N new articles"
+        // count the clicked feed did not contribute to.
+        if (covered) {
+          const only = (map) => (map instanceof Map ? (map.get(targetFeedId) || 0) : 0);
+          const feedError = result?.errorsByFeed instanceof Map
+            ? result.errorsByFeed.get(targetFeedId)
+            : null;
+          return {
+            ...result,
+            newCount: only(result.newByFeed),
+            visibleNewCount: only(result.visibleNewByFeed),
+            errors: feedError ? [feedError] : [],
+            // A single-feed request is never skipped and is exempt from the back-off.
+            skipped: 0,
+            cooling: 0,
+          };
+        }
         // Re-enter `refreshFeeds`, not `runRefreshFeeds`.
         //
         // The fallback used to start the job directly, which skipped the `activeFeedRefreshes`
@@ -1438,17 +1508,21 @@ function deleteFeed(feedId) {
     // A *built-in* rule's feed override outlives the feed otherwise: the edit still carries
     // the dead id, the rule matches nothing, and the panel relabels it "all feeds".
     const builtinEdits = state.settings.builtinRuleEdits;
-    // Built fresh rather than mutated in place: `sanitizeSettings` hands back a copy, so
-    // editing that object would never reach the store.
-    const nextBuiltinEdits = {};
+    // Only the entries this delete actually rewrites are sent.
+    //
+    // `saveSettings` reconciles `builtinRuleEdits` entry by entry (see `mergeBuiltinRuleEdits`),
+    // and posting the *whole* map — with this job's pre-click snapshot for every rule it did not
+    // touch — is what made that merge useless: an `UPDATE_SETTINGS` from the reader landing
+    // between this job's snapshot and its write was silently reverted by the stale copy. Sending
+    // just the changed keys makes the two writes order-independent, exactly like the per-key
+    // `builtinRuleState` patch the reader already sends.
+    const builtinEditPatch = {};
     let settingsChanged = false;
     if (builtinEdits && typeof builtinEdits === 'object') {
       for (const [ruleId, edit] of Object.entries(builtinEdits)) {
         if (edit && edit.feedId === feedId) {
-          nextBuiltinEdits[ruleId] = { ...edit, feedId: '' };
+          builtinEditPatch[ruleId] = { ...edit, feedId: '' };
           settingsChanged = true;
-        } else {
-          nextBuiltinEdits[ruleId] = edit;
         }
       }
     }
@@ -1466,9 +1540,16 @@ function deleteFeed(feedId) {
       await saveFilterRules(nextRules);
     }
     if (settingsChanged) {
-      await saveSettings({ builtinRuleEdits: nextBuiltinEdits });
+      await saveSettings({ builtinRuleEdits: builtinEditPatch });
     }
     await saveFeedsAndArticles(nextFeeds, nextArticles, null, true, nextRules);
+    // Run again, now that the feed is really gone. `forgetFeedGraves` is idempotent and cheap
+    // (it writes only when something matched), and the window between the two calls is exactly
+    // the one the comment above documents: an MV3 eviction or a save that fails every stage
+    // leaves the feed and its articles stored while the tombstones protecting earlier cleanups
+    // are already gone — so the next refresh re-ingests those articles as brand-new unread items
+    // and announces them. Doing it on both sides of the write closes the mirror of that window.
+    await forgetFeedGraves(feedId);
     return { deleted: true };
   });
 }
@@ -1570,7 +1651,16 @@ async function initBackground() {
       repairStoredSettings(),
       repairStoredFilterRules(),
     ]);
-    await configureAlarm(settings.refreshInterval);
+    // Re-read the interval instead of using the boot snapshot.
+    //
+    // `configureAlarm` is careful to treat the stored alarm as the source of truth, but the
+    // *period* it applies came from a snapshot taken before two queued reads. An
+    // `UPDATE_SETTINGS` landing in that window was written to the store and then silently
+    // undone on the alarm side: the settings panel read "every 60 minutes" while the worker kept
+    // firing every 30, until the next boot or the next interval change. One single-key read
+    // closes it, and this runs only on install/startup.
+    const live = await getSettings();
+    await configureAlarm(live.refreshInterval);
     await applyClickAction(settings.clickAction);
     // Body sweep and badge run against a fresh read taken *inside* the storage write queue.
     //
@@ -1729,6 +1819,19 @@ extApi.runtime.onMessage.addListener((message, sender, sendResponse) => {
             break;
           }
           if (!message.rules.every((rule) => rule && typeof rule === 'object' && !Array.isArray(rule))) {
+            reply({ ok: false, error: 'INVALID_RULES' });
+            break;
+          }
+          // Well-*shaped* rows that sanitise away are still a malformed message, not an
+          // instruction to delete every rule.
+          //
+          // `sanitizeFilterRules` drops a row without a usable pattern, so `rules: [{foo: 1}]`
+          // passed the shape check above, sanitised to `[]`, was written, and the reply said
+          // `ok: true` — the user's whole rule set gone. This is the same hole the shape check
+          // closed for `rules: [null]`; a payload that carries rows but yields none is that
+          // hole one level down. Not reachable from the shipped UI (it refuses an empty pattern
+          // and always posts the full array), but the cost when a caller gets it wrong is total.
+          if (message.rules.length > 0 && sanitizeFilterRules(message.rules).length === 0) {
             reply({ ok: false, error: 'INVALID_RULES' });
             break;
           }

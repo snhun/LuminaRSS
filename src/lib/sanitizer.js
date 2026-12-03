@@ -484,6 +484,39 @@ function findTag(html, from) {
           gluedName,
         };
       }
+      // Trailing whitespace before the close (`<br />`, `<img a="1" />`, `<p a="1" >`) still
+      // closes the tag.
+      //
+      // `ATTR_NAME_RE` consumes the whole `[\s/]+` run and then *requires* a name character, so
+      // a space before `>`/`/>` is neither a name nor a close: the scan fell through to the
+      // "unparseable attributes" branch below, which returns the tag flagged `suspect`, and
+      // `transformTags` then deleted it whole. That silently removed every self-closing tag
+      // WordPress and most CMSs emit — `<img … />` vanished from the article, `<br />` was
+      // dropped and its two neighbouring lines of prose ran together ("Line oneLine two"), and
+      // `<p class="lead" >` lost the element while its `</p>` stayed behind as visible text.
+      // The excerpt is computed in plain-text mode, where a suspect tag still contributes a
+      // space, so the list preview looked fine and the damage only showed on opening the item.
+      //
+      // Skipped here (rather than letting `ATTR_NAME_RE` match) so the whitespace run is not
+      // mistaken for a name separator with an empty name: the tag closes, and the attributes
+      // are the text up to where the whitespace starts.
+      if (isSpaceCode(ch)) {
+        let k = j;
+        while (k < html.length && isSpaceCode(html.charCodeAt(k))) k += 1;
+        const slashClose = html.charCodeAt(k) === CHAR_SLASH && html.charCodeAt(k + 1) === CHAR_GT;
+        if (html.charCodeAt(k) === CHAR_GT || slashClose) {
+          return {
+            kind: 'start',
+            start: i,
+            end: slashClose ? k + 2 : k + 1,
+            name: nameMatch[0],
+            attrs: html.slice(attrStart, j),
+            selfClose: slashClose ? '/' : '',
+            suspect,
+            gluedName,
+          };
+        }
+      }
       // A `<` inside an attribute run means the markup is broken. A browser ends a bare value
       // there, so the rest of this "tag" is really text to it; trusting the scan past that point
       // is what let a handler in a later attribute survive. The tag is still consumed to its
@@ -630,7 +663,33 @@ function transformTags(html, baseUrl, plainText) {
     cursor = tag.end;
     tag = findTag(html, cursor);
   }
-  parts.push(html.slice(cursor));
+  // The tail is text, minus any construct that can only be a tag that never closed.
+  //
+  // `findTag` returns null exactly when nothing it recognises as a tag starts at or after
+  // `cursor` — but that covers two very different situations: an unterminated `<img …` (a
+  // browser discards it at EOF, and the string may hold a handler attribute), and a literal
+  // `<` in prose ("1 < 2", "a < b"), which is ordinary text the reader must keep.
+  //
+  // Emitting the whole remainder verbatim put raw markup into stored text:
+  // `makeExcerpt('<p>Hello</p><img src=x onerror=alert(1)<')` stored
+  // `Hello <img src=x onerror=alert(1)<` as the article's excerpt. Nothing executed (the
+  // tokenizer drops an unterminated tag at EOF, and the DOM pass strips it anyway), but the
+  // file's own invariant is "nothing is passed through unexamined", and a handler attribute in
+  // stored text is what it forbids. Cutting at the first `<` unconditionally was the opposite
+  // mistake: it truncated "1 < 2" to "1 ". So the cut happens only at a `<` the scanner would
+  // have tried to read as a tag — a declaration (`<!`, `<?`), an end tag (`</`) or a name.
+  const rest = html.slice(cursor);
+  let cut = -1;
+  for (let k = rest.indexOf('<'); k !== -1; k = rest.indexOf('<', k + 1)) {
+    const next = rest.charCodeAt(k + 1);
+    const startsTag = next === CHAR_BANG || next === CHAR_QUESTION || next === CHAR_SLASH
+      || (next >= 65 && next <= 90) || (next >= 97 && next <= 122);
+    if (startsTag) {
+      cut = k;
+      break;
+    }
+  }
+  parts.push(cut === -1 ? rest : rest.slice(0, cut));
   return parts.join('');
 }
 

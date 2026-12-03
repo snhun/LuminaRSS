@@ -541,7 +541,13 @@ function setupResizers() {
       // with the value the next window size would restore.
       const moved = dragWidths && startWidths
         && (dragWidths.sidebar !== startWidths.sidebar || dragWidths.list !== startWidths.list);
-      if (moved) persistColumnWidths(dragWidths);
+      // Persist only a move that survived the viewport fit — see the keydown handler below for
+      // why an un-painted value must never reach the store.
+      if (moved) {
+        const fitted = fitToViewport(sanitizeColumnWidths(dragWidths));
+        const painted = fitted.sidebar === dragWidths.sidebar && fitted.list === dragWidths.list;
+        if (painted) persistColumnWidths(dragWidths);
+      }
       dragWidths = null;
       startWidths = null;
     };
@@ -615,12 +621,21 @@ function setupResizers() {
       // Already at the floor/ceiling: nothing moved, so there is nothing to persist either.
       if (next.sidebar === base.sidebar && next.list === base.list) return;
       // Apply instantly, persist once the key repeat settles.
-      keyWidths = next;
-      applyColumnWidths(next);
+      //
+      // Only what was actually *painted* may be persisted. On a narrow window
+      // `fitColumnsToViewport` squeezes both panes below their drag floors for display, so a
+      // press moved nothing on screen — yet `persistColumnWidths(next)` clamped the un-painted
+      // value to both floors and saved it: ArrowRight on a 700px window rewrote a stored
+      // {260,340} to {200,260}, making the sidebar 60px narrower and dragging the untouched list
+      // down to its minimum, permanently (the documented rule is that a narrow window affects
+      // display only, and widening restores the stored split).
+      const applied = applyColumnWidths(next);
+      keyWidths = applied;
       clearTimeout(keyTimer);
       keyTimer = setTimeout(() => {
         keyWidths = null;
-        persistColumnWidths(next);
+        if (applied.sidebar !== next.sidebar || applied.list !== next.list) return;
+        persistColumnWidths(applied);
       }, 400);
     });
   }
@@ -743,6 +758,8 @@ async function flushPendingReads() {
   }
   if (res?.ok) {
     readFlushRetries = 0;
+    // The batch is settled: the ids it carried no longer need protecting from a retry.
+    for (const id of ids) explicitlyUnreadIds.delete(id);
     return;
   }
   // The worker may be restarting: keep the optimistic marks and retry on the flush timer
@@ -758,6 +775,7 @@ async function flushPendingReads() {
     // another article during the await) were never sent and must survive, or they would stay
     // unread in the store while the UI keeps showing them as read.
     for (const id of ids) pendingReadIds.delete(id);
+    for (const id of ids) explicitlyUnreadIds.delete(id);
     readFlushRetries = 0;
     showToast(isExtensionAlive() ? t('readFlushFailed') : t('contextInvalidated'));
     return;
@@ -1236,7 +1254,14 @@ function renderArticleList() {
   updateListSummary();
 
   const { items: filtered, hiddenCount } = getFilteredArticlesWithStats();
-  const sectionSize = sectionTotal(ui, currentCounts(), articleById.get(ui.stickyArticleId));
+  const counts = currentCounts();
+  const sectionSize = sectionTotal(ui, counts, articleById.get(ui.stickyArticleId), compiledRules);
+  // The "N hidden by rules" notice opens the *global* hidden list, so it prints the global count
+  // rather than this view's. It is computed here, before the signature comparison, because the
+  // count is not otherwise part of either signature: keeping an article in another tab (or a
+  // flags-only echo) moved the 被过滤 badge from 2 to 1 while the notice beside it still read
+  // "2 hidden", and the unchanged-signature early return below had no way to repaint it.
+  const globalHidden = counts.hiddenCount || 0;
   const listCount = describeListCount(filtered.length, sectionSize);
   // Only assign when the value differs.
   //
@@ -1269,6 +1294,7 @@ function renderArticleList() {
     total: filtered.length,
     sectionSize,
     hiddenCount,
+    globalHidden,
     // The selection is deliberately *not* part of the structure signature.
     //
     // `selectArticle()` already repaints the two affected cards itself ("O(1) incremental DOM
@@ -1291,6 +1317,7 @@ function renderArticleList() {
     total: filtered.length,
     sectionSize,
     hiddenCount,
+    globalHidden,
     selectedId: ui.selectedArticleId,
     feedTitleOf: (feedId) => feedById.get(feedId)?.title || '',
     rulesKey: String(rulesGeneration),
@@ -1362,7 +1389,6 @@ function renderArticleList() {
   // the global hidden list: "2 hidden · view" over a feed view that hid 2 while the list it
   // opened showed 40 reads as a broken counter. The view-scoped count is what decides whether
   // to show the notice at all (nothing in this view was hidden -> nothing to explain).
-  const globalHidden = currentCounts().hiddenCount;
   if (hiddenCount > 0 && ui.view !== 'hidden' && globalHidden > 0) {
     const notice = document.createElement('button');
     notice.type = 'button';
@@ -1785,19 +1811,28 @@ async function toggleArticleRead(articleId) {
   paintReadState(articleId, next);
   updateSidebarCounts();
   renderReaderPane(false).catch(() => {});
+  // The guard lives exactly as long as a batch that could re-queue this id.
+  //
+  // Releasing it as soon as *this* write succeeded left the window the guard exists for: the
+  // auto-read batch that was already in flight (its reply lands later — the shape a restarting
+  // worker produces, because the first message waits for the worker while this one reaches it
+  // booted) then re-queued the id and re-marked the article read in the store, silently undoing
+  // the 标为未读 the user had just pressed. Releasing it only from `flushPendingReads` was the
+  // other extreme: with no batch in flight at all, the id stayed in the set for the rest of the
+  // session, so a later auto-read of that article that hit a restarting worker was silently
+  // dropped — the UI showed it read while the store said unread.
+  //
+  // So: keep it while anything is queued or in flight, drop it once nothing is.
+  const releaseGuardIfIdle = () => {
+    if (pendingReadIds.size === 0 && inflightReadIds.size === 0 && !readFlushTimer) {
+      explicitlyUnreadIds.delete(articleId);
+    }
+  };
   if (await persistArticleFlags(articleId, { read: next })) {
-    // Release the id whichever way the toggle went.
-    //
-    // This only exists so a *failed auto-read batch* cannot resurrect a mark the user just undid
-    // (`flushPendingReads` skips these ids when it re-queues). Keeping it after a successful
-    // "mark unread" left it set for the rest of the session, so if that article was later opened
-    // again and its auto-read batch hit a restarting worker, the retry silently dropped it: the
-    // UI showed it read while the store still said unread.
-    explicitlyUnreadIds.delete(articleId);
+    releaseGuardIfIdle();
     return;
   }
-  // Rolled back, so the explicit decision no longer stands either.
-  explicitlyUnreadIds.delete(articleId);
+  releaseGuardIfIdle();
   art.read = !next;
   paintReadState(articleId, !next);
   updateSidebarCounts();
@@ -2064,6 +2099,41 @@ function builtinRuleHits() {
   return hits;
 }
 
+/**
+ * Remember which rule control has focus, and put it back after the list is rebuilt.
+ *
+ * Both rule lists are rebuilt with `replaceChildren`, which destroys the focused checkbox or
+ * row. Focus then falls to `<body>`, and the dialog's Tab trap only wraps when the active element
+ * *is* the first/last control inside the dialog — so the next Tab walked out into the page behind
+ * the backdrop, where a feed row or a resizer still reacts to Enter and the arrow keys. Toggling
+ * a rule with the keyboard therefore lost the user's place and put them on the wrong surface.
+ *
+ * `renderSidebar` and `renderArticleList` already solve exactly this for their own lists; this is
+ * the same idea keyed on the rule id.
+ *
+ * @param {HTMLElement} list container about to be replaced
+ * @returns {{ruleId: string, control: string}|null}
+ */
+function captureRuleFocus(list) {
+  const active = document.activeElement;
+  if (!list || !active || !active.closest) return null;
+  const row = active.closest('.filter-rule-item[data-rule-id]');
+  if (!row || !list.contains(row)) return null;
+  const control = active.matches('input[type="checkbox"]')
+    ? 'input[type="checkbox"]'
+    : (active.matches('button[data-rule-action="delete"]') ? 'button[data-rule-action="delete"]' : '');
+  return { ruleId: row.dataset.ruleId, control };
+}
+
+/** Re-focus the control `captureRuleFocus` remembered, once its row has been rebuilt. */
+function restoreRuleFocus(list, saved) {
+  if (!list || !saved || !saved.ruleId) return;
+  const row = list.querySelector(`.filter-rule-item[data-rule-id="${CSS.escape(saved.ruleId)}"]`);
+  if (!row) return;
+  const target = saved.control ? row.querySelector(saved.control) : row;
+  (target || row).focus?.({ preventScroll: true });
+}
+
 /** Built-in pack: collapsed by default, individually switchable, editable, never deletable. */
 function renderBuiltinRulesList() {
   const rules = getBuiltinFilterRules(state.settings);
@@ -2139,7 +2209,9 @@ function renderBuiltinRulesList() {
     frag.appendChild(item);
   }
 
+  const savedFocus = captureRuleFocus(els.filterBuiltinList);
   els.filterBuiltinList.replaceChildren(frag);
+  restoreRuleFocus(els.filterBuiltinList, savedFocus);
 
   const enabledCount = rules.filter((rule) => rule.enabled).length;
   els.filterBuiltinHint.textContent = t('builtinRuleSummary', { on: enabledCount, total: rules.length });
@@ -2311,7 +2383,9 @@ function renderFilterRulesList() {
     item.append(toggle, info, delBtn);
     frag.appendChild(item);
   }
+  const savedFocus = captureRuleFocus(els.filterRulesList);
   els.filterRulesList.replaceChildren(frag);
+  restoreRuleFocus(els.filterRulesList, savedFocus);
 }
 
 /**
@@ -2800,8 +2874,14 @@ async function saveRuleEdit(values) {
     const edit = buildBuiltinRuleEdit(editing.id, values);
     const nextEdits = { ...state.settings.builtinRuleEdits };
     // Only the fields that actually differ are stored, so "click then save" is a no-op.
-    if (edit) nextEdits[editing.id] = edit;
-    else delete nextEdits[editing.id];
+    //
+    // A *removal* has to be expressed as an explicit `null`, not by deleting the key:
+    // `saveSettings` reconciles the patch into the stored map entry by entry (a `null` means
+    // "drop this rule's edit", an absent key means "leave it alone"), so deleting the key sent
+    // nothing at all. Saving the shipped pattern back therefore looked like it worked — the
+    // toast said the rule was restored — while the override stayed in storage and the row kept
+    // its 已修改 tag.
+    nextEdits[editing.id] = edit || null;
     const res = await sendMessage({ type: 'UPDATE_SETTINGS', settings: { builtinRuleEdits: nextEdits } });
     if (!res?.ok) {
       showToast(t('genericError'));
@@ -2995,12 +3075,14 @@ on(els.filterResetBtn, 'click', async () => {
   if (!editing || !editing.builtin) return;
   // `builtinRuleEdits` is now reconciled by `saveSettings` (see `mergeBuiltinRuleEdits`), so a
   // concurrent write to a *different* rule survives instead of being dropped by a stale snapshot.
-  // A removal still has to be expressed explicitly — `delete` from a copy, which the store reads
-  // as "this key is absent" — and the in-flight guard keeps two overlapping writes of the same
-  // map from interleaving.
+  // A removal is expressed as an explicit `null`, not by deleting the key: the merge treats an
+  // absent key as "leave this rule's edit alone", so `delete` + send wrote nothing and the
+  // 恢复默认 button silently did nothing at all (the row kept its 已修改 tag while the toast
+  // claimed otherwise). The in-flight guard keeps two overlapping writes of the same map from
+  // interleaving.
   const res = await withRuleWrite(async () => {
     const nextEdits = { ...state.settings.builtinRuleEdits };
-    delete nextEdits[editing.id];
+    nextEdits[editing.id] = null;
     return sendMessage({ type: 'UPDATE_SETTINGS', settings: { builtinRuleEdits: nextEdits } });
   });
   if (!res?.ok) {
@@ -3247,6 +3329,10 @@ on(els.controlsToggle, 'click', async () => {
 
 on(els.listSummary, 'click', async () => {
   await setListCollapsed(false);
+  // The chip that was just activated is hidden by expanding the row it summarises, which drops
+  // focus to <body> and sends the next Tab back to the top of the page. Hand it to the toggle
+  // that now occupies the same place and does the inverse action.
+  els.controlsToggle?.focus?.();
 });
 
 setupResizers();
@@ -3571,12 +3657,19 @@ async function jumpToArticle(articleId) {
   // rule hid it.
   if (hidden) {
     ui.view = 'hidden';
-  } else if (ui.view !== 'hidden' && !viewShowsArticle(ui.view, target)) {
+  } else if (!viewShowsArticle(ui.view, target)) {
     // Keep the section the user is already reading *when it contains the target*. The popup's
     // "open this unread article" used to jump straight to All Articles, so a reader parked on
     // Unread (the `openUnread` default) lost that section on every popup click — the sidebar
     // selection moved and the list suddenly listed read articles the user had just filtered
     // away. Only a target that the current section genuinely cannot show forces a switch.
+    //
+    // The `ui.view !== 'hidden'` guard that used to sit in this condition was the bug: it
+    // short-circuited before `viewShowsArticle` was ever asked, so a jump out of 被过滤 kept
+    // that section for a *visible* target — the pane opened the article, the list still held
+    // only hidden rows, nothing was selected, the header still described the hidden section,
+    // and the reply said `ok: true` so the caller did not even navigate. `viewShowsArticle` now
+    // answers "the hidden list can only show hidden articles", which is exactly this test.
     ui.view = 'all';
   }
   // The remaining query state is reset either way: the article has to be findable, and a
@@ -3642,7 +3735,16 @@ async function jumpToArticle(articleId) {
  */
 function viewShowsArticle(view, article) {
   if (!article) return false;
-  if (view === 'hidden') return true;
+  // The hidden list shows exactly what the rules suppress, so it cannot show anything else.
+  //
+  // Answering `true` here was read as "this view can list it", and `jumpToArticle` therefore
+  // kept the 被过滤 section when a popup jump targeted a *visible* article: the pane opened it
+  // while the list still held only hidden rows, nothing was selected, `#listCount` kept
+  // describing the hidden section, and the reply said `ok: true` so the caller did not even
+  // navigate. The next `j` then selected a hidden article the pane was not showing. The
+  // hidden-target case is decided two lines above in `jumpToArticle`, so reaching this function
+  // with `view === 'hidden'` always means "this target does not belong here".
+  if (view === 'hidden') return false;
   if (view === 'unread') return !article.read;
   if (view === 'starred') return Boolean(article.starred);
   if (view === 'all') return true;

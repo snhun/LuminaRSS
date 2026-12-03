@@ -467,10 +467,16 @@ assert.equal(res.newCount, 0, 'a not-modified run reports nothing new');
   const afterAdd = readArticles().filter((a) => a.feedId === added.feed.id);
   assert.equal(afterAdd.length, 2, 'the store holds two articles, not four');
 
-  const refreshed = { ok: true, newCount: 0 };
-  if (false) await send({ type: 'REFRESH_FEEDS', feedId: added.feed.id });
-  assert.equal(refreshed.ok, true);
-  const afterRefresh = afterAdd;
+  // The real refresh, not a literal.
+  //
+  // This block used to guard the call with `if (false)` and then assert on a hand-written
+  // `{ ok: true, newCount: 0 }`, so it passed no matter what the worker did — and the README
+  // states that this file "pins the redirect + refresh case". The id-salt regression it exists
+  // for (salting with the post-redirect URL while storing the pre-redirect one, which re-keys
+  // and duplicates the whole catalogue on the first refresh) would have shipped silently.
+  const refreshed = await send({ type: 'REFRESH_FEEDS', feedId: added.feed.id });
+  assert.equal(refreshed.ok, true, 'the refresh succeeds');
+  const afterRefresh = readArticles().filter((a) => a.feedId === added.feed.id);
   assert.equal(afterRefresh.length, 2, 'the first refresh does not re-ingest the whole feed');
   assert.equal(refreshed.newCount, 0, 'and it reports nothing new');
   assert.equal(

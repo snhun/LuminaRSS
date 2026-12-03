@@ -76,8 +76,9 @@ jobs:
           echo "version=$VER" >> "$GITHUB_OUTPUT"
           echo "### 流光 RSS v$VER" >> "$GITHUB_STEP_SUMMARY"
 
-      # `npm test` runs all 17 suites, `tests/build.test.mjs` included (it is in the package
-      # script), so a separate build-test step only ran the same suite a second time.
+      # `npm test` runs every suite in the package script, `tests/build.test.mjs` included, so a
+      # separate build-test step would only run the same suite a second time. The count is not
+      # repeated here on purpose: it drifts (it said 17 long after there were 20).
       - run: npm test
 
       # 版本号已被 Resolve 步收紧成「纯数字 + 点」，没有 shell 元字符可注入，直接内插即可；

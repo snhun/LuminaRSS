@@ -66,14 +66,25 @@ globalThis.chrome = {
         // would replace the whole `builtinRuleState` map and hide the very race the concurrent
         // toggle test exists to catch.
         const patch = message.settings || {};
+        const stored = store.get('settings') || {};
+        // `builtinRuleEdits` is reconciled entry by entry, exactly like `saveSettings()` does:
+        // an explicit `null` removes that rule's override, an absent key leaves it alone. A
+        // shallow spread here would hide the "恢复默认 does nothing" defect this mock exists to
+        // be able to catch.
+        const edits = { ...(stored.builtinRuleEdits || {}) };
+        for (const [ruleId, edit] of Object.entries(patch.builtinRuleEdits || {})) {
+          if (edit === null) delete edits[ruleId];
+          else if (edit && typeof edit === 'object') edits[ruleId] = edit;
+        }
         const next = {
-          ...store.get('settings'),
+          ...stored,
           ...patch,
-          columnWidths: { ...(store.get('settings').columnWidths || {}), ...(patch.columnWidths || {}) },
+          columnWidths: { ...(stored.columnWidths || {}), ...(patch.columnWidths || {}) },
           builtinRuleState: {
-            ...(store.get('settings').builtinRuleState || {}),
+            ...(stored.builtinRuleState || {}),
             ...(patch.builtinRuleState || {}),
           },
+          builtinRuleEdits: edits,
         };
         store.set('settings', next);
         return { ok: true, settings: next };
