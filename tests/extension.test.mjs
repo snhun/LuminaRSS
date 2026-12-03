@@ -1396,6 +1396,33 @@ assert.equal(
   'no separate changelog file: the body is the introduction, history lives in the commits'
 );
 assert.match(releaseNotes, /lumina-rss-reader-chromium-v<版本>\.zip/, 'release notes list the packaged assets');
+// The body is published verbatim as every release's description, so anything that changes per
+// version makes the versions disagree with each other. That is not hypothetical: a per-round
+// "本版修复" section grew the file to 78 bullets, and the same 「主要功能」 paragraph then read
+// "Firefox 128+" on v1.0.0 and "Firefox 140+" on v1.0.6 — a reader could not tell which
+// requirement was current. The constraint is therefore on the section list itself.
+{
+  const sections = [...releaseNotes.matchAll(/^## (.+)$/gm)].map((m) => m[1]);
+  assert.deepEqual(
+    sections,
+    ['简介', '主要功能', '关于版本', '安装', '本次附件', '使用提示'],
+    'the release body is a fixed introduction: adding a per-version section breaks the invariant'
+  );
+  assert.ok(
+    !/本版修复|本次更新|更新日志/.test(releaseNotes),
+    'no accumulated changelog: history belongs to the commit log'
+  );
+  // The version number appears only where the workflow substitutes it.
+  assert.ok(
+    !/\bv?\d+\.\d+\.\d+\b/.test(releaseNotes.replace(/<版本>/g, '')),
+    'the body must not hard-code a release number'
+  );
+  // …and the one runtime requirement it states must be the current one.
+  assert.match(releaseNotes, /Firefox 140\+/, 'the stated Firefox floor matches the manifest');
+}
+// The sync job exists so "change it once, change it everywhere" is an action, not a habit.
+assert.match(workflowYml, /sync_all_releases/, 'the run form can sync the body to every release');
+assert.match(workflowYml, /gh release edit "\$TAG" --notes-file/, 'and does it with gh release edit');
 assert.match(workflowYml, /RELEASE_NOTES\.md/, 'releases must read the bilingual notes file');
 assert.match(workflowYml, /--notes-file "\$NOTES"/, 'releases must publish the rendered notes file');
 assert.match(workflowYml, /s\/<版本>\/\$\{VER\}\/g/, 'release notes must have the version substituted');
