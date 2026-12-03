@@ -253,15 +253,29 @@ export async function detectActiveTabFeeds() {
         // Anything else is only a guess, so it has to look like a feed by path as well.
         const FEED_PATH_RE = /(^|\/)(feed|rss|atom|index\.xml|feed\.xml|rss\.xml|atom\.xml|feed\.json)\/?$/i;
         const MAX = 8;
+        // Every one of these strings is chosen by the *page*, and it crosses into the popup.
+        //
+        // Without a cap, eight `<a href="/feed" title="…">` (or one anchor wrapping the whole
+        // body, whose `textContent` becomes the title) carried tens of megabytes into the popup's
+        // renderer on a single toolbar click — no code execution, but a frozen or killed popup.
+        // The caps are the same ones the parser applies to the same fields on the way in.
+        const MAX_TITLE = 512;
+        const MAX_URL = 4096;
+        const MAX_TYPE = 64;
+        const clamp = (value, limit) => String(value ?? '').slice(0, limit);
         const seen = new Set();
         const found = [];
         const add = (href, title, type) => {
           if (found.length >= MAX || !href) return;
           try {
-            const abs = new URL(href, document.baseURI).href;
-            if (!/^https?:\/\//i.test(abs) || seen.has(abs)) return;
+            const abs = new URL(clamp(href, MAX_URL), document.baseURI).href;
+            if (!/^https?:\/\//i.test(abs) || abs.length > MAX_URL || seen.has(abs)) return;
             seen.add(abs);
-            found.push({ url: abs, title: (title || '').trim() || abs, type: type || '' });
+            found.push({
+              url: abs,
+              title: clamp(title, MAX_TITLE).trim() || abs,
+              type: clamp(type, MAX_TYPE),
+            });
           } catch (_) {
             // Malformed URL: ignore this candidate.
           }

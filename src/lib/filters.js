@@ -727,7 +727,24 @@ export const BUILTIN_FILTER_RULES = Object.freeze([
   },
 ]);
 
-const lowerFieldCache = new WeakMap();
+let lowerFieldCache = new WeakMap();
+
+/**
+ * Drop the per-article derived text (lower-cased title/author, the folded haystack).
+ *
+ * The cache is a WeakMap keyed on the article object, so an entry lives as long as that object —
+ * and the reader keeps the whole library in memory until the next full reload. The haystack is
+ * built lazily on the first search keystroke and costs about 830 B per row at 20 000 rows: a
+ * search added **18–30 MB** and kept it for the rest of the session (indefinitely with
+ * `refreshInterval: 0`, where nothing ever reloads). Releasing it when the query goes back to
+ * empty returns that memory; the next search pays the same 30 ms to rebuild.
+ *
+ * The hidden-verdict cache is deliberately left alone: it only holds rule conclusions and at most
+ * four rule-set references, and clearing it costs a full cold re-scan for nothing.
+ */
+export function releaseDerivedText() {
+  lowerFieldCache = new WeakMap();
+}
 // Hidden verdict per article for one compiled rule set. `compileFilterRules()` returns a
 // fresh object per state reload, so the identity check invalidates automatically while
 // still letting the sidebar, the article list and incremental count updates share one

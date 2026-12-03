@@ -182,7 +182,12 @@ assert.equal(
   '没有未读文章，全部读完了',
   'an empty section says so instead of blaming a filter'
 );
-assert.equal(byId('listCount').textContent, '', 'and an empty section shows no count at all');
+// An empty section says "0", not nothing.
+//
+// `#listCount` is the list pane's only live region, and clearing a live region is not an
+// "addition" — so this exact moment (the unread view going empty) announced nothing at all: the
+// user heard the toast and then silence, with no way to tell an empty list from a broken one.
+assert.equal(byId('listCount').textContent, '0', 'an empty section says so');
 assert.equal(byId('countUnread').textContent, '0', 'the sidebar badge follows');
 
 // …and it offers the way out: the whole library is one click away, not a dead end.

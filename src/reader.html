@@ -86,8 +86,12 @@
       data-resize="sidebar"
     ></div>
 
-    <!-- Column 2: Article List -->
-    <section class="list-pane">
+    <!-- Column 2: Article List.
+         Named so it is a `region` landmark rather than an anonymous `generic`: the list is the
+         surface the app exists for, and without a name landmark navigation skipped it entirely
+         (the only `<main>` is the reading pane, which is empty until something is selected).
+         `aria-labelledby` also makes the region name track the current view. -->
+    <section class="list-pane" aria-labelledby="currentViewTitle">
       <div class="list-header">
         <div class="list-title-row">
           <div class="list-title-main">
@@ -179,12 +183,16 @@
         </div>
       </div>
 
-      <!-- `aria-live` on the reading pane: selecting a card (click, Enter, J/K) replaces this
-           whole subtree and moves no focus, so without it a screen reader user hears nothing
-           at all and has to go hunting for what they just opened. Polite, and on the article
-           element rather than the title so the announcement includes the byline. -->
-      <article id="articleReader" class="article-reader font-medium" aria-live="polite" hidden>
-        <header class="article-header">
+      <!-- `aria-live` on the article *header*, not on the article.
+           Selecting a card (click, Enter, J/K) replaces this subtree and moves no focus, so
+           without a live region a screen reader user hears nothing and has to go hunting for
+           what they just opened. Putting it on `<article>` also wrapped `#readerBody`, though:
+           the region's text *was* the article (4 500+ characters for a normal post, and the
+           stored body is capped at 150 000), so every `j`/`k` re-announced the whole article —
+           and the polite toast and list count queued behind it. The header's four writes happen
+           in one task and coalesce into a single "源 · 作者 · 日期 · 标题" announcement. -->
+      <article id="articleReader" class="article-reader font-medium" hidden>
+        <header class="article-header" aria-live="polite" aria-atomic="true">
           <div class="article-source-row">
             <button type="button" id="readerFeedName" class="source-pill" data-i18n-title="filterByFeed"></button>
             <span id="readerAuthor" class="meta-text"></span>

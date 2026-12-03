@@ -27,6 +27,7 @@ import {
 import {
   buildBuiltinRuleEdit,
   compileFilterRules,
+  releaseDerivedText,
   countBuiltinRuleMatches,
   getBuiltinFilterRules,
   isArticleHidden,
@@ -1223,7 +1224,10 @@ function buildArticleCard(art, highlighted) {
   starBtn.className = `card-star-btn${art.starred ? ' starred' : ''}`;
   starBtn.dataset.cardAction = 'star';
   setIcon(starBtn, 'star');
-  setLabel(starBtn, art.starred ? t('unstar') : t('star'));
+  // Named after the article, not just the action: with 100 cards on screen every star button was
+  // called "收藏", so a screen-reader user tabbing to one heard "收藏, button" with no idea which
+  // article it belonged to — and starring shows no toast, so a mis-press was silent.
+  setLabel(starBtn, `${art.starred ? t('unstar') : t('star')}: ${art.title}`);
 
   top.append(meta, starBtn);
 
@@ -1460,8 +1464,14 @@ function renderArticleList() {
       (inner || card).focus?.({ preventScroll: true });
     }
   } else if (focusedAction) {
-    els.articleList
-      .querySelector(`[data-list-action="${CSS.escape(focusedAction)}"]`)
+    const restored = els.articleList
+      .querySelector(`[data-list-action="${CSS.escape(focusedAction)}"]`);
+    // The control that was activated may have *disappeared* by doing its job: "load more" on the
+    // last page, the "N hidden" notice (which switches view), and "查看全部" (whose place is taken
+    // by cards) all remove themselves. Focus then fell to `<body>`, and the next Tab landed on
+    // 全部刷新 in the sidebar — pressing Enter there refreshed every feed. Land on the first card
+    // of the new window instead, which is where the user's attention just moved.
+    (restored || els.articleList.querySelector('.article-card[data-article-id]'))
       ?.focus?.({ preventScroll: true });
   }
   if (keepScroll) els.articleList.scrollTop = prevScroll;
@@ -1512,7 +1522,7 @@ function patchRenderedCardFlags(visible) {
     const starMoved = Boolean(starBtn) && starBtn.classList.contains('starred') !== isStarred;
     if (starBtn && starMoved) {
       starBtn.classList.toggle('starred', isStarred);
-      setLabel(starBtn, isStarred ? t('unstar') : t('star'));
+      setLabel(starBtn, `${isStarred ? t('unstar') : t('star')}: ${art.title}`);
     }
 
     const selected = art.id === ui.selectedArticleId;
@@ -1822,7 +1832,8 @@ function paintStarState(articleId, starred) {
   const starBtn = card?.querySelector('[data-card-action="star"]');
   if (!starBtn) return;
   starBtn.classList.toggle('starred', starred);
-  setLabel(starBtn, starred ? t('unstar') : t('star'));
+  const art = articleById.get(articleId);
+  setLabel(starBtn, `${starred ? t('unstar') : t('star')}: ${art ? art.title : ''}`);
   // Same as the read flag: the name says whether the article is in 我的收藏.
   refreshCardLabel(articleId);
 }
@@ -2162,9 +2173,16 @@ function captureRuleFocus(list) {
 function restoreRuleFocus(list, saved) {
   if (!list || !saved || !saved.ruleId) return;
   const row = list.querySelector(`.filter-rule-item[data-rule-id="${CSS.escape(saved.ruleId)}"]`);
-  if (!row) return;
-  const target = saved.control ? row.querySelector(saved.control) : row;
-  (target || row).focus?.({ preventScroll: true });
+  if (row) {
+    const target = saved.control ? row.querySelector(saved.control) : row;
+    (target || row).focus?.({ preventScroll: true });
+    return;
+  }
+  // The row is gone because the user deleted it. Focus fell to `<body>`, and a keydown there never
+  // reaches the dialog's Tab trap — so the next Tab walked out behind the backdrop, where Enter
+  // on 全部刷新 refetched every feed with the dialog still open. Move to a neighbour instead.
+  (list.querySelector('.filter-rule-item[data-rule-id]') || els.filterPatternInput)
+    ?.focus?.({ preventScroll: true });
 }
 
 /** Built-in pack: collapsed by default, individually switchable, editable, never deletable. */
@@ -3141,6 +3159,8 @@ async function setFilterExempt(articleId, exempt) {
   // lands would otherwise re-hide an article the user just asked to keep.
   if (!await persistArticleFlags(articleId, { filterExempt: exempt })) return;
   applyFlag(art, 'filterExempt', exempt);
+  // The only flag that changes a built-in rule's hit count: a kept article is never counted.
+  builtinHitsCache = null;
   rebuildIndexes();
   renderAll(false);
   showToast(exempt ? t('articleKept') : t('articleRefiltered'));
@@ -3235,8 +3255,24 @@ function trapTabKey(modal, event) {
 on(els.searchInput, 'input', () => {
   clearTimeout(searchDebounce);
   searchDebounce = setTimeout(() => {
-    ui.search = els.searchInput.value;
+    const next = els.searchInput.value;
+    const wasSearching = String(ui.search || '').trim() !== '';
+    ui.search = next;
     ui.visibleLimit = PAGE_SIZE;
+    // Leaving the search behind releases the per-article haystack it materialised.
+    //
+    // The first keystroke builds a folded title+excerpt+author string for every row (~830 B at
+    // 20 000 rows, measured 18–30 MB) and caches it on the article object, which the reader holds
+    // until the next full reload — indefinitely with `refreshInterval: 0`. Dropping it when the
+    // box goes empty returns that memory; typing again pays the same ~30 ms.
+    //
+    // Only when nothing else needs it: an `all`-scope substring rule reads the same haystack on
+    // every render, so releasing it there would just rebuild it immediately.
+    if (wasSearching && String(next || '').trim() === '' && !compiledRules.all.some(
+      (rule) => rule.field === 'all' && rule.matcher && rule.matcher.type === 'substring'
+    )) {
+      releaseDerivedText();
+    }
     renderArticleList();
   }, 120);
 });
@@ -3880,7 +3916,13 @@ extApi.storage.onChanged.addListener((changes, area) => {
     // the two counters on screen contradicted each other. Rendering is cheap: the list repaint
     // is skipped on an unchanged signature, while the counts are recomputed from the
     // post-overlay state.
-    builtinHitsCache = null;
+    // `builtinHitsCache` is deliberately NOT dropped here.
+    //
+    // The counts depend only on the rule set and on `filterExempt` — a read or star toggle cannot
+    // move them. Clearing it on every flag echo (the most frequent write there is) made an open,
+    // expanded rule panel re-walk the whole library once per toggle: 11.7 ms per 20 000 rows, per
+    // echo. It is invalidated where it can actually change instead: `setFilterExempt`, and
+    // wherever `state.articles` is replaced.
     rebuildIndexes();
     renderAll(false);
     return;

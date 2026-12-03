@@ -36,6 +36,27 @@ export function decodeResponseBytes(bytes, contentType = '') {
     return decodeOr(bytes, 'utf-16be');
   }
 
+  // BOM-less UTF-16 with no declared charset.
+  //
+  // The head sniff below is an ASCII scan, so a UTF-16 body's NUL bytes break up `<?xml` and it
+  // finds no declaration; the strict-UTF-8 pass then *succeeds* on the ASCII half (every byte is
+  // < 0x80) and the document decodes to "<\0?\0x\0m\0l\0…" — 126 NULs, so `parseFeed` throws
+  // "Unsupported feed format" and a perfectly valid feed reads as unsupported. The same document
+  // with `charset=utf-16le` in the header already worked, so only this gap was broken.
+  const nulProbe = bytes.subarray(0, Math.min(bytes.byteLength, 64));
+  if (nulProbe.includes(0)) {
+    let oddNul = 0;
+    let evenNul = 0;
+    for (let i = 0; i < nulProbe.length; i += 1) {
+      if (nulProbe[i] !== 0) continue;
+      if (i % 2 === 1) oddNul += 1;
+      else evenNul += 1;
+    }
+    const half = nulProbe.length / 4;
+    if (oddNul > half) return decodeOr(bytes, 'utf-16le');
+    if (evenNul > half) return decodeOr(bytes, 'utf-16be');
+  }
+
   let charset = '';
   const ctMatch = String(contentType).match(/charset\s*=\s*["']?([^"';\s]+)/i);
   if (ctMatch) charset = ctMatch[1].trim();
@@ -53,11 +74,32 @@ export function decodeResponseBytes(bytes, contentType = '') {
     }
   }
 
+  // A declared charset is a *claim*, and servers get it wrong constantly — the classic being a
+  // GBK body served as `charset=utf-8`. `new TextDecoder('utf-8')` is not fatal, so it never
+  // throws: the declared label used to be applied unconditionally and the document was silently
+  // mojibaked ("中文标题" → "���ı���", six U+FFFD, and `parseFeed` still succeeded, so nothing
+  // reported it). The reverse — a UTF-8 body served as `charset=gbk` — was worse: "涓枃鏍囬" with
+  // *zero* replacement characters, invisible to any heuristic based on them.
+  //
+  // So: a body that is already valid UTF-8 *is* UTF-8, whatever the header says. Only when it is
+  // not do we try the declared label, and then require the label to decode it cleanly (`fatal`),
+  // falling through to the heuristics below if it cannot.
+  //
+  // The NUL test keeps UTF-16 out of this: its ASCII range is interleaved with zero bytes, which
+  // happens to be valid UTF-8, so a BOM-less UTF-16 body would otherwise "succeed" as garbage.
+  const headForNul = bytes.subarray(0, Math.min(bytes.byteLength, 64));
+  if (!headForNul.includes(0)) {
+    try {
+      return new TextDecoder('utf-8', { fatal: true }).decode(bytes);
+    } catch (_) {
+      // Not UTF-8: the declared label gets its turn.
+    }
+  }
   if (charset) {
     try {
-      return new TextDecoder(charset).decode(bytes);
+      return new TextDecoder(charset, { fatal: true }).decode(bytes);
     } catch (_) {
-      // Unsupported charset label -> fall back to the heuristics below.
+      // Either an unsupported label or a label this body does not satisfy -> heuristics below.
     }
   }
   try {
@@ -76,10 +118,48 @@ export function decodeResponseBytes(bytes, contentType = '') {
       return lenient;
     }
     // A real GBK/GB18030 body read as UTF-8 loses most of its non-ASCII characters (CJK is
-    // ~2 bytes per character), so the improvement is large. One stray byte in a UTF-8 body
-    // gives both decoders the same single replacement character — a tie, which UTF-8 wins.
-    return countReplacementChars(gbText) * 2 < countReplacementChars(lenient) ? gbText : lenient;
+    // ~2 bytes per character), so the improvement is large. But counting replacement characters
+    // alone is not enough: GB18030 pairs a high byte with the *next* byte, so a Latin-1 word
+    // ("Président") decodes to CJK that swallows the following letter — two "errors" for the
+    // price of zero U+FFFD. That made `0 * 2 < 1` true and handed back "Pr閟ident de la soci閠",
+    // which is strictly worse than the one replacement character lenient UTF-8 produces.
+    //
+    // So a GB18030 reading is refused when its CJK characters are *glued* into Latin words: a
+    // genuine Chinese body has its CJK in runs, not one character spliced between ASCII letters.
+    if (countReplacementChars(gbText) * 2 >= countReplacementChars(lenient)) return lenient;
+    return gluedCjkRatio(gbText) >= 0.5 ? lenient : gbText;
   }
+}
+
+/**
+ * Share of a decoded text's CJK characters that sit inside a Latin word.
+ *
+ * "Pr閟ident" scores 1.0 (one CJK, one Latin neighbour on each side); "中文标题" and
+ * "RSS 订阅中文新闻" score 0. This is what distinguishes a real GB18030 body from Latin-1 text
+ * that GB18030 happened to pair into characters.
+ *
+ * @param {string} text
+ * @returns {number} 0..1
+ */
+function gluedCjkRatio(text) {
+  const isCjk = (code) => code >= 0x4e00 && code <= 0x9fff;
+  const isLatin = (code) => (code >= 0x41 && code <= 0x5a) || (code >= 0x61 && code <= 0x7a);
+  let cjk = 0;
+  let glued = 0;
+  for (let i = 0; i < text.length; i += 1) {
+    const code = text.charCodeAt(i);
+    if (!isCjk(code)) continue;
+    cjk += 1;
+    const prev = i > 0 ? text.charCodeAt(i - 1) : 0;
+    const next = i + 1 < text.length ? text.charCodeAt(i + 1) : 0;
+    // "The word continues": a letter, a space, end of text, or a byte GB18030 could not map.
+    // The replacement character counts because a mis-paired Latin-1 byte usually leaves one
+    // right after the CJK it produced ("Pr閟ident de la soci閠�"), and treating that as a word
+    // boundary let the ratio land exactly on the threshold.
+    const continues = isLatin(next) || next === 0x20 || next === 0 || next === 0xfffd;
+    if (isLatin(prev) && continues) glued += 1;
+  }
+  return cjk === 0 ? 0 : glued / cjk;
 }
 
 /** U+FFFD count: the number of byte sequences a decoder could not map. */
@@ -99,7 +179,7 @@ function countReplacementChars(text) {
  * read whole, so the ceiling is enforced right after the buffer arrives — later than ideal,
  * and the reason callers also check `Content-Length` before reading.
  */
-export async function readResponseWithLimit(res, controller = null, maxBytes = MAX_FEED_BYTES) {
+export async function readResponseWithLimit(res, controller = null, maxBytes = MAX_FEED_BYTES, onProgress = null) {
   const tooLarge = () => new Error('Feed too large (>5MB)');
 
   if (!res.body || typeof res.body.getReader !== 'function') {
@@ -117,6 +197,11 @@ export async function readResponseWithLimit(res, controller = null, maxBytes = M
   try {
     for (;;) {
       const { done, value } = await reader.read();
+      // The caller's deadline is an *idle* one: every chunk that arrives proves the connection is
+      // alive, so it re-arms. Without this the ceiling was a fixed 90 s for the whole body, which
+      // killed a healthy 5 MB download on a ~400 kbit/s link at 88% and reported it as a
+      // connection timeout (and, after five of those, put the feed in a 90-minute cool-down).
+      onProgress?.();
       if (done) break;
       total += value.byteLength;
       if (total > maxBytes) {

@@ -223,7 +223,14 @@ function renderAllUnsafe() {
   // as two different numbers depending on where it is shown.
   const badgeText = formatBadgeCount(unreadCount);
   els.unreadBadge.hidden = badgeText === '';
-  if (badgeText) els.unreadBadge.textContent = badgeText;
+  if (badgeText) {
+    els.unreadBadge.textContent = badgeText;
+    // "流光 RSS 2" is what the brand block read without this — two of what? The badge is a bare
+    // number next to the wordmark, so it needs its own name.
+    els.unreadBadge.setAttribute('aria-label', t('feedRowUnread', { n: unreadCount }));
+  } else {
+    els.unreadBadge.removeAttribute('aria-label');
+  }
 
   // Render detected feeds on current tab
   const subscribedKeys = collectSubscribedKeys(state.feeds);
@@ -303,6 +310,12 @@ function renderAllUnsafe() {
       // without a mouse (the reader page has J/K, the popup had nothing).
       item.tabIndex = 0;
       item.setAttribute('role', 'button');
+      // Named, not just concatenated: without this the accessible name was "未读一A 订阅源1 分钟前"
+      // — title, feed and timestamp run together with nothing saying which part is which. The
+      // reader fixed exactly this for its cards (`articleCardLabel`); the popup never did.
+      const feedName = feedMap.get(art.feedId)?.title || '';
+      const relTime = formatRelativeTime(art.publishedAt);
+      item.setAttribute('aria-label', [art.title, feedName, relTime].filter(Boolean).join(' · '));
 
       const title = document.createElement('div');
       title.className = 'article-title';

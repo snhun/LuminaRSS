@@ -165,14 +165,14 @@ export function generateOpml(feeds, title = 'Lumina RSS Subscriptions') {
       lines.push(`    <outline text="${escapeXml(folder)}" title="${escapeXml(folder)}">`);
       for (const f of list) {
         lines.push(
-          `      <outline type="rss" text="${escapeXml(f.title)}" title="${escapeXml(f.title)}" xmlUrl="${escapeXml(f.url)}" htmlUrl="${escapeXml(f.siteUrl || '')}"${customTitleAttr(f)} />`
+          `      <outline type="rss" text="${escapeXml(f.title)}" title="${escapeXml(f.title)}" xmlUrl="${escapeXml(f.url)}" htmlUrl="${escapeXml(httpSiteUrl(f.siteUrl))}"${customTitleAttr(f)} />`
         );
       }
       lines.push('    </outline>');
     } else {
       for (const f of list) {
         lines.push(
-          `    <outline type="rss" text="${escapeXml(f.title)}" title="${escapeXml(f.title)}" xmlUrl="${escapeXml(f.url)}" htmlUrl="${escapeXml(f.siteUrl || '')}"${customTitleAttr(f)} />`
+          `    <outline type="rss" text="${escapeXml(f.title)}" title="${escapeXml(f.title)}" xmlUrl="${escapeXml(f.url)}" htmlUrl="${escapeXml(httpSiteUrl(f.siteUrl))}"${customTitleAttr(f)} />`
         );
       }
     }

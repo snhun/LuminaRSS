@@ -1532,7 +1532,7 @@ function estimateBytes(value) {
 }
 
 /** Canonical feed addresses live in `url.js`; re-exported so callers keep one import site. */
-export { normalizeFeedUrl, normalizeFeedInputUrl, feedDedupeKey } from './url.js';
+export { normalizeFeedUrl, normalizeFeedInputUrl, feedDedupeKey, httpSiteUrl } from './url.js';
 
 export function makeFeedId(url) {
   return `feed_${fnv1a(String(url || ''))}`;

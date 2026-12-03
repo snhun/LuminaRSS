@@ -51,6 +51,7 @@ import {
   normalizeFeedUrl,
   normalizeFeedInputUrl,
   feedDedupeKey,
+  httpSiteUrl,
 } from './lib/storage.js';
 
 const ALARM_NAME = 'lumina_rss_refresh';
@@ -162,7 +163,8 @@ async function fetchFeedRaw(url, { etag, lastModified } = {}) {
       redirect: 'follow',
     });
     // Headers are in: the clock restarts for the body.
-    rearm(FETCH_BODY_TIMEOUT_MS);
+    const rearmBodyClock = () => rearm(FETCH_BODY_TIMEOUT_MS);
+    rearmBodyClock();
     if (res.status === 304) {
       return {
         notModified: true,
@@ -180,7 +182,8 @@ async function fetchFeedRaw(url, { etag, lastModified } = {}) {
       controller.abort();
       throw new Error('Feed too large (>5MB)');
     }
-    const bytes = await readResponseWithLimit(res, controller);
+    // Re-armed on every chunk: the body budget is an idle timeout, not a total download time.
+    const bytes = await readResponseWithLimit(res, controller, MAX_FEED_BYTES, rearmBodyClock);
     const text = decodeResponseBytes(bytes, res.headers.get('content-type') || '');
     return {
       notModified: false,
@@ -1391,7 +1394,9 @@ async function importFeedList(entries) {
         customTitle: entry.customTitle === false
           ? false
           : Boolean(textOrEmpty(entry.title)),
-        siteUrl: entry.siteUrl || '',
+        // Gated like every other ingestion point (parser, OPML): this value becomes the base
+        // every relative link in the body resolves against, so it must be http(s).
+        siteUrl: httpSiteUrl(entry.siteUrl),
         folder: textOrEmpty(entry.folder),
         icon: getFaviconUrl(entry.siteUrl, cleanUrl, ''),
         etag: '',

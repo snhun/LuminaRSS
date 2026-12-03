@@ -876,9 +876,15 @@ setLanguage('zh_CN');
 assert.deepEqual(describeListCount(3, 3), { text: '3', hint: '本栏共 3 篇' });
 assert.deepEqual(describeListCount(1, 3), { text: '1 / 3', hint: '筛选命中 1 篇，本栏共 3 篇' });
 assert.deepEqual(describeListCount(0, 3), { text: '0 / 3', hint: '筛选命中 0 篇，本栏共 3 篇' });
-assert.deepEqual(describeListCount(0, 0), { text: '', hint: '' }, 'an empty section shows no count at all');
+// An empty section still says "0".
+//
+// It used to return an empty string, and `#listCount` is the list pane's only live region:
+// clearing it is not an "addition", so switching to a view with nothing in it (a caught-up unread
+// list, a filter that matched nothing) announced nothing at all — the view title changed and then
+// silence, with no way to tell an empty list from a broken one.
+assert.deepEqual(describeListCount(0, 0), { text: '0', hint: '本栏共 0 篇' }, 'an empty section says so');
 assert.equal(describeListCount(9, 3).text, '3', 'a matched count is never allowed to exceed its section');
-assert.equal(describeListCount(2, NaN).text, '', 'a missing total degrades to no count');
+assert.deepEqual(describeListCount(2, NaN), { text: '0', hint: '本栏共 0 篇' }, 'a missing total degrades to an empty section');
 setLanguage('en');
 assert.equal(describeListCount(1, 3).text, '1 / 3');
 assert.equal(describeListCount(1, 3).hint, '1 of 3 match the current filter');

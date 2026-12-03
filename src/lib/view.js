@@ -204,7 +204,13 @@ export function sectionTotal(ui, counts, stickyArticle = null, compiledRules = n
  */
 export function describeListCount(matched, total) {
   const sectionSize = Math.max(0, Number(total) || 0);
-  if (sectionSize === 0) return { text: '', hint: '' };
+  // An empty section still says something.
+  //
+  // `''` was returned here, and `#listCount` is the list pane's only live region: clearing it is
+  // not an "addition", so switching to a view with nothing in it (a caught-up unread list, a
+  // filter that matched nothing) announced *nothing at all* — the user heard the view title
+  // change and then silence, with no way to tell an empty list from a broken one.
+  if (sectionSize === 0) return { text: '0', hint: t('listCountTotal', { total: 0 }) };
   const hits = Math.max(0, Math.min(Number(matched) || 0, sectionSize));
   if (hits >= sectionSize) {
     return { text: String(sectionSize), hint: t('listCountTotal', { total: sectionSize }) };
