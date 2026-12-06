@@ -140,17 +140,61 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
-      # v8 runs on Node.js 24 (v5 was the last Node 20 release, and GitHub now forces those onto
-      # 24 anyway — the run printed a deprecation warning every time). Two v8 behaviours matter
-      # here: it only unzips a download whose `Content-Type` says zip, and `skip-decompress`
-      # turns that off entirely. The build uploads the two `.zip` *files*, and the publish step
-      # hands them straight to `gh release upload`, so they must arrive as files — letting v8
-      # unpack them would put `chromium/` and `firefox/` next to the archives instead.
+      # `skip-decompress: true` leaves the *artifact container* on disk, and that is the whole
+      # point — but it is also what broke the release.
+      #
+      # `upload-artifact` always wraps what it is given in one zip named after the artifact, so
+      # the container holds `lumina-rss-reader-chromium-v1.0.7.zip` and
+      # `…-firefox-v1.0.7.zip` *inside* `lumina-rss-reader-v1.0.7.zip`. The publish step then
+      # globbed for `dist/lumina-rss-reader-*-v1.0.7.zip`, which matches nothing: the only file
+      # present is the container, whose name has no `-chromium`/`-firefox` segment. The job died
+      # with `no matches found for 'dist/lumina-rss-reader-*-v1.0.7.zip'` after a full build.
+      #
+      # Letting the action decompress instead would depend on its Content-Type heuristic, which
+      # is exactly the kind of "usually works" behaviour a release path cannot have. So the
+      # container is unpacked explicitly with `unzip` (already used and verified in the build
+      # job's 校验压缩包 step) and the two archives are *listed and checked* before anything is
+      # published — a missing or misnamed artifact now fails here, with the directory contents in
+      # the log, instead of at `gh release upload` with a bare glob error.
       - uses: actions/download-artifact@v8
         with:
           name: lumina-rss-reader-v${{ needs.build.outputs.version }}
           path: dist
           skip-decompress: true
+
+      - name: 解包发布产物
+        env:
+          VER: ${{ needs.build.outputs.version }}
+        run: |
+          set -euo pipefail
+          CONTAINER="dist/lumina-rss-reader-v${VER}.zip"
+          if [[ ! -f "$CONTAINER" ]]; then
+            echo "::error::the artifact container $CONTAINER is missing"
+            echo "--- dist/ ---"; ls -la dist || true
+            exit 1
+          fi
+          # `-j`: flatten, so the archives land directly in dist/ rather than in a subdirectory.
+          # `-o`: overwrite the container's own name if it collides (it does not, but a rerun of
+          # this step must be idempotent).
+          unzip -j -o -q "$CONTAINER" -d dist
+          rm -f "$CONTAINER"
+
+          # Both archives must be there, with the exact names the release will publish.
+          MISSING=0
+          for target in chromium firefox; do
+            PKG="dist/lumina-rss-reader-${target}-v${VER}.zip"
+            if [[ -f "$PKG" ]]; then
+              echo "ok   $PKG ($(du -h "$PKG" | cut -f1))"
+            else
+              echo "::error::missing release asset $PKG"
+              MISSING=1
+            fi
+          done
+          if [[ "$MISSING" -ne 0 ]]; then
+            echo "--- dist/ ---"; ls -la dist || true
+            exit 1
+          fi
+          echo "### 发布产物就绪：chromium + firefox" >> "$GITHUB_STEP_SUMMARY"
 
       - name: 发布
         env:
@@ -158,14 +202,26 @@ jobs:
           TAG: v${{ needs.build.outputs.version }}
           VER: ${{ needs.build.outputs.version }}
         run: |
+          set -euo pipefail
+          # An explicit list, not a glob.
+          #
+          # The glob was the failure: `dist/lumina-rss-reader-*-v"${VER}".zip` expands to nothing
+          # when the archives are still inside the artifact container, and an unmatched glob under
+          # `set -e` aborts the step with a message that says nothing about why. Naming the two
+          # files means a problem surfaces as "no such file", and the step above has already
+          # proved they exist.
+          ASSETS=(
+            "dist/lumina-rss-reader-chromium-v${VER}.zip"
+            "dist/lumina-rss-reader-firefox-v${VER}.zip"
+          )
           NOTES="$(mktemp)"
           sed -e "s/<版本>/${VER}/g" RELEASE_NOTES.md > "$NOTES"
           if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" dist/lumina-rss-reader-*-v"${VER}".zip --clobber
+            gh release upload "$TAG" "${ASSETS[@]}" --clobber
             gh release edit "$TAG" --notes-file "$NOTES"
           else
             # --target：tag 必须打在这次构建的提交上，而不是创建时的默认分支 HEAD。
-            gh release create "$TAG" dist/lumina-rss-reader-*-v"${VER}".zip \
+            gh release create "$TAG" "${ASSETS[@]}" \
               --target "$GITHUB_SHA" \
               --title "流光 RSS 阅读器 $TAG · Lumina RSS Reader" \
               --notes-file "$NOTES"

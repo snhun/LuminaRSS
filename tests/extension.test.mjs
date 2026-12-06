@@ -1392,6 +1392,58 @@ const webExtRef = workflowYml.match(/npx[^\n]*web-ext@([^\s]+)/);
 assert.ok(webExtRef, 'the workflow lints the Firefox package');
 assert.ok(/^\d+\.\d+\.\d+$/.test(webExtRef[1]), `web-ext must be pinned to an exact version, got @${webExtRef[1]}`);
 
+// 28b. The publish path must hand `gh release` the two archives by name, never by glob.
+//
+// This is the failure that broke a real release: `upload-artifact` wraps what it is given in ONE
+// zip named after the artifact, so with `skip-decompress: true` the only file under `dist/` is
+// `lumina-rss-reader-v1.0.7.zip`. The publish step globbed
+// `dist/lumina-rss-reader-*-v1.0.7.zip`, which matches nothing (that name has no
+// `-chromium`/`-firefox` segment), and the job died with a bare
+// `no matches found for 'dist/lumina-rss-reader-*-v1.0.7.zip'` *after* a full green build.
+//
+// Three things have to hold together, so all three are asserted: the download keeps the
+// container intact, a step unpacks it, and the publish step names both files explicitly.
+{
+  const publishBlock = workflowYml.slice(workflowYml.search(/^  publish:/m));
+  // Anchored to the indentation of a real YAML key, not the comment that explains it: a bare
+  // `/skip-decompress:\s*true/` kept passing after the key was deleted, because the prose above
+  // the step still contained the phrase.
+  assert.match(
+    publishBlock,
+    /^\s{10}skip-decompress:\s*true\s*$/m,
+    'the artifact container is kept as a file (the release step unpacks it itself)'
+  );
+  assert.match(
+    publishBlock,
+    /name:\s*解包发布产物/,
+    'a step unpacks the artifact container before publishing'
+  );
+  // The unpack step must actually open the container and must fail loudly when an archive is
+  // missing, rather than leaving the next step to discover it.
+  // Anchor on the *step* header, not the bare word: `publishBlock.indexOf('name: 发布')` matched
+  // the `publish:` job name at offset 15 and produced an empty slice.
+  const unpackStart = publishBlock.indexOf('解包发布产物');
+  const releaseStart = publishBlock.indexOf('- name: 发布');
+  assert.ok(unpackStart > 0 && releaseStart > unpackStart, 'premise: both steps are present, in order');
+  const unpackBlock = publishBlock.slice(unpackStart, releaseStart);
+  assert.match(unpackBlock, /unzip\s+-j\b[^\n]*-d dist/, 'it unzips the container, flattened, into dist');
+  assert.match(unpackBlock, /::error::missing release asset/, 'a missing archive fails the unpack step');
+  // …and the publish step names the files. A glob here is exactly what broke.
+  const releaseBlock = publishBlock.slice(releaseStart);
+  assert.match(
+    releaseBlock,
+    /ASSETS=\(\s*"dist\/lumina-rss-reader-chromium-v\$\{VER\}\.zip"\s*"dist\/lumina-rss-reader-firefox-v\$\{VER\}\.zip"\s*\)/,
+    'the two release assets are listed explicitly'
+  );
+  assert.match(releaseBlock, /gh release upload "\$TAG" "\$\{ASSETS\[@\]\}" --clobber/, 'upload uses the list');
+  assert.match(releaseBlock, /gh release create "\$TAG" "\$\{ASSETS\[@\]\}"/, 'create uses the list');
+  assert.doesNotMatch(
+    releaseBlock,
+    /gh release (?:upload|create)[^\n]*dist\/lumina-rss-reader-\*/,
+    'no unguarded glob may reach `gh release` — an unmatched one aborts the step with a useless message'
+  );
+}
+
 // 29. A single refresh write is bounded: bodies are written newest-first within a budget
 for (const key of [...memStore.keys()]) {
   if (key.startsWith('body:')) memStore.delete(key);
