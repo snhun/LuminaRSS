@@ -17,6 +17,8 @@ Chromium 需 110+：更早的版本不会因扩展 API 调用而续命 service w
 ### 主要功能
 
 - **全格式订阅**：RSS 2.0、RSS 1.0、Atom 1.0、JSON Feed 1.0/1.1，一个输入框通吃。
+  自建服务也能直接粘贴：`example.com/feed` 会补成 `https://`，带端口的 `miniflux.test:8080/feed`
+  同样认（它长得像 scheme，但不可能是），`feed:` / `itpc:` / `pcast:` 前缀照旧转换。
 - **网页订阅源嗅探**：点击工具栏图标即可列出当前页声明的订阅源（`<link rel="alternate">`，
   以及页脚里 `/feed`、`/rss.xml` 这类链接），一键订阅；页面确实没有订阅源时会明确提示，而不是留一片空白。
   嗅探认的 MIME 与解析器一致，包括 RSS 1.0 常见的 `application/rdf+xml` 与 `text/xml` / `application/xml`
@@ -33,9 +35,19 @@ Chromium 需 110+：更早的版本不会因扩展 API 调用而续命 service w
   会引起灾难性回溯的写法（`(a+)+`、`(a|aa)+`、`a+a+a+a+b` 这种**不加括号**的连续量词，
   以及 `(a+){2}`、`(a+){3}(a+){3}b`、`((a+){3}){2}b` 这类**有界但可切分**的重复——回溯代价是
   相乘的，逐个重复都「不大」也会爆炸）自动降级为普通关键词，不会卡住界面；
-  而 `(a+b){2}`、`(\d+\.){3}\d+` 这类切不开的写法仍是正则。
+  `.*.*.*x`、`a*a*a*b` 这类以 `*` 堆起来的写法，`(a|a){20}` 这类**同一字符的并列分支**放进有界重复，
+  `.{0,100}.{0,100}.{0,100}x` 这类**宽幅有界**重复，`(?:a|a){20}` 这种**非捕获组**写法，
+  以及 `[a-z]{0,9}` 连写五次这种**窄幅相乘**的写法，同样降级——它们都曾以正则身份跑满几十秒。
+  最后还有一道**实测兜底**：结构规则毕竟都是近似，所以最终会真的把这条正则跑在一段 128/512 字符的
+  短样本上（末尾带一个不可能匹配的哨兵，逼它走完所有回溯路径）；只要已经显出超线性代价就降级。
+  实测 30 条常见规则（`/sponsored/`、`/\d{4}-\d{2}-\d{2}/`、`/\bword\b/`、邮箱与文件后缀等）
+  最慢 0.03 ms，而真正的炸弹是 0.4 ms 到 780 ms，两者差一个数量级以上，不会误伤。
+  而 `(a+b){2}`、`(\d+\.){3}\d+` 这类切不开的写法，以及 `(foo|bar)+` 这种分支首字符不重叠、
+  引擎不必猜是哪一支吃掉输入的写法，仍是正则（一律降级会让它们变成永不命中的死规则）。
   大小写由你写的标志决定：`/ABC/` 只匹配大写，`/abc/i` 才忽略大小写（旧版一律强制 `i`）。
   `v`/`y` 标志会被拒绝而不是悄悄丢掉——去掉它们会改变语义；`g`/`d` 可以安全忽略。
+  关键词按**折叠空白后**的文本比较，和搜索框、列表渲染完全一致：标题里换行或连续空格，
+  你照着屏幕上的样子写就能命中。
 - **三栏阅读器**：订阅源分组、未读与收藏视图、实时搜索、时间范围筛选、文章列表分页。
   三栏宽度可**拖动分配**（双击分隔条恢复默认），第二栏的搜索与筛选默认折叠、点三角展开，
   正文宽度与字号均可调，订阅源图标可一键关闭改用统一灰色 RSS 图标，深浅色可跟随系统。
@@ -98,6 +110,9 @@ It is built for subscribing: no account, no server, no recommendation feed — e
 ### Features
 
 - **Every common format**: RSS 2.0, RSS 1.0, Atom 1.0 and JSON Feed 1.0/1.1 behind a single input box.
+  Self-hosted services work too: `example.com/feed` gets its `https://` back, and a port-carrying
+  `miniflux.test:8080/feed` is recognised (it looks like a scheme but cannot be one);
+  the `feed:` / `itpc:` / `pcast:` spellings still normalise.
 - **Feed discovery**: click the toolbar icon to list the feeds the current page advertises
   (`<link rel="alternate">`, plus footer links such as `/feed` or `/rss.xml`) and subscribe in one
   click; when a page genuinely has none, the popup says so instead of showing an empty panel.
@@ -112,6 +127,20 @@ It is built for subscribing: no account, no server, no recommendation feed — e
   Only a `/…/i` whose tail really is a flag set is read as a regex — `/r/programming` stays a plain
   keyword — and patterns that would backtrack catastrophically (`(a+)+`, `(a|aa)+`, and the
   **un-grouped** `a+a+a+a+b` shape) fall back to a literal search instead of freezing the UI.
+  So do `*` chains (`.*.*.*x`, `a*a*a*b`), an overlapping alternation inside a bounded repeat
+  (`(a|a){20}`), wide bounded repeats (`.{0,100}.{0,100}.{0,100}x`), the non-capturing spelling
+  (`(?:a|a){20}`), and the product of narrow bounds (five `[a-z]{0,9}` in a row) — each of those
+  once ran as a regex for tens of seconds on one article.
+  A final **measured backstop** covers whatever the structural rules approximate: the pattern is
+  run briefly against short hostile samples ending in a character it cannot match (which forces
+  every backtracking path to be explored), and downgraded if it already shows super-linear cost.
+  Thirty ordinary rules (ad blockers, date/number matchers, `\bword\b`, e-mail and file-extension
+  shapes) measure at most 0.03 ms; real bombs measure 0.4–780 ms.
+  Disjoint alternation under a repeat (`(foo|bar)+`)
+  stays a regex, because the engine does not have to guess which branch consumed the input;
+  downgrading it would have turned a working rule into one that matches nothing.
+  Keywords compare against **whitespace-folded** text, exactly like the search box and the rendered
+  list, so a title wrapped across lines matches what you see on screen.
   Case sensitivity is yours to choose: `/ABC/` matches upper case only, `/abc/i` ignores case (older
   versions forced `i` on every rule). The `v`/`y` flags are refused rather than silently dropped,
   because removing them changes what the rule means; `g`/`d` are safely ignored.
@@ -173,7 +202,9 @@ npm test                          # 单元测试 + 语法/清单/构建校验
 node scripts/build.mjs            # 产出 dist/ 下的 Chromium 与 Firefox 包（版本见下文）
 ```
 
-`npm test` 逐个子进程跑 23 个套件，任何一个失败即中断并退出非零。测试构建全部落在系统临时
+`npm test` 逐个子进程跑 24 个套件，任何一个失败即中断并退出非零。
+`tests/*.test.mjs` 里每个文件都必须被 `package.json` 的 `test` 脚本执行到——这条本身有测试兜底，
+新增套件忘了登记会直接失败，而不是悄悄变成死代码。测试构建全部落在系统临时
 目录（`buildAll(version, outDir)`），**不会动你本地的 `dist/`**。
 
 - 代码分层：`src/background.js`（抓取与状态）、`src/reader.js` + `src/popup.js`（界面）、
@@ -187,8 +218,11 @@ node scripts/build.mjs            # 产出 dist/ 下的 Chromium 与 Firefox 包
 - CI（`.github/workflows/release.yml`）**纯手动运行**：只有点击 *Run workflow* 才会构建，推送与 PR 都不会触发；
   勾选「发布到 GitHub Releases」才会打 tag 并发版。**版本号在运行工作流时填写（默认 `1.0.0`）**，
   产物文件名、tag 与发布说明都以它为准，运行摘要里会显示本次实际构建的版本。
-  因此仓库里 `package.json` 与 `manifests/*.json` 的 `version` 固定为占位值 `1.0.0`（与工作流默认一致）：
-  **改代码时不要提升它**，需要指定本地构建版本时用 `--version <版本>`。
+  本地构建的默认版本来自 `package.json`（当前是 `1.2.0`），`manifests/*.json` 必须与它一致，
+  `npm test` 会断言这一点。发布版本的唯一来源是工作流运行时填写的输入，与仓库里的数字无关——
+  所以发版**不必**先改 `package.json`；要构建一个与仓库不同的版本，用 `--version <版本>`。
+  构建脚本拒绝猜版本：`package.json` 的 `version` 缺失或不合法时直接报错，不会静默回退成 `1.0.0`
+  （那曾让一个改坏的仓库产出可发布、却标着错误版本号的压缩包）。
   工作流、任务与步骤的显示名都是中文（`构建发布` / `构建` / `发布` / `校验版本号` / `打包` /
    `校验清单` / `校验压缩包`），在 Actions 页面上直接可读。**job id 仍是 ASCII**（`build` / `publish`）：
   GitHub 规定 job id 只能以字母或 `_` 开头、只含字母数字与 `-` `_`，改成中文会让整个工作流在解析阶段

@@ -382,6 +382,56 @@ try {
   );
   fs.rmSync(path.join(imports, 'lib', 'nested.js'));
 
+  // A reference that resolves *outside* the package is as broken as a missing one, and it is
+  // the harder case to notice: the file exists on the build machine, so an `existsSync`-only
+  // check accepted it. Both validators carried a documented `escapes the package` branch with
+  // no test at all, so neutering either one left the suite green.
+  const outside = path.join(TMP, 'outside');
+  fs.mkdirSync(outside, { recursive: true });
+  fs.writeFileSync(path.join(outside, 'leak.js'), 'export const leaked = 1;\n');
+  fs.writeFileSync(path.join(outside, 'leak.png'), 'png');
+  fs.writeFileSync(path.join(imports, 'escape.js'), "import { leaked } from '../../outside/leak.js';\n");
+  assert.throws(
+    () => validateModuleImports(imports),
+    /escape\.js -> \.\.\/\.\.\/outside\/leak\.js/,
+    'a module import that escapes the package fails the build even though the file exists'
+  );
+  fs.rmSync(path.join(imports, 'escape.js'));
+  fs.writeFileSync(path.join(goodAssets, 'pages', 'escape.html'), '<img src="../../outside/leak.png" alt="">\n');
+  assert.throws(
+    () => validateHtmlAssets(goodAssets),
+    /pages\/escape\.html -> \.\.\/\.\.\/outside\/leak\.png/,
+    'an asset reference that escapes the package fails the build even though the file exists'
+  );
+  fs.rmSync(path.join(goodAssets, 'pages', 'escape.html'));
+  assert.equal(validateModuleImports(imports), true, 'and the clean tree still validates afterwards');
+  assert.equal(validateHtmlAssets(goodAssets), true, 'for both validators');
+
+  // A symlink planted in `src/` must be refused by name, not silently packaged.
+  //
+  // `cpSync` copies a symlink *as a symlink*, while `statSync` follows it — so a link to a file
+  // outside the package shipped that file's contents into the published ZIP under an in-package
+  // name, and a *directory* link recursed until the OS raised ELOOP. The guard was added with a
+  // long explanation and no test: replacing `lstatSync` with `statSync` kept the whole suite green.
+  const linked = path.join(TMP, 'linked-src');
+  fs.mkdirSync(path.join(linked, 'lib'), { recursive: true });
+  fs.writeFileSync(path.join(TMP, 'target.js'), 'process.env.SECRET_LEAK = 1;\n');
+  fs.symlinkSync(path.join(TMP, 'target.js'), path.join(linked, 'lib', 'hash.js'));
+  // The guard lives in `collectFiles()`, which every validator (and the ZIP writer) walks.
+  assert.throws(
+    () => validateModuleImports(linked),
+    /refusing to package the symlink/,
+    'a symlink inside the package source is refused instead of shipped'
+  );
+  assert.throws(
+    () => validateHtmlAssets(linked),
+    /refusing to package the symlink/,
+    'and every other walk of the package source refuses it too'
+  );
+  fs.rmSync(path.join(linked, 'lib', 'hash.js'));
+  fs.writeFileSync(path.join(linked, 'lib', 'hash.js'), 'export const ok = 1;\n');
+  assert.equal(validateModuleImports(linked), true, 'the same tree validates once the link is a real file');
+
   // ------------------------------------------------------------ 8. version argument
   // The default is the version `package.json` declares, not a literal: a bump there followed by
   // `npm run build` used to produce zips stamped with the *previous* number.
@@ -404,6 +454,17 @@ try {
   assert.throws(() => parseVersionArg(['--version', '1.2.3.4.5']), /3 or 4 dot-separated/, 'a five-part version is rejected');
   assert.throws(() => parseVersionArg(['--version', '1.2.x']), /not a number/, 'a non-numeric part is rejected');
   assert.throws(() => parseVersionArg(['--version', '']), /Invalid extension version/, 'an empty version is rejected');
+  // A mistyped flag must not build. `--help` used to run a full build (exit 0), and
+  // `--version 1.2.3 9.9.9` silently dropped the trailing argument because the loop broke after
+  // consuming the flag — the same "successful build of the wrong version" the positional check
+  // above exists to prevent, one position further along.
+  assert.throws(() => parseVersionArg(['--bogus']), /Unknown option/, 'an unknown flag is refused instead of ignored');
+  assert.throws(
+    () => parseVersionArg(['--version', '1.2.3', '9.9.9']),
+    /Unexpected argument/,
+    'an argument after --version is refused, not silently dropped'
+  );
+  assert.match(parseVersionArg(['--help']), /Usage: node scripts\/build\.mjs/, '--help prints usage instead of building');
 
   // ------------------------------------------------------------ 9. Firefox manifest contract
   const firefoxManifest = JSON.parse(fs.readFileSync(path.join(ROOT, 'manifests/firefox.json'), 'utf8'));

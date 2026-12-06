@@ -463,6 +463,20 @@ function bodyKey(articleId) {
 }
 
 /**
+ * Body ids this module has deleted since the current save started.
+ *
+ * `reconcileBodyKeys()` exists because a save can carry a `bodyKey` whose body a *concurrent*
+ * budget pass has already evicted. Proving that used to mean dumping the whole store on every
+ * save — a 200 MB deserialisation per write on Chromium 110–129 / Firefox 140–142, where
+ * `getKeys()` does not exist yet, and the dump is only affordable when it is not.
+ *
+ * The evictions all happen inside this module (`trimBodyStorage`, `pruneOrphanBodies`), so the
+ * answer is already known here. The set is small (bounded by one trim's eviction cap), it is
+ * cleared when a save consumes it, and it is keyed by article id rather than by storage key.
+ */
+let evictedBodyIds = new Set();
+
+/**
  * Bytes a row's cached body is charged, read from its `bodyKey` (`length:bytes:hash`), or 0.
  *
  * The budget pass has to know how much a body it just deleted was worth, and re-reading the body
@@ -803,20 +817,37 @@ export function saveFeedsOnly(feeds) {
 const ORPHAN_SCAN_MAX_KEYS = 4000;
 
 /**
- * Every stored key, or the newest `ORPHAN_SCAN_MAX_KEYS` of them.
+ * List the stored keys, and say whether the list is *complete*.
  *
- * @returns {Promise<string[]|null>} null when the store cannot be enumerated at all
+ * The two callers ask different questions and the difference is load-bearing:
+ *
+ *  - the orphan sweep only cares about *recent* bodies (they are written newest-first, so that is
+ *    where a body orphaned by a cleanup lives), so a truncated window is sound for it;
+ *  - `reconcileBodyKeys()` asks "does this body still exist?" and *deletes the fingerprint* when
+ *    the answer is no. Feeding it a truncated window made "not in the newest 4 000 keys" read as
+ *    "gone", so on a library past that size a metadata-only save stripped `bodyKey` from 16 002
+ *    of 20 000 rows whose bodies were all still on disk. A stripped row then makes the refresh
+ *    path treat the feed as bodyless, which disables conditional requests — a permanent
+ *    re-download/re-truncate loop.
+ *
+ * @param {{bounded?: boolean}} [options] `bounded` allows the truncated window (orphan sweep)
+ * @returns {Promise<{keys: string[], complete: boolean}|null>} null when the store cannot be
+ *   enumerated at all
  */
-async function getAllStorageKeys() {
+async function getAllStorageKeys({ bounded = false, cheapOnly = false } = {}) {
   const area = extApi.storage ? extApi.storage.local : null;
   if (!area) return null;
   if (typeof area.getKeys === 'function') {
     try {
-      return await area.getKeys();
+      // `getKeys()` (Chromium 130+ / Firefox 143+) is a cheap, complete listing — no dump at all.
+      return { keys: await area.getKeys(), complete: true };
     } catch (_) {
       // Fall through to the dump below.
     }
   }
+  // `cheapOnly` refuses the dump. Used by callers that are merely *repairing* an inconsistency
+  // and must not pay a whole-store deserialisation on a write path.
+  if (cheapOnly) return null;
   try {
     // Exactly one dump. Asking `getStorageUsage()` first paid for a *second* whole-store
     // deserialisation just to decide whether the first was affordable, and measuring the dump
@@ -824,11 +855,12 @@ async function getAllStorageKeys() {
     const all = await area.get(null);
     if (!all || typeof all !== 'object') return null;
     const keys = Object.keys(all);
+    if (!bounded || keys.length <= ORPHAN_SCAN_MAX_KEYS) {
+      return { keys, complete: true };
+    }
     // The bounded form keeps the *newest* keys: bodies are written newest-first, so that is
     // where a body orphaned by a cleanup or a retention eviction lives.
-    return keys.length <= ORPHAN_SCAN_MAX_KEYS
-      ? keys
-      : keys.slice(keys.length - ORPHAN_SCAN_MAX_KEYS);
+    return { keys: keys.slice(keys.length - ORPHAN_SCAN_MAX_KEYS), complete: false };
   } catch (_) {
     return null;
   }
@@ -841,15 +873,38 @@ async function getAllStorageKeys() {
  *   before writing can clear the matching `bodyKey` in the same payload. (Returning a count left
  *   the rows pointing at bodies that no longer exist.)
  */
-async function pruneOrphanBodies(articles) {
-  const validKeys = new Set(articles.map((a) => bodyKey(a.id)));
-  const allKeys = await getAllStorageKeys();
-  if (!allKeys) return new Set();
-  const stale = allKeys.filter(
+async function pruneOrphanBodies(articles, pendingBodyIds = null) {
+  // "Valid" is a body some row actually *claims*, not merely a body whose article row exists.
+  //
+  // `buildPayload()` deliberately drops `bodyKey` from a row whose new body the per-save budget
+  // skipped, so it degrades honestly to the excerpt — but the *previous* body is still stored
+  // under the same `body:<id>` key, and this sweep used to consider it valid purely because the
+  // article row existed. `trimBodyStorage()` only evicts bodies a row still claims, so a
+  // budget-refused body became invisible, unbudgeted residue: measured, a save whose 40 changed
+  // bodies exceeded the per-save budget left 6 un-keyed bodies (~540 k chars) that no later sweep
+  // could ever remove, while the budget pass went on evicting live bodies to stay under the cap.
+  const validKeys = new Set(
+    articles.filter((a) => a && a.bodyKey).map((a) => bodyKey(a.id))
+  );
+  // A body this save is *about to write* is not an orphan, even though no row claims it yet.
+  // The quota-recovery stages prune before their own `set()`, so without this a recovery stage
+  // deleted the very bodies it was about to store and the article lost its body for good.
+  if (pendingBodyIds) {
+    for (const id of pendingBodyIds) validKeys.add(bodyKey(id));
+  }
+  // Bounded on purpose: this sweep only ever needs the recent window (see the helper).
+  const listing = await getAllStorageKeys({ bounded: true });
+  if (!listing) return new Set();
+  const stale = listing.keys.filter(
     (k) => (k.startsWith(BODY_KEY_PREFIX) && !validKeys.has(k)) || k === 'articleBodies'
   );
   if (stale.length > 0) {
     await extApi.storage.local.remove(stale);
+    // Record the ids so a concurrent save's snapshot cannot write a fingerprint back for a body
+    // this sweep just deleted (see `evictedBodyIds`).
+    for (const key of stale) {
+      if (key.startsWith(BODY_KEY_PREFIX)) evictedBodyIds.add(key.slice(BODY_KEY_PREFIX.length));
+    }
   }
   return new Set(stale);
 }
@@ -1008,6 +1063,20 @@ export function saveFeedsAndArticles(
       return payload;
     };
     /**
+     * Ids whose body this payload is about to write.
+     *
+     * The prune that runs before a write must not delete them: `buildPayload()` only puts the
+     * bodies it had budget for into the payload, and the previous body for a skipped id stays on
+     * disk. Taking the set from the payload itself (rather than from `newBodies`) is what makes
+     * each stage precise — stage 2 writes no bodies at all, so it must not protect any.
+     *
+     * @param {object} payload
+     * @returns {string[]}
+     */
+    const pendingBodyIdsOf = (payload) => Object.keys(payload)
+      .filter((key) => key.startsWith(BODY_KEY_PREFIX))
+      .map((key) => key.slice(BODY_KEY_PREFIX.length));
+    /**
      * Drop `bodyKey` from every row whose body is not actually in storage.
      *
      * A mutation reads the store, awaits something, and then writes its snapshot back — and the
@@ -1018,8 +1087,14 @@ export function saveFeedsAndArticles(
      * 40-row snapshot written after a full trim left 40 rows claiming a body, 0 of which existed.
      *
      * `newBodies` is what this save is about to write, so those ids are exempt. Everything else is
-     * checked against the stored keys — one bounded key listing, and only when the save carries
-     * bodies at all (a metadata-only save cannot have raced a trim into this state).
+     * answered from the eviction set this module keeps — see `evictedBodyIds`.
+     *
+     * It used to enumerate the store instead. The `claiming.length === 0` guard does *not* fire
+     * for a metadata-only save (every row carries a fingerprint), so a prune, a delete or a
+     * retention pass paid a full deserialisation of every cached body: measured 22.6 MB dumped
+     * per save at 20 000 rows, and twice that for a save that also carries bodies — against a
+     * 200 MB budget, on a worker MV3 kills for long runs. Only this module removes bodies, so the
+     * answer is already in memory.
      *
      * @param {object} payload the payload about to be written, mutated in place
      * @param {object|null} newBodies bodies this save writes
@@ -1030,14 +1105,36 @@ export function saveFeedsAndArticles(
       if (!Array.isArray(rows)) return;
       const claiming = rows.filter((row) => row && row.bodyKey && !(written && written[row.id]));
       if (claiming.length === 0) return;
-      let keys = null;
+      // Fast path: the rows whose body *this module* evicted. No I/O at all, and it is the only
+      // way a fingerprint can go stale while a snapshot is in flight.
+      if (evictedBodyIds.size > 0) {
+        for (const row of claiming) {
+          if (evictedBodyIds.has(row.id)) delete row.bodyKey;
+        }
+        return;
+      }
+      // Slow path, and only when it is genuinely cheap.
+      //
+      // `evictedBodyIds` only knows about evictions this module performed, so it cannot see a
+      // store that a *killed worker* left inconsistent — a `remove()` that landed without its
+      // following `set()` leaves a row claiming a body that is gone, and the merge reads a
+      // matching fingerprint as "cached", so the article never re-fetches. Repairing that is
+      // worth a listing, but not a whole-store dump: `cheapOnly` limits the fallback to
+      // `getKeys()`, which is what Chromium 130+ / Firefox 143+ provide.
+      //
+      // On the older runtimes the dump path returns `null` and nothing happens. That is the
+      // deliberate trade: this used to dump 22.6 MB on *every* save at 20 000 rows, and worse,
+      // the dump was truncated to the newest 4 000 keys — so "not in the window" was read as
+      // "body gone" and 16 002 of 20 000 live fingerprints were stripped, which makes the refresh
+      // path treat the feed as bodyless, disable conditional requests, and re-download it forever.
+      let listing = null;
       try {
-        keys = await getAllStorageKeys();
+        listing = await getAllStorageKeys({ cheapOnly: true });
       } catch (_) {
         return;
       }
-      if (!keys) return;
-      const present = new Set(keys);
+      if (!listing || !listing.complete) return;
+      const present = new Set(listing.keys);
       for (const row of claiming) {
         if (!present.has(bodyKey(row.id))) delete row.bodyKey;
       }
@@ -1048,6 +1145,8 @@ export function saveFeedsAndArticles(
         if (fingerprintRows.has(article.id)) article.bodyKey = fingerprintRows.get(article.id);
       }
       fingerprintRows.clear();
+      // The save has now observed these evictions, so the next one must not re-apply them.
+      evictedBodyIds = new Set();
     };
 
     try {
@@ -1067,7 +1166,12 @@ export function saveFeedsAndArticles(
 
       // Stage 1: drop read, unpinned articles + prune orphan bodies + tighter body cap
       savedArticles = articles.filter((a) => !a.read || isPinnedArticle(a));
-      await pruneOrphanBodies(savedArticles);
+      // Protect exactly the bodies stage 1 is going to write (see `pendingBodyIdsOf`): the tighter
+      // per-save budget may skip some, and those must still be reclaimable.
+      await pruneOrphanBodies(
+        savedArticles,
+        pendingBodyIdsOf(payloadFor(savedArticles, newBodies, QUOTA_BODY_CHARS, QUOTA_BODY_CHARS_PER_SAVE))
+      );
       prunedAlready = true;
 
       try {
@@ -1091,7 +1195,9 @@ export function saveFeedsAndArticles(
         const unread = savedArticles.filter((a) => !isPinnedArticle(a));
         savedArticles = [...pinned, ...unread.slice(0, Math.max(20, Math.floor(unread.length / 2)))]
           .sort((a, b) => (b.publishedAt || 0) - (a.publishedAt || 0));
-        await pruneOrphanBodies(savedArticles);
+        // Stage 2 writes no bodies (`payloadFor(savedArticles, null)`), so it protects none: the
+        // bodies it drops must go, or the narrowed payload would not actually narrow the store.
+        await pruneOrphanBodies(savedArticles, null);
         const stage2 = payloadFor(savedArticles, null);
         await reconcileBodyKeys(stage2, null);
         await extApi.storage.local.set(stage2);
@@ -1117,7 +1223,30 @@ export function saveFeedsAndArticles(
     // never re-fetched. Pruning after the write is the version that can actually see the
     // mismatch.
     if (prunedAlready) {
-      const gone = await pruneOrphanBodies(savedArticles);
+      // The bodies this save just wrote are *not* orphans, even though the surviving rows may no
+      // longer claim them: a recovery stage rebuilds its payload from the caller's snapshot, and
+      // `buildPayload()` un-keys a row whose body the tighter per-save budget skipped. Without the
+      // pending set this repair deleted the body it had just stored — the article kept a fresh
+      // `bodyKey` on disk pointing at nothing, which the merge then read as "cached" forever.
+      //
+      // The protected set is what the *stored* rows claim, not what `savedArticles` holds.
+      //
+      // `payloadFor()` builds its payload from copies, so a body written by stage 1 leaves
+      // `savedArticles`' own row un-keyed (`buildPayload` set the fingerprint on the copy, and
+      // `commitFingerprints()` only applies entries present in `fingerprintRows`). Pruning against
+      // the caller's array therefore deleted the body stage 1 had just stored — the row on disk
+      // kept a fingerprint pointing at nothing, and the merge read that as "cached" forever. The
+      // store is the authority here, and one articles read is cheap next to that corruption.
+      let claimed = savedArticles;
+      try {
+        claimed = (await getArticlesOnly()).articles;
+      } catch (_) {
+        // Fall back to the caller's array; a failed read must not skip the repair entirely.
+      }
+      const gone = await pruneOrphanBodies(
+        claimed,
+        claimed.filter((a) => a && a.bodyKey).map((a) => a.id)
+      );
       if (gone.size > 0) {
         const cleared = savedArticles.filter(
           (article) => article && article.bodyKey && gone.has(bodyKey(article.id))
@@ -1151,12 +1280,30 @@ export function saveFeedsAndArticles(
     }
 
     if (deferMaintenance) return savedArticles;
-    if (prune && !prunedAlready) {
-      await pruneOrphanBodies(savedArticles);
-    }
     // Only a body-bearing save can meaningfully grow the store.
     if (newBodies && typeof newBodies === 'object' && Object.keys(newBodies).length > 0) {
       await trimBodyStorage(savedArticles);
+    }
+    if (prune && !prunedAlready) {
+      // The trailing prune runs *after* the write and after the budget pass, and it reads the
+      // store rather than `savedArticles`.
+      //
+      // `savedArticles` is the caller's array: `payloadFor()` writes fingerprints onto copies, so
+      // a body this save just stored leaves the caller's row un-keyed. Pruning from that array
+      // deleted the body the write had just made, and the row on disk kept a fingerprint pointing
+      // at nothing — the merge reads a matching fingerprint as "cached", so the article rendered
+      // its excerpt forever. Running after the trim also keeps the two passes from fighting: the
+      // trim's write-back is the last word on which rows claim what.
+      let claimed = savedArticles;
+      try {
+        claimed = (await getArticlesOnly()).articles;
+      } catch (_) {
+        // A failed read must not skip the sweep; the caller's array is the best fallback.
+      }
+      await pruneOrphanBodies(
+        claimed,
+        claimed.filter((a) => a && a.bodyKey).map((a) => a.id)
+      );
     }
     await updateUnreadBadge(savedArticles, filterRules);
     return savedArticles;
@@ -1314,6 +1461,9 @@ export async function trimBodyStorage(articles) {
         // *stored* row, which the caller's array may not reflect; clearing only rows that
         // already had one left that fingerprint on disk with no body behind it.
         if (!article) continue;
+        // Remember the eviction so an in-flight save's snapshot cannot write the fingerprint
+        // back for a body that is now gone (see `evictedBodyIds`).
+        evictedBodyIds.add(article.id);
         // `bodyKey` records the body's real UTF-8 byte length, which is the unit the budget is
         // measured in — see `bodyFingerprint`.
         freedBytes += bodyBytesOf(article);

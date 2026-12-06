@@ -157,10 +157,15 @@ for (const pattern of [
 }
 
 // …and it still keeps every legitimate shape a real user writes as a regex, including the
-// shipped digest rule whose `#?` is a nullable separator between non-overlapping atoms.
+// shipped digest rule.
+//
+// That rule used to spell its issue number `newsletter\s*#?\s*\d+`. The `#?` looked like a
+// harmless nullable separator, but the two `\s*` around it can consume the same characters, so on
+// a title of 911 spaces the regex took 1.1 s — the guard was right and the *pattern* was the bug.
+// Requiring the `#` makes the separator deterministic and the rule regexes again.
 for (const pattern of [
   '/^Rust|Go$/', '/(ab){2}/', '/\\d{4}-\\d{2}/', '/广告|推广/i', '/a+b/', '/a+b+c/',
-  '/a.*b.*c/', '/\\s*#?\\s*\\d+/', '/(a+b){2}/', '/(\\d+\\.){3}\\d+/', '/(?:ab){2}/',
+  '/a.*b.*c/', '/\\s*#\\s*\\d+/', '/(a+b){2}/', '/(\\d+\\.){3}\\d+/', '/(?:ab){2}/',
   '/(a{2}){3}/', '/(a+){1}/', '/\\bword\\b/', '/v\\d+\\.\\d+\\.\\d+/', '/C\\+\\+/',
   '/[a-z]+@[a-z]+\\.com/',
 ]) {

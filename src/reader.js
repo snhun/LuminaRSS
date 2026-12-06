@@ -693,12 +693,22 @@ function applyI18nIfNeeded() {
   lastI18nLang = lang;
   applyI18nToDOM();
   updateFilterFormMode();
-  // Two surfaces are built by JS rather than carrying `data-i18n`, so `applyI18nToDOM` cannot
-  // reach them: the rule form's feed-scope options and the settings panel's storage summary.
-  // Both are idempotent, and both stayed in the previous language across a switch (reachable from
-  // the popup, or from a second reader tab) while the rest of the page changed.
+  // Three surfaces are built by JS rather than carrying `data-i18n`, so `applyI18nToDOM` cannot
+  // reach them: the rule form's feed-scope options, the settings panel's storage summary, and the
+  // injected "every N minutes" `<option>` a non-standard refresh interval needs. All are
+  // idempotent, and all stayed in the previous language across a switch (reachable from the popup,
+  // or from a second reader tab) while the rest of the page changed.
   renderFilterScopeOptions();
-  if (els.settingsModal && !els.settingsModal.hidden) updateStorageSummary();
+  if (els.settingsModal && !els.settingsModal.hidden) {
+    updateStorageSummary();
+    // Relabel only: the option's `value` is the user's current selection, so re-deriving it
+    // through `syncIntervalOptions()` would be fine too, but this cannot clobber the select.
+    for (const opt of Array.from(els.settingInterval.options)) {
+      if (opt.dataset.custom === '1') {
+        opt.textContent = t('intervalCustom', { n: Number(opt.value) });
+      }
+    }
+  }
   // Same reason as `updateFilterFormMode`: the modal's title and submit label are written by
   // JS to describe the current mode, and `applyI18nToDOM` would flatten them back to the
   // "add" wording while the dialog is editing an existing subscription.
@@ -825,6 +835,29 @@ function queryNarrowsList() {
   return ui.filter !== 'all'
     || ui.timeRange !== 'all'
     || String(ui.search || '').trim() !== '';
+}
+
+/**
+ * Drop the per-article search haystack when nothing needs it any more.
+ *
+ * The first keystroke in the search box materialises a folded title+excerpt+author string for
+ * every row (~830 B at 20 000 rows, measured 18–30 MB) and caches it on the article object, which
+ * the reader holds until the next full reload — indefinitely with `refreshInterval: 0`. Clearing
+ * the box has to return that memory, or a single search pins it for the life of the tab.
+ *
+ * Only the `input` handler used to do this. The two *other* ways a query can be emptied — the Esc
+ * key and `jumpToArticle()`'s reset — left the haystack in place, so "type a search, press Esc"
+ * (the most natural way to leave a search) reclaimed nothing.
+ *
+ * Only when nothing else needs it: an `all`-scope substring rule reads the same haystack on every
+ * render, so releasing it there would just rebuild it immediately.
+ */
+function maybeReleaseDerivedText() {
+  if (String(ui.search || '').trim() !== '') return;
+  const stillNeeded = compiledRules.all.some(
+    (rule) => rule.field === 'all' && rule.matcher && rule.matcher.type === 'substring'
+  );
+  if (!stillNeeded) releaseDerivedText();
 }
 
 /** What the second pane says when the current query produced no rows. */
@@ -1213,7 +1246,11 @@ function buildArticleCard(art, highlighted) {
     exemptChip.className = 'card-exempt-chip';
     exemptChip.dataset.cardAction = 'refilter';
     exemptChip.textContent = t('cardExempt');
-    exemptChip.title = t('cardExemptHint');
+    // Named after the article for the same reason as the star button below: with a list of
+    // cards every chip read "已免过滤" and a screen-reader user could not tell which article it
+    // would re-filter. The hint stays in the name because the chip's only visible text is the
+    // state, not the action.
+    setLabel(exemptChip, `${t('cardExempt')}: ${art.title} — ${t('cardExemptHint')}`);
     meta.append(exemptChip);
   }
 
@@ -1261,6 +1298,9 @@ function buildArticleCard(art, highlighted) {
     const keepLabel = document.createElement('span');
     keepLabel.textContent = t('cardKeep');
     keepBtn.appendChild(keepLabel);
+    // Same rule as the star button: "保留" alone names the action, not the article, so every row
+    // of the 被过滤 list announced an identical button.
+    setLabel(keepBtn, `${t('cardKeep')}: ${art.title}`);
     bar.appendChild(keepBtn);
     card.append(bar);
   }
@@ -1462,6 +1502,14 @@ function renderArticleList() {
         ? card.querySelector(`[data-card-action="${CSS.escape(focusedCardAction)}"]`)
         : null;
       (inner || card).focus?.({ preventScroll: true });
+    } else {
+      // The card itself can disappear by doing its job, exactly like the list-level controls
+      // below: un-starring in 我的收藏, keeping a filtered article in 被过滤, or a rule change that
+      // hides the row removes the node the user just activated. Nothing was focused, so focus
+      // fell to `<body>` and the next Tab restarted at the top of the page (Enter then landed on
+      // 全部刷新). Hand focus to the first card of the new window instead.
+      els.articleList.querySelector('.article-card[data-article-id]')
+        ?.focus?.({ preventScroll: true });
     }
   } else if (focusedAction) {
     const restored = els.articleList
@@ -3256,23 +3304,10 @@ on(els.searchInput, 'input', () => {
   clearTimeout(searchDebounce);
   searchDebounce = setTimeout(() => {
     const next = els.searchInput.value;
-    const wasSearching = String(ui.search || '').trim() !== '';
     ui.search = next;
     ui.visibleLimit = PAGE_SIZE;
-    // Leaving the search behind releases the per-article haystack it materialised.
-    //
-    // The first keystroke builds a folded title+excerpt+author string for every row (~830 B at
-    // 20 000 rows, measured 18–30 MB) and caches it on the article object, which the reader holds
-    // until the next full reload — indefinitely with `refreshInterval: 0`. Dropping it when the
-    // box goes empty returns that memory; typing again pays the same ~30 ms.
-    //
-    // Only when nothing else needs it: an `all`-scope substring rule reads the same haystack on
-    // every render, so releasing it there would just rebuild it immediately.
-    if (wasSearching && String(next || '').trim() === '' && !compiledRules.all.some(
-      (rule) => rule.field === 'all' && rule.matcher && rule.matcher.type === 'substring'
-    )) {
-      releaseDerivedText();
-    }
+    // Leaving the search behind releases the haystack it materialised (see the helper).
+    maybeReleaseDerivedText();
     renderArticleList();
   }, 120);
 });
@@ -3685,6 +3720,8 @@ on(document, 'keydown', (e) => {
         els.searchInput.value = '';
         ui.search = '';
         ui.visibleLimit = PAGE_SIZE;
+        // Before the repaint, or the rebuild re-materialises what this just released.
+        maybeReleaseDerivedText();
         renderArticleList();
         return;
       }
@@ -3775,6 +3812,9 @@ async function jumpToArticle(articleId) {
   ui.search = '';
   els.searchInput.value = '';
   els.timeFilterSelect.value = 'all';
+  // A deep link / popup jump also empties the query, so it has to return the haystack the same
+  // way Esc and the input handler do.
+  maybeReleaseDerivedText();
   updateSortButton();
   updateActiveNavSelection();
   // The target may sit past the current page window (or behind the search we just cleared).

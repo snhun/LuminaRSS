@@ -105,8 +105,12 @@ for (const pattern of [
 
 // …while a real required character between the quantifiers still makes the pattern safe. The
 // guard cannot simply reject every run of three quantifiers: ordinary patterns look like this,
-// and the shipped digest rule contains `\s*#?\s*\d+`.
-for (const pattern of ['/a+b+c/', '/a.*b.*c/', '/\\s*#?\\s*\\d+/']) {
+// and the shipped digest rule is one of them.
+//
+// The digest rule used to be `newsletter\s*#?\s*\d+`, whose two `\s*` can consume the same
+// characters — 1.1 s on a 911-space title. It now requires the `#`, which is what a newsletter
+// issue number always has, so the separator is deterministic and the rule stays a regex.
+for (const pattern of ['/a+b+c/', '/a.*b.*c/', '/\\s*#\\s*\\d+/']) {
   const compiled = ruleFor(pattern);
   assert.equal(compiled.all[0]?.matcher.type, 'regex', `${pattern} must stay a regex`);
   assert.deepEqual(compiled.problems, [], `${pattern} must not be reported`);

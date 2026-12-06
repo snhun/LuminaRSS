@@ -359,6 +359,102 @@ function escapeTagName(tagName) {
 }
 
 /**
+ * Remove `<name …>…</name>` blocks from a fragment, linearly.
+ *
+ * Both call sites used `<name(?=[\s/>])[\s\S]*?</name\s*>` with the `g` flag. A lazy body
+ * retries its terminator at every position, so one *unclosed* `<source>` or `<image>` made the
+ * match rescan to the end of the fragment, and every later occurrence did it again: measured
+ * 4× per doubling (256 KB ≈ 1 s, 1 MB ≈ 16 s) and the feed ceiling is 5 MB, i.e. minutes of a
+ * blocked service worker that MV3 then kills mid-refresh — the same quadratic shape already
+ * removed from the comment, CDATA, prolog and item-block scanners.
+ *
+ * An opener with no matching close tag is *left alone* (the old regex simply did not match it),
+ * and the walk resumes one character past it, so the whole scan is linear and never restarts.
+ *
+ * @param {string} text fragment to strip from
+ * @param {string[]} names element names whose blocks are dropped
+ * @returns {string} the fragment without those blocks
+ */
+function stripElementBlocks(text, names) {
+  if (!text) return text;
+  const wanted = new Set(names.map((name) => name.toLowerCase()));
+  if (!text.includes('<')) return text;
+  const parts = [];
+  let cursor = 0;
+  let i = 0;
+  // "No close tag for this name exists at or after this position", per name.
+  //
+  // The scan only moves forward, so a miss recorded at P makes every later probe with
+  // `from >= P` a miss too. Without this memo every *unclosed* opener paid another full
+  // scan to EOF — the same quadratic shape the regex had, just in `indexOf` clothing
+  // (measured: 16k unclosed markers still took 250 ms and 64k took 4 s).
+  const missFrom = new Map();
+  for (;;) {
+    const lt = text.indexOf('<', i);
+    if (lt === -1) break;
+    // One whole tag, quote-aware, so a `>` inside an attribute value cannot end it early.
+    let k = lt + 1;
+    const nameStart = k;
+    while (k < text.length) {
+      const code = text.charCodeAt(k);
+      if (code === 0x20 || code === 0x09 || code === 0x0a || code === 0x0d || code === 0x0c
+        || code === 0x3e || code === 0x2f) break;
+      k += 1;
+    }
+    const name = text.slice(nameStart, k).toLowerCase();
+    // Find this tag's `>`, honouring quotes.
+    let end = k;
+    while (end < text.length) {
+      const code = text.charCodeAt(end);
+      if (code === 0x3e) break;
+      if (code === 0x22 || code === 0x27) {
+        const closeQuote = text.indexOf(text[end], end + 1);
+        if (closeQuote === -1) {
+          end = text.length;
+          break;
+        }
+        end = closeQuote + 1;
+        continue;
+      }
+      end += 1;
+    }
+    if (end >= text.length) break;
+    if (!wanted.has(name)) {
+      i = end + 1;
+      continue;
+    }
+    // A self-closing block is removed on its own; `<image/>` carries no body.
+    if (text.charCodeAt(end - 1) === 0x2f) {
+      parts.push(text.slice(cursor, lt));
+      cursor = end + 1;
+      i = end + 1;
+      continue;
+    }
+    const missAt = missFrom.get(name);
+    if (missAt !== undefined && end + 1 >= missAt) {
+      // Known-closed-nowhere: keep the opener and step past it without rescanning.
+      i = lt + 1;
+      continue;
+    }
+    const close = getCloseTagRegex(name);
+    close.lastIndex = end + 1;
+    const match = close.exec(text);
+    if (!match) {
+      // Unclosed: keep the opener (and whatever follows it) as it was, as the regex did.
+      missFrom.set(name, end + 1);
+      i = lt + 1;
+      continue;
+    }
+    parts.push(text.slice(cursor, lt));
+    cursor = match.index + match[0].length;
+    i = cursor;
+  }
+  if (parts.length === 0) return text;
+  parts.push(text.slice(cursor));
+  return parts.join('');
+}
+
+/**
  * Walk the item/entry blocks of a feed with `indexOf`, not a lazy-star regex.
  *
  * `<item\b[^>]*>([\s\S]*?)</item>` is quadratic on a malformed feed: the lazy body retries its
@@ -509,8 +605,26 @@ function parseDateInfo(dateStr) {
     const ms = epochToMs(Number(s), s.length <= 10);
     if (ms !== null) return { ms, dated: true };
   }
-  let parsed = Date.parse(s);
-  if (!Number.isFinite(parsed) && /^\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}/.test(s)) {
+  // `YYYY-MM-DD HH:MM(:SS)` — a space where RFC 3339 wants `T` — is normalised *before*
+  // parsing, not as a fallback.
+  //
+  // V8 happily accepts the space form, but it reads it as **local** time: the same
+  // `<pubDate>2024-03-04 10:00:00</pubDate>` stored 10:00Z in UTC, 02:00Z in Asia/Shanghai and
+  // 15:00Z in America/New_York, a ±14 h spread for one declared instant. Two readers of the same
+  // feed therefore disagreed about when a post was published, and interleaving with feeds that
+  // use proper RFC 822/3339 dates (which parse to a fixed instant) sorted items wrongly — and a
+  // 23:30 local reading could land in the future. The old repair only ran when `Date.parse`
+  // *failed*, which for this shape it never does, so it was unreachable.
+  //
+  // The value carries no zone designator at all, so it names no instant; the only deterministic
+  // reading is UTC (appending `Z`, because a bare `…T10:00` is local time by specification and
+  // would reintroduce the same dependence). Only this exact shape is rewritten: `… 10:00 +0800`
+  // and `… 10:00Z` already name an instant and keep it.
+  const spaceForm = /^\d{4}-\d{2}-\d{2}[ \t]+\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?$/.test(s)
+    ? `${s.replace(/[ \t]+/, 'T')}Z`
+    : '';
+  let parsed = spaceForm ? Date.parse(spaceForm) : Date.parse(s);
+  if (!Number.isFinite(parsed) && !spaceForm && /^\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}/.test(s)) {
     parsed = Date.parse(s.replace(/\s+/, 'T'));
   }
   // The plausibility window applies to string dates too, not just to numeric epochs.
@@ -843,8 +957,13 @@ function plainTitle(tag, restore) {
   const type = (tag.attrs?.type || '').toLowerCase().split(';')[0].trim();
   const text = restore(tag.text);
   if (type === 'html' || type === 'text/html' || type === 'xhtml' || type === 'application/xhtml+xml') {
-    // `type="xhtml"` nests the real value inside a `<div>`; drop the wrapper's markup entirely.
-    return text.replace(/<[^>]*>/g, ' ').replace(/\s+/g, ' ').trim();
+    // The html/xhtml contract is "this is markup", so the value arrives *escaped*
+    // (`A &lt;b&gt;bold&lt;/b&gt; claim`) or wrapped in a `<div>`; either way the entities have
+    // to come off before the tags do. Decoding first also fixes the double-escaped spelling some
+    // generators emit (`Alice &amp;amp; Bob` reached the sidebar and the OPML export as
+    // `Alice &amp; Bob`), and it cannot introduce markup: what it decodes to is stripped by the
+    // very next pass, and the result is rendered with `textContent`.
+    return decodeXmlEntities(text).replace(/<[^>]*>/g, ' ').replace(/\s+/g, ' ').trim();
   }
   return text.trim();
 }
@@ -905,8 +1024,13 @@ function parseAtom(xml, feedUrl, maxItems, idBase) {
   // Kept *masked* while tags are read: a `<link>`/`<title>` inside a CDATA subtitle is text,
   // and restoring the region first made it overwrite the feed's own fields (see `maskCdata`).
   const headerXml = firstEntryIdx >= 0 ? masked.slice(0, firstEntryIdx) : masked;
-  const feedTitle = clampText(restore(firstTagText(headerXml, ['title'])) || feedUrl, MAX_TITLE_CHARS);
-  const description = restore(firstTagText(headerXml, ['subtitle', 'tagline']));
+  const feedTitle = clampText(plainTitle(firstTag(headerXml, ['title']), restore) || feedUrl, MAX_TITLE_CHARS);
+  // `type="html"`/`xhtml` on a feed-level `<title>`/`<subtitle>` is the same contract as on an
+  // entry title, and these two reads were the ones still bypassing `plainTitle` — so a feed
+  // declared `<title type="html">A &lt;b&gt;bold&lt;/b&gt; claim</title>` put the literal markup
+  // in the sidebar, the reader header, the document title and the OPML export, while the same
+  // document's *entry* titles were flattened correctly.
+  const description = plainTitle(firstTag(headerXml, ['subtitle', 'tagline']), restore);
 
   // RFC 4287 §2: `xml:base` on the root rebases every relative IRI in the document. Ignoring it
   // resolved `posts/1.html` against the site instead of the CDN prefix the feed declared, so
@@ -936,7 +1060,7 @@ function parseAtom(xml, feedUrl, maxItems, idBase) {
     // `<title>`, `<link>` and `<id>`. The tag readers are name-based and depth-blind, so an
     // aggregator entry (`<source><title>Original Blog</title></source>` before the entry's own
     // title) was titled after the source feed instead of the article. Dropped before reading.
-    const entry = block.replace(/<source(?=[\s/>])[\s\S]*?<\/source\s*>/gi, '');
+    const entry = stripElementBlocks(block, ['source']);
     const title = clampText(plainTitle(firstTag(entry, ['title']), restore) || 'Untitled', MAX_TITLE_CHARS);
     const guid = restore(firstTagText(entry, ['id']));
     const links = extractTags(entry, 'link');
@@ -1012,10 +1136,9 @@ function parseRss(xml, feedUrl, maxItems, idBase) {
   // legitimate reader of them.
   const channelBlock = extractTags(headerXml, 'channel')[0]?.inner || headerXml;
   const imageBlock = extractTags(channelBlock, 'image')[0]?.inner || '';
-  const header = channelBlock.replace(
-    /<(image|textInput|textinput|cloud|skipHours|skipDays)(?=[\s/>])[\s\S]*?<\/\1\s*>/gi,
-    ''
-  );
+  const header = stripElementBlocks(channelBlock, [
+    'image', 'textInput', 'textinput', 'cloud', 'skipHours', 'skipDays',
+  ]);
   const feedTitle = clampText(restore(firstTagText(header, ['title'])) || feedUrl, MAX_TITLE_CHARS);
   // http(s) only: this becomes the base for every relative link in the body (see url.js).
   const siteUrl = httpSiteUrl(resolveUrl(restore(firstTagText(header, ['link'])), feedUrl));

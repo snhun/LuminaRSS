@@ -757,6 +757,68 @@ for (const [label, manifest] of [['chromium', chromiumManifest], ['firefox', fir
 assert.ok(chromiumManifest.background.service_worker, 'chromium must use a service worker');
 assert.ok(Array.isArray(firefoxManifest.background.scripts), 'firefox must use background scripts');
 assert.equal(firefoxManifest.background.type, 'module', 'firefox event page is an ES module');
+
+// The two targets must agree on everything except the background shape.
+//
+// Each manifest used to be asserted on a *different* subset (mv3 / three permissions / locale /
+// `<all_urls>` / background shape / gecko floor / CSP), so a permission or a CSP rule added to
+// only one target shipped silently — and nothing referenced `minimum_chrome_version` at all, so
+// raising or lowering the declared Chrome floor was invisible to the whole suite.
+assert.deepEqual(
+  chromiumManifest.permissions,
+  firefoxManifest.permissions,
+  'both targets must request the same permission set'
+);
+assert.deepEqual(
+  chromiumManifest.host_permissions,
+  firefoxManifest.host_permissions,
+  'both targets must request the same host permissions'
+);
+assert.deepEqual(
+  chromiumManifest.content_security_policy,
+  firefoxManifest.content_security_policy,
+  'both targets must carry the same extension-pages CSP'
+);
+assert.equal(
+  chromiumManifest.minimum_chrome_version,
+  '110',
+  'the Chrome floor is load-bearing: older versions do not keep the service worker alive for a long refresh'
+);
+// Every requested permission must be one the code actually uses. `activeTab` grants the
+// temporary host access the feed-discovery `scripting.executeScript` needs when the user has
+// restricted site access to "on click"; the rest map to a concrete API below.
+const USED_PERMISSIONS = {
+  storage: /extApi\.storage\./,
+  unlimitedStorage: null, // no API surface: it lifts the quota the body cache needs
+  alarms: /extApi\.alarms\./,
+  notifications: /extApi\.notifications/,
+  activeTab: null, // implied by the `scripting` call on the active tab
+  scripting: /extApi\.scripting\.executeScript/,
+};
+const allSrcText = (function collectSrc(dir) {
+  let text = '';
+  for (const name of fs.readdirSync(dir)) {
+    const full = path.join(dir, name);
+    const stat = fs.lstatSync(full);
+    if (stat.isDirectory()) text += collectSrc(full);
+    else if (stat.isFile() && /\.(?:js|html)$/.test(name)) text += `${fs.readFileSync(full, 'utf8')}\n`;
+  }
+  return text;
+})(path.join(ROOT, 'src'));
+for (const permission of chromiumManifest.permissions) {
+  assert.ok(
+    Object.hasOwn(USED_PERMISSIONS, permission),
+    `"${permission}" is requested but no rule here accounts for it — add one, or drop the permission`
+  );
+  const pattern = USED_PERMISSIONS[permission];
+  if (pattern) {
+    assert.match(
+      allSrcText,
+      pattern,
+      `"${permission}" is requested but its API is never called in src/`
+    );
+  }
+}
 const gecko = firefoxManifest.browser_specific_settings.gecko;
 assert.ok(
   Number(gecko.strict_min_version.split('.')[0]) >= 128,
@@ -1599,11 +1661,28 @@ mockBytesInUse = 0;
   delete globalThis.chrome.storage.local.getKeys;
   memStore.set('body:sweep-orphan', '<p>orphan</p>');
   memStore.set('body:sweep-live', '<p>live</p>');
-  const swept = await storageMod.maintainStorage([{ id: 'sweep-live', feedId: 'f9' }]);
+  // The live row has to *claim* the body, exactly as a hydrated stored row does.
+  //
+  // The sweep used to treat "an article with this id exists" as "this body is valid", which kept
+  // every body whose row existed whether or not the row pointed at it — so a body the per-save
+  // budget had refused (the row's `bodyKey` is deliberately dropped, the previous body stays on
+  // disk) was unreclaimable by any path, forever. Validity is the claim, not the row.
+  const swept = await storageMod.maintainStorage([
+    { id: 'sweep-live', feedId: 'f9', bodyKey: storageMod.bodyFingerprint('<p>live</p>') },
+  ]);
   globalThis.chrome.storage.local.getKeys = realGetKeys;
   assert.ok(swept.orphans >= 1, 'an orphan is swept without getKeys');
   assert.equal(memStore.has('body:sweep-orphan'), false, 'the orphan body is gone');
   assert.equal(memStore.has('body:sweep-live'), true, 'the live body is kept');
+  // …and a body no row claims any more is reclaimed even though its article row still exists.
+  memStore.set('body:sweep-unclaimed', '<p>stale</p>');
+  const again = await storageMod.maintainStorage([{ id: 'sweep-unclaimed', feedId: 'f9' }]);
+  assert.equal(
+    memStore.has('body:sweep-unclaimed'),
+    false,
+    'a body whose row no longer claims it is reclaimed (a budget-refused body must not leak)'
+  );
+  assert.ok(again.orphans >= 1, 'and it is reported as an orphan');
 }
 
 // 32a-quinquies. A feed row written before `failCount`/`lastFetched` existed is already in the
@@ -1623,7 +1702,9 @@ mockBytesInUse = 0;
 // 32b. Housekeeping a refresh can ask for explicitly: orphan bodies go, live ones stay.
 memStore.set('body:orphan', '<p>orphan</p>');
 memStore.set('body:kept-article', '<p>keep</p>');
-const maintained = await storageMod.maintainStorage([{ id: 'kept-article', feedId: 'f9' }]);
+const maintained = await storageMod.maintainStorage([
+  { id: 'kept-article', feedId: 'f9', bodyKey: storageMod.bodyFingerprint('<p>keep</p>') },
+]);
 assert.ok(maintained.orphans >= 1, 'orphan bodies are swept');
 assert.equal(memStore.has('body:orphan'), false, 'the orphan is gone');
 assert.equal(memStore.has('body:kept-article'), true, 'a live article keeps its body');

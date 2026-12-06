@@ -235,8 +235,6 @@ function stripCommentsLinear(text) {
  * sanitised like any other markup and the tag that made it raw text is gone.
  */
 const RAW_TEXT_END_RES = new Map();
-/** Compiled `<(/?)name …>` matchers for `skipElementSubtree`, one per tag name. */
-const SUBTREE_RE = new Map();
 
 /**
  * Per-document memo of "no closing tag for <name> exists at or after this position".

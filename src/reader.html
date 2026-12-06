@@ -103,17 +103,22 @@
           </div>
           <div class="list-title-actions">
             <button id="markAllReadBtn" class="btn btn-ghost btn-xs" data-i18n="markAllRead">全部已读</button>
+            <!-- The pre-JS state mirrors `DEFAULT_SETTINGS.listCollapsed` (collapsed).
+                 It used to ship expanded, so every load painted a visible search row and
+                 collapsed it one frame later — the same first-paint jump the stylesheet
+                 avoids for `--sidebar-w`. A user who prefers expanded sees the mirrored,
+                 equally brief jump. -->
             <button
               id="controlsToggle"
-              class="btn btn-ghost btn-icon controls-toggle"
-              aria-expanded="true"
+              class="btn btn-ghost btn-icon controls-toggle is-collapsed"
+              aria-expanded="false"
               data-i18n-title="toggleListControls"
               title="展开/收起筛选与搜索"
             ><span data-icon="chevron"></span></button>
           </div>
         </div>
         <button type="button" id="listSummary" class="list-summary" hidden></button>
-        <div id="listControls" class="list-controls">
+        <div id="listControls" class="list-controls" hidden>
           <div class="search-row">
             <input
               id="searchInput"

@@ -18,6 +18,13 @@ import { fileURLToPath } from 'node:url';
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(__dirname, '..');
 const SRC_DIR = path.join(ROOT, 'src');
+
+/** Printed by `--help`; also the text a mistyped flag points at. */
+const USAGE_TEXT = `Usage: node scripts/build.mjs [--version <1.2.3>]
+
+  --version <v>   build v<v> instead of the version in package.json
+  -h, --help      show this message
+`;
 const MANIFESTS_DIR = path.join(ROOT, 'manifests');
 const DIST_DIR = path.join(ROOT, 'dist');
 
@@ -35,9 +42,18 @@ function packageVersion() {
       return pkg.version.trim();
     }
   } catch (_) {
-    // Fall through to the historical default.
+    // Reported below as "no valid version"; a build must not invent one.
   }
-  return '1.0.0';
+  // Fail loudly instead of defaulting.
+  //
+  // This used to return the historical `'1.0.0'`. A merge-mangled or hand-edited `version` then
+  // produced a publishable package whose `manifest.version` was 1.0.0 with exit code 0 and no
+  // diagnostic at all — the exact silent-wrong-number failure the surrounding comment says was
+  // fixed (it was fixed only for the *flag*, the fallback survived). `1.0.0` is also the release
+  // workflow's pre-filled default, so both silent paths converged on the same wrong number.
+  throw new Error(
+    'package.json has no valid numeric "version" (expected 1.2.3). Fix it, or pass --version explicitly.'
+  );
 }
 
 // Standard IEEE 802.3 CRC-32 table
@@ -419,7 +435,11 @@ export function parseVersionArg(argv) {
   // `npm run build` then produced zips named `…-v1.0.0.zip` whose `manifest.version` was
   // `1.0.0` — a release candidate stamped with the previous number, and no test caught it
   // because every suite passes an explicit version to `buildAll()`.
-  let version = packageVersion();
+  //
+  // Read *after* the flags, and only when no `--version` was given: `packageVersion()` now
+  // throws on a corrupt `package.json`, and an explicit `--version 2.0.0` has to keep working
+  // even then (that is the documented escape hatch in its error message).
+  let version = '';
   let sawVersionFlag = false;
   for (let i = 0; i < argv.length; i++) {
     // `--version ''` is a value the user did pass, so it goes through validation (and fails);
@@ -427,12 +447,13 @@ export function parseVersionArg(argv) {
     if (argv[i] === '--version' && i + 1 < argv.length) {
       version = argv[i + 1].trim().replace(/^v/i, '');
       sawVersionFlag = true;
-      break;
+      i += 1;
+      continue;
     }
     if (argv[i].startsWith('--version=')) {
       version = argv[i].slice('--version='.length).trim().replace(/^v/i, '');
       sawVersionFlag = true;
-      break;
+      continue;
     }
     // A positional argument is not a version. `npm run build -- 1.1.0` used to be silently
     // ignored, which looked exactly like a successful build of the wrong version.
@@ -441,8 +462,21 @@ export function parseVersionArg(argv) {
         `Unexpected argument "${argv[i]}". Pass the version as --version ${argv[i]} (or --version=${argv[i]}).`
       );
     }
+    // An unknown flag is a typo, and a typo must not build.
+    //
+    // `--help` used to run a full build (exit 0) and `--version 1.2.3 9.9.9` silently dropped the
+    // trailing argument because the loop `break`ed after consuming the flag — the same
+    // "looks like a successful build of the wrong version" failure the positional check above
+    // exists to prevent, just one position further along.
+    if (argv[i] !== '--help' && argv[i] !== '-h') {
+      throw new Error(`Unknown option "${argv[i]}". Usage: node scripts/build.mjs [--version <1.2.3>]`);
+    }
+    if (argv[i] === '--help' || argv[i] === '-h') {
+      return USAGE_TEXT;
+    }
   }
-  if (sawVersionFlag) version = version.trim().replace(/^v/i, '');
+  if (!sawVersionFlag) version = packageVersion();
+  version = version.trim().replace(/^v/i, '');
   const parts = version.split('.');
   if (parts.length < 3 || parts.length > 4) {
     throw new Error(`Invalid extension version "${version}". Expected 3 or 4 dot-separated numbers like 1.0.0`);
@@ -543,10 +577,16 @@ export function buildAll(version = packageVersion(), outDir = DIST_DIR) {
 
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   const version = parseVersionArg(process.argv.slice(2));
-  const result = buildAll(version);
-  console.log(`Built Lumina RSS Reader v${result.version}:`);
-  for (const a of result.artifacts) {
-    const sizeKb = (fs.statSync(a.zipPath).size / 1024).toFixed(1);
-    console.log(`  - ${a.zipName} (${sizeKb} KB)`);
+  // `--help` answers with the usage text instead of building. It is a *string*, and a version
+  // never contains a newline, so the two are unambiguous.
+  if (version === USAGE_TEXT) {
+    process.stdout.write(USAGE_TEXT);
+  } else {
+    const result = buildAll(version);
+    console.log(`Built Lumina RSS Reader v${result.version}:`);
+    for (const a of result.artifacts) {
+      const sizeKb = (fs.statSync(a.zipPath).size / 1024).toFixed(1);
+      console.log(`  - ${a.zipName} (${sizeKb} KB)`);
+    }
   }
 }

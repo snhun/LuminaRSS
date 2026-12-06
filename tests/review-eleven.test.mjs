@@ -164,7 +164,16 @@ const read = (rel) => fs.readFileSync(path.join(ROOT, rel), 'utf8');
 // not, and the OPML *export* wrote whatever was stored straight back out.
 {
   const bg = read('src/background.js');
-  assert.match(bg, /siteUrl: httpSiteUrl\(entry\.siteUrl\)/, 'the importer gates the imported site URL');
+  // The gate is now type-guarded as well: `httpSiteUrl()` does `String(raw ?? '')`, which throws
+  // for an object whose `toString` is not callable — and that throw escaped the import loop, so
+  // one malformed entry lost the valid ones on both sides of it and the reply carried a raw
+  // engine message. A non-string is "no site URL", not a reason to abort the file.
+  assert.match(
+    bg,
+    /siteUrl: typeof entry\.siteUrl === 'string' \? httpSiteUrl\(entry\.siteUrl\) : ''/,
+    'the importer gates the imported site URL, and only accepts a string'
+  );
+  assert.match(bg, /if \(typeof entry\.url !== 'string'\) continue;/, 'the feed URL is type-guarded too');
   const opml = read('src/lib/opml.js');
   assert.ok(!/escapeXml\(f\.siteUrl \|\| ''\)/.test(opml), 'the export no longer writes a raw siteUrl');
   assert.match(opml, /escapeXml\(httpSiteUrl\(f\.siteUrl\)\)/, 'it gates it instead');
@@ -299,7 +308,28 @@ const read = (rel) => fs.readFileSync(path.join(ROOT, rel), 'utf8');
   assert.equal(getArticleSearchText(arts[0]), expected, 'and it is rebuilt identically');
   const src = read('src/reader.js');
   assert.match(src, /releaseDerivedText\(\)/, 'the search box calls it');
-  assert.match(src, /wasSearching && String\(next \|\| ''\)\.trim\(\) === ''/, 'when the query goes back to empty');
+  // Every path that empties the query has to go through the helper, not just the input handler.
+  //
+  // The Esc clear and `jumpToArticle()`'s reset both emptied `ui.search` without releasing, so
+  // "type a search, press Esc" — the most natural way to leave a search — pinned the ~30 MB
+  // haystack for the life of the tab. A single `maybeReleaseDerivedText()` definition plus one
+  // call per path is what makes that structural rather than incidental.
+  assert.match(
+    src,
+    /function maybeReleaseDerivedText\(\)/,
+    'the release is a shared helper, so its guard cannot drift between call sites'
+  );
+  const releaseCalls = src.match(/^\s*maybeReleaseDerivedText\(\);/gm) || [];
+  assert.equal(
+    releaseCalls.length,
+    3,
+    'all three query-clearing paths release: the input handler, the Esc clear, and jumpToArticle'
+  );
+  assert.match(
+    src,
+    /if \(String\(ui\.search \|\| ''\)\.trim\(\) !== ''\) return;/,
+    'and it only releases once the query is really empty'
+  );
 }
 
 console.log('REVIEW ELEVEN PASSED: a declared charset is verified against the bytes instead of trusted (GBK-as-utf8 and utf8-as-gbk both decode), the GB18030 fallback no longer eats Latin-1 words, BOM-less UTF-16 decodes, the body deadline is an idle timer that re-arms per chunk while the byte ceiling holds, page-controlled strings are capped before they reach the popup, every ingestion point and the OPML export gate the site address, both manifests carry an explicit CSP, the article body is out of the live region and the list is a named landmark, an empty list still speaks, controls that vanish on activation hand focus on instead of dropping it, per-card and popup controls name their article, the rule-hit cache survives flag echoes, and leaving a search releases the haystack it built.');

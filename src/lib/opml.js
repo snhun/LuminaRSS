@@ -2,7 +2,7 @@
  * OPML 2.0 Importer and Exporter (pure JS, no DOMParser dependency).
  */
 import { parseAttributes, stripXmlComments } from './parser.js';
-import { normalizeFeedInputUrl, feedDedupeKey } from './url.js';
+import { normalizeFeedInputUrl, feedDedupeKey, httpSiteUrl } from './url.js';
 
 // Control characters XML 1.0 cannot represent at all — not even as a character reference.
 const XML_ILLEGAL_CHARS = /[\u0000-\u0008\u000B\u000C\u000E-\u001F]/g;
@@ -43,12 +43,6 @@ function escapeXml(str) {
  */
 function customTitleAttr(feed) {
   return ` luminaCustomTitle="${feed && feed.customTitle ? '1' : '0'}"`;
-}
-
-/** `http(s)`-only gate for a site address; anything else (javascript:, data:, relative) yields ''. */
-function httpSiteUrl(raw) {
-  const trimmed = String(raw ?? '').trim();
-  return /^https?:\/\//i.test(trimmed) ? trimmed : '';
 }
 
 /**
@@ -131,9 +125,15 @@ export function parseOpml(xmlText, defaultFolder = '') {
           folder: folderStack[folderStack.length - 1] || defaultFolder,
         });
       }
-      if (!isSelfClosing) {
-        folderStack.push(folderStack[folderStack.length - 1] || defaultFolder);
-      }
+      // A feed outline's children are a feed's own sub-items, not a folder: nothing is pushed
+      // for it, so a feed outline that is *not* self-closed must not push either.
+      //
+      // The line that used to be here pushed the inherited folder, which is exactly what a child
+      // would have computed anyway — so it changed nothing for a well-formed file but left a
+      // phantom entry on the stack when the file omits the `</outline>` (unclosed leaf). The
+      // folder's own `</outline>` then popped the phantom instead, and *every later top-level
+      // feed in the file inherited that folder* — silently, with no error and no way to tell it
+      // from the exporter's intent.
     } else if (!isSelfClosing) {
       folderStack.push(title || defaultFolder);
     }

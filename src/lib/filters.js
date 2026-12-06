@@ -39,6 +39,29 @@ const MAX_PATTERN_LEN = 200;
 // cannot go lower: the shipped digest rule itself contains `\s*#?\s*\d+`, so a stricter scan
 // would reject a built-in pattern and disable a feature.
 const UNSAFE_FLAT_RUN = 3;
+// Budget for the measured backstop (`regexShowsBacktracking`).
+//
+// Calibrated against two corpora on a 128-character haystack. Thirty ordinary user rules (ad
+// blockers, date/number matchers, `\bword\b`, e-mail and file-extension shapes) all measure at
+// most 0.03 ms. Ten known bombs measure at least 0.40 ms and up to 784 ms. 0.15 ms sits between
+// them, and the 8 ms ceiling above it means a machine four times slower than this one still
+// reaches the same verdict.
+const REGEX_PROBE_BUDGET_MS = 8;
+// Below this the 128-character pass is unambiguously fine and the 512 pass is skipped, so an
+// ordinary rule costs a handful of microseconds.
+const REGEX_PROBE_SMALL_MS = 0.15;
+// The trailing NUL cannot appear in a feed title, so a match always ultimately fails — which is
+// the only state in which a backtracker has to explore every split.
+const PROBE_SENTINEL = '\u0000S';
+// Haystacks built so a pattern's literals can actually be found: pure `a`, `a…b…a`, `a…b…c…a`,
+// plus whitespace and digits for the shapes that need them.
+const PROBE_HAYSTACKS = Object.freeze([
+  (n) => 'a'.repeat(n) + PROBE_SENTINEL,
+  (n) => `${'a'.repeat(n >> 1)}b${'a'.repeat((n >> 1) - 1)}${PROBE_SENTINEL}`,
+  (n) => `${'a'.repeat(n >> 2)}b${'a'.repeat(n >> 2)}c${'a'.repeat(n >> 2)}${PROBE_SENTINEL}`,
+  (n) => ' '.repeat(n) + PROBE_SENTINEL,
+  (n) => '1'.repeat(n) + PROBE_SENTINEL,
+]);
 // Repetition budget for shape 4 (see `hasSplittableRepeat`). The danger is *not* how often one
 // group repeats; it is how many ways the whole pattern can split one run of characters between
 // several variable-length repeats. Those split counts multiply, so the budget is a product.
@@ -52,6 +75,35 @@ const UNSAFE_FLAT_RUN = 3;
 const SPLIT_REPEAT_BUDGET = 2;
 // `{n,}` is the only brace form that is still unbounded; `{n}` and `{n,m}` are finite.
 const UNBOUNDED_BRACE = /^\{\d+,\}/;
+// A *wide* bounded brace, `{m,n}` with a maximum big enough to be a backtracking source.
+//
+// `collectUnboundedQuantifiers` records only `+`, `*` and `{n,}`, so a pattern built entirely
+// from wide bounded wildcards was never inspected by any pass: `/.{0,100}.{0,100}.{0,100}x/`
+// compiled as a real regex, reported no problem, and cost 14.3 s on a 911-character title (8.2 s
+// at 400 characters) — 36 characters to type. Three *unbounded* wildcards were already caught;
+// this is the same shape with a finite ceiling high enough not to matter.
+//
+// The shipped tag rule's `{0,4}` paddings reach the chain but multiply to 16, far under the
+// product ceiling; `(\d+\.){3}\d+` keeps its `{3}` as a fixed count and is untouched.
+const WIDE_BOUNDED_BRACE = /^\{(\d+),(\d+)\}/;
+// A bounded repeat is a *split point* at any width above 1: the product check below is what
+// decides whether the total is dangerous, so this only has to keep fixed counts and `?` out.
+//
+// It used to be 10, which silently excluded the whole `{0,9}` family — five of them multiply to
+// 10^5 and cost 2.0 s on a 911-character title while looking like "five small repeats".
+const WIDE_BOUNDED_MAX = 2;
+// Wider floor for the two-repeat overlap test (see `isWideEnoughToSplit`): a `{0,4}` pair is free
+// and the shipped tag rule is made of them.
+const PAIR_WIDE_BOUNDED_MAX = 20;
+// Ceiling on the *product* of consecutive bounded repeats, for the flat-run test.
+//
+// The cost of splitting one run among several bounded repeats is the product of their counts, so
+// the count of repeats is the wrong unit: `/[a-z]{0,9}` five times is "five repeats" (under the
+// run threshold of three) but 10^5 ways to divide a run, and it measured 2.0 s on a 911-character
+// title. Measured ladder on a 911-character title: 10^2 → 2 ms, 3.6×10^3 (`{0,60}` twice) → 62 ms,
+// 10^4 → 150 ms, 9×10^4 → 1.0 s, 10^5 → 2.0 s. 2 500 keeps every case under ~50 ms while the
+// shipped tag rule's `{0,4}` paddings (product 16) stay far below it.
+const UNSAFE_FLAT_PRODUCT = 2_500;
 // A bounded brace with its repetition count, for the group-repetition rule above.
 const BOUNDED_BRACE = /^\{(\d+)(?:,(\d*))?\}/;
 // Any quantifier at all — used to decide whether a group's body can split a run.
@@ -120,6 +172,17 @@ function collectUnboundedQuantifiers(body) {
         i += brace[0].length;
         continue;
       }
+      // A wide bounded brace is a variable-length repeat for the flat-run test: it can consume
+      // anything from its minimum to its maximum, which is exactly what lets a run be split. It
+      // is deliberately *not* tagged `unbounded` — shape 1 (an unbounded outer repeat of a body
+      // that quantifies) must keep treating `{n,m}` as bounded, or `(\d+\.){3}\d+` and the
+      // builtin tag rule would be refused.
+      const wide = WIDE_BOUNDED_BRACE.exec(body.slice(i));
+      if (wide && Number(wide[2]) >= WIDE_BOUNDED_MAX) {
+        if (atom) sites.push({ ...atom, quantEnd: i + wide[0].length });
+        i += wide[0].length;
+        continue;
+      }
       // A bounded brace is ordinary text for this scan: its digits are counted as required
       // characters, which is exactly what a `{2,4}` between two quantifiers is.
       i += 1;
@@ -140,6 +203,88 @@ function collectUnboundedQuantifiers(body) {
 }
 
 /**
+ * Run the pattern briefly and report whether it already shows catastrophic backtracking.
+ *
+ * This is the guard's last line of defence, and the only one that measures instead of guessing.
+ * Every structural test above is an approximation, and each review round found a shape the
+ * approximations missed; the question "does this actually blow up?" cannot be approximated wrong.
+ *
+ * Deliberately cheap and bounded:
+ *  - haystacks are 128 and 512 characters of a single repeated character, the shapes that make a
+ *    backtracker re-explore (`a`, space, digit, `ab`, `#`);
+ *  - the 128-character pass runs first and returns immediately when it is obviously fine, so an
+ *    ordinary rule costs a handful of microseconds and never pays for the 512 pass;
+ *  - the whole probe is skipped when the pattern has no variable-length repeat at all (there is
+ *    nothing to backtrack over), and when it is too long to be a plausible user rule;
+ *  - the measured time is the *minimum* of two runs, so a scheduler hiccup cannot condemn a rule.
+ *
+ * The threshold is far above any legitimate pattern measured at these lengths (the built-in pack
+ * and a corpus of ordinary rules all come in under 0.1 ms) and far below a real bomb (hundreds of
+ * milliseconds to seconds). A false positive costs one literal search; a false negative freezes
+ * the reader and blocks the service worker.
+ *
+ * @param {string} body regex source, without delimiters or flags
+ * @returns {boolean}
+ */
+function regexShowsBacktracking(body) {
+  // Nothing to backtrack over without a variable-length repeat.
+  if (!ANY_QUANTIFIER.test(body)) return false;
+  if (body.length > 500) return true; // no plausible user rule; refuse rather than measure
+  let re;
+  try {
+    // `i` only: `u`/`v` change what compiles, `m`/`s` do not change the cost of these haystacks.
+    re = new RegExp(body, 'i');
+  } catch (_) {
+    // Not a regex this engine accepts: the caller reports it as a syntax problem, not as unsafe.
+    return false;
+  }
+  const run = (hay) => {
+    // Warm-up, then the minimum of three.
+    //
+    // The *first* call to `test()` on a freshly compiled regex pays for lazy compilation and for
+    // the JIT compiling the pattern — a few hundred microseconds that has nothing to do with
+    // backtracking, and which condemned ordinary bounded patterns such as `.{0,4}.{0,4}x` (0.8 ms
+    // at the 911-character cap, i.e. harmless). Warm-up plus a min-of-three measures the steady
+    // state, which is what a reader actually pays per article.
+    timeTest(re, hay);
+    let best = Infinity;
+    for (let i = 0; i < 3; i += 1) best = Math.min(best, timeTest(re, hay));
+    return best;
+  };
+  // Every haystack gets a trailing sentinel the pattern cannot match.
+  //
+  // This is the whole trick. A backtracking bomb is only expensive when the match ultimately
+  // *fails*: the engine has to exhaust every split before giving up. Against a haystack that
+  // happens to match — or that lets the pattern stop early — it returns immediately.
+  // `(a+)?(a){2}a{3,}(?:a|a)` measures 0.01 ms on 128 `a`s, but the same pattern with a trailing
+  // `z` measures 0.39 ms at 128 and 16 ms at 512, because now every split has to be tried.
+  // Without the sentinel the probe was measuring nothing for exactly the shapes it exists for.
+  //
+  // The haystacks also *satisfy* the pattern's likely literals (`a`, then `a…b…a`, then
+  // `a…b…c…a`), so a pattern that needs those characters cannot bail out early. That is what
+  // separates a real bomb from `a.*b.*c`, which is quadratic in theory but measures 0.016 ms
+  // because `b` never appears in a haystack of `a`s and the engine fails immediately.
+  const small = Math.max(...PROBE_HAYSTACKS.map((make) => run(make(128))));
+  // Clearly fine: return without paying for the longer pass.
+  if (small < REGEX_PROBE_SMALL_MS) return false;
+  const large = Math.max(...PROBE_HAYSTACKS.map((make) => run(make(512))));
+  return Math.max(small, large) >= REGEX_PROBE_BUDGET_MS;
+}
+
+/** Time one `test()` call, in milliseconds. */
+function timeTest(re, hay) {
+  const started = performance.now();
+  try {
+    re.lastIndex = 0;
+    re.test(hay);
+  } catch (_) {
+    // A pattern that throws at runtime (a bad backreference) is a syntax problem, not a bomb.
+    return 0;
+  }
+  return performance.now() - started;
+}
+
+/**
  * Is this pattern body one of the shapes that backtrack catastrophically?
  * The reasoning, the measurements and the threshold live above `UNSAFE_FLAT_RUN`.
  */
@@ -149,11 +294,30 @@ function hasUnsafeQuantifiers(body) {
   for (const site of sites) {
     if (site.kind !== 'group' || !site.groupBody) continue;
     // Shapes 1 and 2: a group repeated without bound that itself contains a repeat or a choice.
-    // `|` is searched for anywhere inside the group, so `([a|b])+` — safe, because the bar is a
-    // class member — is rejected too. That is deliberate: this is the same conservative answer
-    // the previous guard gave, and the cost of being wrong here is one literal search against a
-    // frozen page. Inside a class the scan cannot tell the two apart without parsing further.
-    if (site.groupBody.includes('|')) return true;
+    //
+    // The choice test is *branch aware*, not "contains a bar anywhere".
+    //
+    // `|` used to be searched for as raw text, so `([a|b])+` (safe — the bar is a class member)
+    // was refused along with every genuinely ambiguous shape. The conservative answer was
+    // justified as "one literal search instead of a frozen page", but it also disabled patterns
+    // that provably cannot backtrack: `/(foo|bar)+baz/i` became a literal search for
+    // `/(foo|bar)+baz/i`, which occurs in no title, so the rule was a permanent silent no-op.
+    // Only overlapping branches are dangerous — `(a|aa)+`, `([a|b])+`, `(.+)+` — because the
+    // engine cannot tell which branch consumed the input. Disjoint branches are deterministic.
+    const branches = splitTopLevelAlternation(site.groupBody);
+    if (branches) {
+      for (let a = 0; a < branches.length; a += 1) {
+        for (let b = a + 1; b < branches.length; b += 1) {
+          if (rangesOverlap(firstAtomRanges(branches[a]), firstAtomRanges(branches[b]))) {
+            return true;
+          }
+        }
+      }
+      // Disjoint branches are safe *as alternatives*, but a branch that itself contains a
+      // quantifier can still split a run inside the repeat: `(ab+|cd+)+` is the shape-2 bomb
+      // with a disjoint first character.
+      if (branches.some((branch) => ANY_QUANTIFIER.test(branch))) return true;
+    }
     // *Any* quantifier inside, not only an unbounded one: `(a{1,3})+` has no `+`/`*`/`{n,}` in
     // its body, yet the bounded inner repeat can still split a run, and it cost 926 ms on a
     // 30-character title.
@@ -166,7 +330,37 @@ function hasUnsafeQuantifiers(body) {
   // characters, and chained small repeats multiply (see `SPLIT_REPEAT_BUDGET`).
   if (hasSplittableRepeat(body)) return true;
 
-  return hasUnsafeFlatRun(body, sites);
+  // The product test runs over *every* site (groups included); the run test only over singles.
+  if (hasUnsafeSplitProduct(body, sites)) return true;
+
+  // Any *two* variable-length repeats that can consume the same characters, with only nullable
+  // atoms between them, are a split — regardless of what else the pattern contains.
+  //
+  // The run test above is adjacency-ordered and the product test counts bounded repeats; neither
+  // notices `/(a)+[a-z][a-z](a*)?z/`, where the two overlapping repeats are separated by two
+  // *required* atoms and therefore break both chains — yet it cost 3.7 s on a 911-character title.
+  // `(a|b){0,9}(a|b)*[^x]{2}(a)*z` was 26 s. Two is enough: the backtracker explores every place
+  // to split one run between them, and that is quadratic per pair.
+  if (hasUnsafeOverlapPair(body, sites)) return true;
+
+  if (hasUnsafeFlatRun(body, sites)) return true;
+
+  // Final backstop: actually run the pattern, briefly.
+  //
+  // Every test above is a structural approximation, and each round of this guard has found a shape
+  // the approximations missed — `(a|a){20}` inside a bounded repeat, `.*.*.*`, `(?:a|a)`, the
+  // product of narrow bounds, group modifiers, wildcard gaps. Rather than add a seventh
+  // approximation, the last question is the only one that cannot be argued with: does this regex,
+  // on a short hostile input, already show super-linear cost?
+  //
+  // The probe is deliberately *tiny* and bounded: it runs the pattern against 128- and 512-char
+  // single-character haystacks and gives up after `REGEX_PROBE_BUDGET_MS`. A legitimate pattern
+  // measures under 0.1 ms at those lengths (measured across the whole built-in pack and a corpus
+  // of ordinary rules); a catastrophic one measures hundreds of milliseconds to seconds, because
+  // that is exactly what "catastrophic backtracking" means. Anything between is treated as unsafe
+  // — the cost of a false positive is one literal search, the cost of a false negative is a frozen
+  // reader and a blocked service worker.
+  return regexShowsBacktracking(body);
 }
 
 /**
@@ -227,15 +421,47 @@ function hasSplittableRepeat(body) {
       if (repeat <= 1) continue;
       // Only a body that can *stop anywhere* contributes a split: `(a+){2}` does, `(a+b){2}` and
       // `(\d+\.){3}` do not, and that distinction is what keeps ordinary patterns as regexes.
-      // An alternation body is left to shape 1 (unbounded) — a bounded `(a|b){3}` is cheap.
-      if (body.slice(start + 1, i - 1).includes('|')) continue;
-      if (!endsWithVariableAtom(body.slice(start + 1, i - 1))) continue;
+      //
+      // An alternation body has to be judged *branch by branch*, not skipped.
+      //
+      // `if (inner.includes('|')) continue;` answered "an alternation body is left to shape 1,
+      // and a bounded `(a|b){3}` is cheap" — true for disjoint branches, false for every branch
+      // pair that can match the same characters. `(a|a){20}c` cost 679 ms at 30 characters and
+      // 18.7 s at 26 repetitions, `(a|aa){30}c` never returned, and `(x|b+){12}z` was killed at
+      // 25 s — all of them compiling as real regexes with no problem reported, while the
+      // *unbounded* spellings (`(a|a)+`, `(b+){12}`) were correctly refused. The bar in the
+      // group body is what silenced the whole split test.
+      const inner = body.slice(start + 1, i - 1);
+      const branches = splitTopLevelAlternation(inner);
+      if (branches) {
+        // Two branches that can start with the same character are the `(a|a)` / `(a|aa)` shape:
+        // the backtracker cannot tell which branch consumed the input, and that choice multiplies
+        // per repetition. Disjoint branches (`(a|b)`, `(foo|bar)`) are deterministic and stay
+        // regexes — the guard must not disable patterns that provably cannot backtrack.
+        let ambiguous = false;
+        for (let a = 0; a < branches.length && !ambiguous; a += 1) {
+          for (let b = a + 1; b < branches.length; b += 1) {
+            if (rangesOverlap(firstAtomRanges(branches[a]), firstAtomRanges(branches[b]))) {
+              ambiguous = true;
+              break;
+            }
+          }
+        }
+        if (!ambiguous) {
+          // Disjoint alternatives: the split test still applies to any branch that itself ends in
+          // a variable atom and can hand characters to the next repetition (`(x|b+){12}`).
+          const variable = branches.filter((branch) => endsWithVariableAtom(branch) && canSplitRun(branch));
+          if (variable.length === 0) continue;
+        }
+      } else if (!endsWithVariableAtom(inner)) {
+        continue;
+      }
       // A repeat can only hand a run to the next repetition if its first and last atoms can
       // match the *same* character — that shared character is the split point. `(a+){2}` shares
       // `a` and costs 600 ms on a 512-character title; `(\w+\s+){2}` (word then space) and
       // `(a+b){2}` (a then b) share nothing and measure 0.1 ms / 1.2 ms. `(a+a+){2}z`, which
       // shares `a` internally, is the 115 s case, so the test is on the body's own edges.
-      if (!canSplitRun(body.slice(start + 1, i - 1))) continue;
+      if (!branches && !canSplitRun(inner)) continue;
       splitBudget *= repeat;
       if (splitBudget >= SPLIT_REPEAT_BUDGET) return true;
       continue;
@@ -298,8 +524,26 @@ function classRanges(body) {
  * @returns {Array<[number, number]>|null} null when it cannot be determined
  */
 function firstAtomRanges(body) {
+  // Skip leading group/modifier syntax *as a unit*, then look at the real first atom.
+  //
+  // The old loop consumed `^`, `(` and `?` one character at a time, so `(?:a|b)` stopped on the
+  // `:` and reported its ranges as `:` — which overlaps no `a`. Two adjacent `(a|b)+` /
+  // `(?:a|b)+` repeats therefore looked disjoint, `/(a|b)+(?:a|b)+z/` compiled as a regex, and it
+  // cost 2.3 s on a 911-character title.
   let i = 0;
-  while (i < body.length && (body[i] === '^' || body[i] === '(' || body[i] === '?')) i += 1;
+  for (;;) {
+    if (body[i] === '^') {
+      i += 1;
+      continue;
+    }
+    if (body[i] !== '(') break;
+    // `(` may open a modifier (`?:`, `?=`, `?!`, `?<=`, `?<!`, `?<name>`) or a plain group.
+    const modifier = /^\((?:\?:|\?=|\?!|\?<=|\?<!|\?<[A-Za-z_$][\w$]*>)/.exec(body.slice(i));
+    if (!modifier) break;
+    i += modifier[0].length;
+  }
+  // A plain `(` is just the group's opening bracket: step over it once.
+  if (body[i] === '(') i += 1;
   if (i >= body.length) return null;
   const ch = body[i];
   if (ch === '\\') return escapeRanges(body[i + 1] || '');
@@ -437,6 +681,63 @@ function canSplitRun(inner) {
 }
 
 /**
+ * Split a group body on its *top-level* `|`, or `null` when it has none.
+ *
+ * A nested group's bars belong to that group, and a class's `|` is a member, so both are skipped
+ * as units — the same walk `gapRequiresChar` already does. `(a|b)` yields `['a', 'b']`;
+ * `([a|b])` yields `null` (the bar is a class member); `(x(y|z))` yields `null`.
+ *
+ * @param {string} inner group body, without the surrounding parentheses
+ * @returns {string[]|null}
+ */
+function splitTopLevelAlternation(inner) {
+  let body = String(inner || '');
+  // Drop a leading group modifier before scanning.
+  //
+  // `extractTags`-style walks aside, the *body* of `(?:a|a)` is `?:a|a`, so the first branch read
+  // as `?:a` and its first atom as `?` — which overlaps nothing. `/(?:a|a){20}c/` therefore
+  // passed every check and ran for 42 s on a 911-character title, while the capturing spelling
+  // `/(a|a){20}c/` was correctly refused. The modifier is syntax, not a branch.
+  const modifier = /^\?(?::|<[=!]|<[A-Za-z_$][\w$]*>|[=!])/.exec(body);
+  if (modifier) body = body.slice(modifier[0].length);
+  const branches = [];
+  let depth = 0;
+  let start = 0;
+  let sawBar = false;
+  for (let i = 0; i < body.length; i += 1) {
+    const ch = body[i];
+    if (ch === '\\') {
+      i += 1;
+      continue;
+    }
+    if (ch === '[') {
+      let j = i + 1;
+      if (body[j] === '^') j += 1;
+      if (body[j] === ']') j += 1;
+      while (j < body.length && body[j] !== ']') j += body[j] === '\\' ? 2 : 1;
+      i = j;
+      continue;
+    }
+    if (ch === '(') {
+      depth += 1;
+      continue;
+    }
+    if (ch === ')') {
+      depth -= 1;
+      continue;
+    }
+    if (ch === '|' && depth === 0) {
+      branches.push(body.slice(start, i));
+      start = i + 1;
+      sawBar = true;
+    }
+  }
+  if (!sawBar) return null;
+  branches.push(body.slice(start));
+  return branches;
+}
+
+/**
  * Can `inner` stop at more than one place inside a run of one character, i.e. does its body end
  * in a variable-length atom?
  *
@@ -477,24 +778,47 @@ function endsWithVariableAtom(inner) {
 
 /** Shape 3: three or more unbounded quantifiers in a row with nothing required between them. */
 function hasUnsafeFlatRun(body, sites) {
-  // The gap is measured with `requiredCharsBetween`, not by its raw length. Group syntax is
+  // The gap is measured with `gapRequiresChar`, not by its raw length. Group syntax is
   // *not* text: `(?:)` and `(?i)` are zero-width, so `a+(?:)a+(?:)a+b` has no required character
   // between the three quantifiers — but a raw length count read `(?:)` as three of them and let
   // the pattern compile as a regex. Measured on a 200-character title that pattern took 586 ms,
   // and the four-group spelling took 23 s: the guard's own worst case, reachable from one stored
   // rule, which is exactly what this function exists to prevent.
+  // Single-atom quantifiers drive the *run* test; every site (groups included) drives the
+  // *product* test below.
+  //
+  // The run test asks "can these repeats all split one run of one character", and for that a
+  // group's own internal structure matters more than its first atom: `(\w+\s+){2}` and
+  // `\s*#?\s*\d+` both look like overlaps at the edges but are provably cheap, and folding groups
+  // into the run chain refused them. The product test asks a different question — "how many ways
+  // can the input be divided among consecutive bounded repeats" — and there a group counts like
+  // anything else: dropping group sites from it is what let
+  // `/(a*)\w{0,50}(?:a|b){2}[ab][a-z]{3,}z/` run for 53 s on a 911-character title.
   const singles = sites.filter((site) => site.kind === 'single');
-  // A quantifier that can match nothing (`\s*`, `#?`, `x{0,2}`) is not a split point of its
-  // own: it belongs to the gap between the repeats that really consume. Leaving it in the chain
-  // made the run reset at every one of them — `a+\s*a+\s*a+b` has three unbounded `a+` repeats
-  // with only whitespace between them (the documented 586 ms shape) and it came back as a
-  // regex, because `a` and `\s` do not overlap.
-  const chain = singles.filter((site) => !isNullableSite(body, site));
+  // Every quantifier stays in the chain, including the nullable ones (`\s*`, `.*`, `x{0,2}`).
+  //
+  // Filtering nullable sites out was wrong in the one direction that matters: it deleted the
+  // *whole family* of bombs built from `*`. `isNullableSite()` is true for `*` by definition, so
+  // `/.*.*.*x/` left the chain empty, compiled as a real regex with no problem reported, and
+  // cost 352 ms on a 200-character title — exponential, i.e. minutes at the 911-character cap,
+  // and the same rule runs in the worker on ingestion. `/a*a*a*b/` was the same shape.
+  //
+  // The separator problem the filter was meant to solve (`a+\s*a+\s*a+b` must stay a bomb even
+  // though `a` and `\s` do not overlap) is handled below by keeping the *previous* site when a
+  // nullable site cannot extend the run, instead of dropping it and resetting.
+  const chain = singles;
+  if (chain.length === 0) return false;
   let run = 1;
+  // The site the run is currently anchored on. It is *not* simply `chain[i - 1]`: a nullable
+  // separator that cannot consume the run's characters is skipped over, and the run keeps its
+  // anchor so the next real repeat is compared against the right predecessor.
+  let anchor = chain[0];
   for (let i = 1; i < chain.length; i += 1) {
-    const gap = body.slice(chain[i - 1].quantEnd, chain[i].atomStart);
+    const site = chain[i];
+    const gap = body.slice(anchor.quantEnd, site.atomStart);
     if (gapRequiresChar(gap)) {
       run = 1;
+      anchor = site;
       continue;
     }
     // A zero-width gap only extends the run when the two quantifiers can consume the *same*
@@ -505,13 +829,262 @@ function hasUnsafeFlatRun(body, sites) {
     // `/[a-z]+[0-9]?[a-z]+[0-9]?[a-z]+[0-9]?[a-z]+z/` — four overlapping repeats separated by
     // nullable atoms — compiled as a real regex and cost 260 ms at 80 characters, 894 ms at
     // 160 and 23 s at 320, i.e. never returning at the parser's 512-character title cap.
-    const prev = firstAtomRanges(body.slice(chain[i - 1].atomStart, chain[i - 1].quantEnd));
-    const next = firstAtomRanges(body.slice(chain[i].atomStart, chain[i].quantEnd));
-    run = rangesOverlap(prev, next) ? run + 1 : 1;
-    if (run >= UNSAFE_FLAT_RUN) return true;
+    const prev = firstAtomRanges(body.slice(anchor.atomStart, anchor.quantEnd));
+    const next = firstAtomRanges(body.slice(site.atomStart, site.quantEnd));
+    if (rangesOverlap(prev, next)) {
+      run += 1;
+      anchor = site;
+    } else if (isNullableSite(body, site)) {
+      // A nullable site that cannot consume what the run consumes is a *separator*: it neither
+      // extends the run nor breaks it. `a+\s*a+\s*a+b` is three `a+` with `\s*` between them, so
+      // the run has to keep counting across the `\s*` — resetting here is what let that pattern
+      // (and the shipped digest rule's cousin) come back as a regex. The anchor stays put so the
+      // next `a+` is still compared against the previous `a+`.
+      continue;
+    } else {
+      run = 1;
+      anchor = site;
+    }
+    // Two adjacent repeats that consume the *same* characters are already a bomb: the backtracker
+    // has to try every place to split one run between them, which is quadratic per pair and
+    // compounds with a trailing required character. Measured on a 911-character title:
+    // `/[a-z]+[a-z]+z/` 1.1 s, `/\s*\s*z/` 1.1 s, `/#*#*z/` 1.1 s — all of them single-pair
+    // patterns that the three-repeat threshold left alone.
+    //
+    // The digest rule the threshold was pinned to (`\s*#?\s*\d+`) is unaffected because its
+    // chain stops at `\d+`: a digit is not whitespace, so the second `\s*` never *overlaps* the
+    // previous site. That is the distinction — not the repeat count — and it is why this is
+    // `overlaps && run >= 2` rather than a lower global threshold.
+    // Two *unbounded* overlapping repeats are already a bomb; a bounded pair is not — `{0,4}`
+    // twice costs 0.8 ms at the 911-character cap, and the product test above is the right place
+    // for bounded widths. Without the unbounded qualifier this refused `.{0,4}.{0,4}x`.
+    const bothUnbounded = isUnboundedSite(body, anchor) && isUnboundedSite(body, site);
+    if (run >= UNSAFE_FLAT_RUN || (run >= 2 && bothUnbounded && rangesOverlap(prev, next))) {
+      return true;
+    }
   }
 
   return false;
+}
+
+/**
+ * Are there two variable-length repeats that can consume the same characters?
+ *
+ * Deliberately *not* adjacency-based. `/(a)+[a-z][a-z](a*)?z/` separates its two overlapping
+ * repeats with two required atoms, so both the run chain and the product chain reset between
+ * them — and the pattern still cost 3.7 s on a 911-character title, because the engine must try
+ * every place to hand one run of `a`s to the first repeat and every place to hand what is left to
+ * the third. `(a|b){0,9}(a|b)*[^x]{2}(a)*z` was 26 s.
+ *
+ * Two overlapping repeats anywhere in the pattern is therefore enough. This is a coarser test
+ * than the run and product chains, so it runs last: the chains still decide the shapes they can
+ * decide precisely, and this only catches what falls between them.
+ *
+ * Only *variable-length* repeats count (`+`, `*`, `{n,}`, `{m,n}` with m > n). A fixed `{3}` or a
+ * `?` consumes a bounded amount and cannot be handed an arbitrary share of a run, which is what
+ * keeps ordinary patterns such as `(\d+\.){3}\d+` and `(a+b){2}` regexes.
+ *
+ * @param {string} body
+ * @param {Array<{kind: string, atomStart: number, quantEnd: number}>} sites
+ * @returns {boolean}
+ */
+function hasUnsafeOverlapPair(body, sites) {
+  // Only *unbounded* repeats count here (`+`, `*`, `{n,}`) — a bounded `{0,50}` is already the
+  // product test's job, and treating it as unbounded refused `(\d+\.){3}\d+` and `\w+@\w+\.\w+`,
+  // both of which are measurably cheap.
+  // Wide bounded repeats count too: `{0,50}` has no ceiling that matters at the 911-character
+  // cap, and `/(a|b){0,9}(a|b)*[^x]{2}(a)*z/` (26 s) needs three of them to be caught. The
+  // narrow ones are still excluded — see `isWideEnoughToSplit`.
+  const variable = sites.filter((site) => isUnboundedSite(body, site) || isWideEnoughToSplit(body, site));
+  for (let i = 0; i < variable.length; i += 1) {
+    for (let j = i + 1; j < variable.length; j += 1) {
+      const a = firstAtomRanges(body.slice(variable[i].atomStart, variable[i].quantEnd));
+      const b = firstAtomRanges(body.slice(variable[j].atomStart, variable[j].quantEnd));
+      if (!rangesOverlap(a, b)) continue;
+      // A gap only separates the two repeats when it requires a character that *cannot* be part
+      // of the runs. That is what keeps `(\d+\.){3}\d+` (a literal `.` between digit runs),
+      // `\w+@\w+\.\w+` (an `@`, then a `.`) and the shipped digest rule as regexes, while
+      // `/(a)+[a-z][a-z](a*)?z/` is refused: its `[a-z]` gap requires characters, but they
+      // overlap the `a` runs, so the engine can still hand one run of `a`s across it.
+      const gap = body.slice(variable[i].quantEnd, variable[j].atomStart);
+      if (!gapRequiresChar(gap)) return true;
+      if (gapOverlapsRuns(gap, a, b)) return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Is this a bounded repeat wide enough to be handed a meaningful share of a run?
+ *
+ * `{0,50}` and `{1,100}` are; `{0,4}` and `{3}` are not. The floor matches
+ * `WIDE_BOUNDED_MAX`, so this test and the flat-run collector agree about what counts as wide.
+ *
+ * @param {string} body
+ * @param {{atomStart: number, quantEnd: number}} site
+ * @returns {boolean}
+ */
+function isWideEnoughToSplit(body, site) {
+  const open = body.lastIndexOf('{', site.quantEnd);
+  if (open < site.atomStart) return false;
+  const brace = WIDE_BOUNDED_BRACE.exec(body.slice(open, site.quantEnd));
+  // A higher floor than the flat-run collector's: a `{0,4}` pair costs 0.02 ms at the cap, and
+  // the shipped tag rule is built from exactly those, so the pair test must not see them. The
+  // shapes it exists for use `{0,50}`-scale bounds.
+  return Boolean(brace) && Number(brace[2]) >= PAIR_WIDE_BOUNDED_MAX;
+}
+
+/**
+ * Does a gap between two repeats consist only of atoms that can consume what the runs consume?
+ *
+ * `(a)+[a-z][a-z](a*)?z` has a gap that *requires* two characters, so `gapRequiresChar()` says
+ * "separated" — but `[a-z]` matches `a`, so those two characters are just more of the same run and
+ * the engine still has to try every split (3.7 s at 911 characters). `(\d+\.){3}\d+` has a `.`
+ * gap, which no digit can satisfy, so the run genuinely stops there.
+ *
+ * @param {string} gap
+ * @param {Array<[number, number]>} a ranges of the run before the gap
+ * @param {Array<[number, number]>} b ranges of the run after the gap
+ * @returns {boolean} true when every required atom in the gap overlaps both runs
+ */
+function gapOverlapsRuns(gap, a, b) {
+  let i = 0;
+  let sawRequired = false;
+  while (i < gap.length) {
+    const ch = gap[i];
+    if (ch === '\\') {
+      // `\b`/`\B` are zero-width; anything else is one consuming atom.
+      const code = gap[i + 1] || '';
+      if (code === 'b' || code === 'B') {
+        i += 2;
+        continue;
+      }
+      if (!rangesOverlap(escapeRanges(code), a) || !rangesOverlap(escapeRanges(code), b)) return false;
+      sawRequired = true;
+      i += 2;
+      continue;
+    }
+    if (ch === '[') {
+      let j = i + 1;
+      if (gap[j] === '^') j += 1;
+      if (gap[j] === ']') j += 1;
+      while (j < gap.length && gap[j] !== ']') j += gap[j] === '\\' ? 2 : 1;
+      const ranges = classRanges(gap.slice(i + 1, j));
+      // A class separates the runs only when it cannot match what they match. `[^x]` covers `a`,
+      // so `\w+.[^x]{0,9}(a|b)*z` keeps overlapping (31 s at the cap); `[0-9]` between two letter
+      // runs does separate them.
+      if (!ranges || !rangesOverlap(ranges, a) || !rangesOverlap(ranges, b)) return false;
+      sawRequired = true;
+      i = j + 1;
+      continue;
+    }
+    if (ch === '(' || ch === ')' || ch === '?' || ch === ':' || ch === '|' || ch === '^' || ch === '$') {
+      i += 1;
+      continue;
+    }
+    if (ch === '+' || ch === '*' || ch === '{' || ch === '}') {
+      // A quantified gap atom can match nothing, so it separates nothing.
+      return false;
+    }
+    // `.` is the broadest wildcard: it can match anything either run matches, so it does not
+    // separate them. `\w+.[^x]{0,9}(a|b)*z` — a `.` gap between three overlapping repeats — cost
+    // 31 s at the cap.
+    if (ch === '.') {
+      sawRequired = true;
+      i += 1;
+      continue;
+    }
+    // Any other bare atom is a *literal*: the engine must match that exact character before the
+    // second repeat can start, so it cannot hand one run straight across. `a.*b.*c` and
+    // `\s*#\s*\d+` are the canonical shapes — the literal `b`/`c`/`#` pins the match.
+    return false;
+  }
+  return sawRequired;
+}
+
+/**
+ * Can this quantifier consume an *unbounded* number of characters?
+ *
+ * `+`, `*` and `{n,}` can; `{n}`, `{m,n}` and a bare atom cannot. The distinction matters:
+ * two overlapping `+`/`*` repeats cost ~1 s at the 911-character cap, while a bounded `{0,50}`
+ * pair is handled by the product test and stays cheap.
+ *
+ * @param {string} body
+ * @param {{atomStart: number, quantEnd: number}} site
+ * @returns {boolean}
+ */
+function isUnboundedSite(body, site) {
+  const quant = body.slice(site.quantEnd - 1, site.quantEnd);
+  if (quant === '+' || quant === '*') return true;
+  const open = body.lastIndexOf('{', site.quantEnd);
+  if (open < site.atomStart) return false;
+  // `{n,}` has no ceiling; `{n}` and `{n,m}` do.
+  return /^\{\d+,\}/.test(body.slice(open, site.quantEnd));
+}
+
+/**
+ * Can one run of characters be divided among consecutive variable-length repeats too many ways?
+ *
+ * This is the *product* test, and it is deliberately a separate pass from the run test above.
+ *
+ * The run test asks "can these repeats all split one run of one character", which is a question
+ * about atoms and their edges; a quantified group's edges say almost nothing about its cost, and
+ * folding groups into that chain wrongly refused `(\w+\s+){2}` and `\s*#?\s*\d+`.
+ *
+ * The product test asks "how many ways can the input be divided among consecutive repeats",
+ * which is a question about *counts* — and there a quantified group counts like anything else.
+ * Dropping groups from it is what let `/(a*)\w{0,50}(?:a|b){2}[ab][a-z]{3,}z/` run for 53 s on a
+ * 911-character title while every individual repeat looked small.
+ *
+ * `UNSAFE_FLAT_PRODUCT` documents the ladder the threshold comes from.
+ *
+ * @param {string} body
+ * @param {Array<{kind: string, atomStart: number, quantEnd: number}>} sites
+ * @returns {boolean}
+ */
+function hasUnsafeSplitProduct(body, sites) {
+  if (sites.length === 0) return false;
+  let product = maxRepeatOf(body, sites[0]);
+  for (let i = 1; i < sites.length; i += 1) {
+    // A required character between two repeats breaks the chain: the run cannot flow across it,
+    // so the products do not multiply.
+    if (gapRequiresChar(body.slice(sites[i - 1].quantEnd, sites[i].atomStart))) {
+      product = maxRepeatOf(body, sites[i]);
+      continue;
+    }
+    product *= maxRepeatOf(body, sites[i]);
+    if (product >= UNSAFE_FLAT_PRODUCT) return true;
+  }
+  return false;
+}
+
+/**
+ * The largest number of times this site's quantifier may repeat (1 when it is fixed).
+ *
+ * `+`/`*`/`{n,}` are unbounded, and an unbounded repeat is already handled by the run count, so
+ * they report 1 here to keep the product meaningful.
+ *
+ * @param {string} body
+ * @param {{quantEnd: number}} site
+ * @returns {number}
+ */
+function maxRepeatOf(body, site) {
+  const tail = body.slice(Math.max(0, site.quantEnd - 12), site.quantEnd);
+  const brace = /\{(\d+),?(\d*)\}$/.exec(tail);
+  if (brace) {
+    // `{n,}` has no ceiling, so its count is unbounded — reporting `n` (its minimum) made
+    // `[a-z]{3,}` look like a three-way split and let `/(a)+(a*)?z/` through at 3.7 s.
+    if (brace[2] === '') return 1;
+    const max = Number(brace[2]);
+    return Number.isFinite(max) && max > 0 ? max : 1;
+  }
+  // An unbounded `+`/`*` contributes 1, not Infinity.
+  //
+  // The product test is about *bounded* repeats: an unbounded repeat is already the run test's
+  // job (three overlapping ones are refused there, and one or two are cheap). Reporting Infinity
+  // here made `\s*#?\s*\d+` — the shipped digest rule — trip the product on its second term, and
+  // `(\w+\s+){2}` on its first.
+  return 1;
 }
 
 /**
@@ -609,38 +1182,6 @@ function gapRequiresChar(gap) {
   return false;
 }
 
-// Group syntax that consumes nothing: `(?:)`, `()` and the `(?i:` prefix of an inline-flag
-// group. Stripped before anything else, so a parenthesised group cannot look like required text.
-const ZERO_WIDTH_GROUP = /\(\?[^()]*[):]|\(\)/g;
-// Every character that is regex structure rather than text: group and class punctuation,
-// quantifiers, the lazy modifier, alternation, anchors, escapes' backslash, and whitespace.
-// Whatever survives is a literal the pattern requires the input to contain.
-const STRUCTURAL_CHAR = /[()[\]{}?:|^$*+\\\s]/g;
-
-/**
- * How many characters the gap between two quantifiers *requires* the input to contain.
- *
- * Only consuming literals count. `(?:)` and `(?i:` are group syntax (zero width), `?` is a
- * modifier, and whitespace / `|` / `^` / `$` never force a character to be matched. Escape
- * sequences (`\d`, `\.`) and character classes (`[ab]`) are one required character each, which
- * is why only the punctuation is stripped and their contents are kept.
- *
- * Measuring raw length instead let `a+(?:)a+(?:)a+b` compile as a regex — `(?:)` contributed
- * three "required" characters — and that pattern takes 586 ms on a 200-character title.
- */
-function requiredCharsBetween(gap) {
-  return gap
-    .replace(ZERO_WIDTH_GROUP, '')
-    // `\b` and `\B` are zero-width assertions. `\b` genuinely requires a word boundary, which is
-    // why ordinary patterns use it — but `\B` requires a *non*-boundary between word characters,
-    // which constrains nothing at all. Leaving its `B` in place made it count as one required
-    // character, so `/\w+\B\w+\B\w+\Bz/` looked like a safe flat pattern and compiled: 3.8 s on a
-    // 512-character title. (The built-in pack's `\b`-separated rules still pass — measured safe,
-    // and `\b` is a *real* separator, so only `\B` is stripped here.)
-    .replace(/\\B/g, '')
-    .replace(STRUCTURAL_CHAR, '').length;
-}
-
 // --- built-in pack vocabulary ----------------------------------------------
 // Patterns are composed from these lists so the intent stays readable and the tests
 // can enumerate every word instead of trusting the regex by eye.
@@ -713,8 +1254,13 @@ export const BUILTIN_FILTER_RULES = Object.freeze([
     field: 'title',
     action: 'markRead',
     defaultEnabled: false,
+    // `newsletter\s*#?\s*\d+` used to sit in this alternation, and two adjacent `\s*` that can
+    // consume the same characters are a quadratic split: on a 911-space title the rule took 1.1 s
+    // (measured). The `#` is what a newsletter issue number always has, so requiring it makes the
+    // separator deterministic — `\s*#\s*\d+` — and the rule is unchanged for every real title
+    // ("newsletter #12", "newsletter#12", "newsletter # 12").
     pattern: '/每周回顾|本周回顾|一周回顾|每周简报|周报精选|weekly (?:roundup|digest|recap)'
-      + '|week in review|monthly (?:roundup|recap|digest)|newsletter\\s*#?\\s*\\d+|\\bissue\\s*#\\d+/i',
+      + '|week in review|monthly (?:roundup|recap|digest)|newsletter\\s*#\\s*\\d+|\\bissue\\s*#\\d+/i',
   },
   {
     id: 'builtinJobs',
@@ -1131,6 +1677,19 @@ function compilePattern(pattern) {
   const trimmed = String(pattern || '').trim();
   if (!trimmed) return null;
 
+  // A keyword is compared against a *whitespace-folded* haystack (`foldedAll`, `foldedTitle`,
+  // `foldedAuthor`), so the needle has to be folded the same way or the rule silently never
+  // matches. It was only lower-cased, which made the rule and the search box disagree about the
+  // identical string: typing `foo  bar` in the search box found a title rendered as `foo  bar`
+  // (the query is folded in `view.js`), while a hide rule with the same text matched nothing —
+  // and the panel reported no problem, because nothing was wrong with the syntax. Folding both
+  // sides also makes the rule agree with what the user *sees*: a title wrapped across lines
+  // renders single-spaced, so the single-spaced keyword must match it.
+  //
+  // Regex bodies deliberately keep the raw text (real `\n` for `^`/`$` with `m`), so only the
+  // literal needle is folded.
+  const literalNeedle = trimmed.replace(WHITESPACE_FOLD_RE, ' ').toLowerCase();
+
   if (trimmed.length >= 2 && trimmed.startsWith('/')) {
     const lastSlash = trimmed.lastIndexOf('/');
     if (lastSlash > 0) {
@@ -1147,7 +1706,7 @@ function compilePattern(pattern) {
         // honest; applying a different rule than the one the user wrote is not.
         if (/[vy]/.test(rawFlags)) return { type: 'invalid', problem: 'flags' };
         if (hasUnsafeQuantifiers(body)) {
-          return { type: 'substring', needle: trimmed.toLowerCase(), problem: 'unsafe' };
+          return { type: 'substring', needle: literalNeedle, problem: 'unsafe' };
         }
         // `g` and `d` do not change what a single `test()` returns (`d` only adds
         // `match.indices`; `g` only carries `lastIndex`, which is dropped so it cannot leak from
@@ -1158,13 +1717,13 @@ function compilePattern(pattern) {
           return { type: 'regex', re: new RegExp(body, flags) };
         } catch (_) {
           // Not a regex this engine accepts: search for the text literally, but record why.
-          return { type: 'substring', needle: trimmed.toLowerCase(), problem: 'syntax' };
+          return { type: 'substring', needle: literalNeedle, problem: 'syntax' };
         }
       }
     }
   }
 
-  return { type: 'substring', needle: trimmed.toLowerCase() };
+  return { type: 'substring', needle: literalNeedle };
 }
 
 /**

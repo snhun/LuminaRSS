@@ -72,7 +72,16 @@ export function normalizeFeedInputUrl(raw) {
     // Only a *missing* scheme may be repaired. A string that already declares one is taken as
     // written, so `file:///etc/passwd` is refused instead of being glued onto `https://` and
     // stored as `https://file///etc/passwd` — a subscription that can never be fetched.
-    if (/^[a-z][a-z0-9+.-]*:/i.test(trimmed)) return requireFetchableHttpUrl(trimmed);
+    //
+    // `host:port/path` looks exactly like a scheme (`example.com:8080/feed` matches the scheme
+    // shape), so it used to be taken as written, parsed as protocol `example.com:` and refused:
+    // the add box answered "地址无效" for a perfectly good self-hosted FreshRSS/Miniflux address,
+    // and `parseOpml` dropped such an outline *silently* (the user imported a file and a
+    // subscription was missing with no error). A colon followed by a bare port number is not a
+    // scheme — no real scheme's remainder starts with digits — so that shape gets the `https://`
+    // repair the rest of the "missing scheme" case gets.
+    const scheme = trimmed.match(/^([a-z][a-z0-9+.-]*):(.*)$/i);
+    if (scheme && !/^\d+(?:[/?#]|$)/.test(scheme[2])) return requireFetchableHttpUrl(trimmed);
     return requireFetchableHttpUrl(`https://${trimmed}`);
   }
   // `feed: https://…` and `feed: //host/rss` are both seen in the wild, so the separator is

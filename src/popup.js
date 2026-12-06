@@ -377,6 +377,10 @@ els.detectedList.addEventListener('click', async (e) => {
   if (!df) return;
   btn.disabled = true;
   btn.textContent = t('subscribing');
+  // The visible label is only half the name: `aria-label` wins the accessible-name computation,
+  // and `paintDetectedButton()` set it to the idle "订阅: <feed>" — so an in-flight, disabled
+  // button still announced a live Subscribe action. Both writes go through the same shape here.
+  btn.setAttribute('aria-label', `${t('subscribing')}: ${df.title}`);
   const subscribingKey = feedDedupeKey(df.url);
   if (subscribingKey) subscribingKeys.add(subscribingKey);
   const res = await sendMessage({

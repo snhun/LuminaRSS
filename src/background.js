@@ -464,6 +464,20 @@ async function addFeedOnce({ url, title, folder }) {
       for (const art of freshState.articles) {
         if (!idOwners.has(art.id)) idOwners.set(art.id, art.feedId);
       }
+      // Rows already stored under the *same* id, so a re-subscribe can reuse them.
+      //
+      // `DELETE_FEED` deliberately keeps the pinned (starred or kept) rows of the subscription it
+      // removes, and the feed still lists those items — so subscribing to the same address again
+      // re-ingested them as brand-new rows. The collision check below only re-keys ids owned by a
+      // *different* feed, so both rows were stored under one id: `normalizeArticles()` keeps the
+      // first on read, but `updateUnreadBadge()` counted the array as stored and found the fresh
+      // copy (`read: false`), so the toolbar badge said 1 while the reader — which reads the
+      // deduped rows — said 0 unread. Two rows, one id, and the flags table only ever kept the
+      // last one's.
+      const storedById = new Map();
+      for (const art of freshState.articles) {
+        if (!storedById.has(art.id)) storedById.set(art.id, art);
+      }
       const dedupedItems = [];
       for (const item of parsed.items) {
         if (seenIds.has(item.id)) continue;
@@ -493,6 +507,17 @@ async function addFeedOnce({ url, title, folder }) {
       const newBodies = {};
       const keptItems = [];
       for (const item of dedupedItems.slice(0, maxPerFeed)) {
+        // A row this id already has on disk is *the same article*, not a new one.
+        //
+        // Reuse it verbatim — read/starred/kept flags, `bodyKey` and all — instead of
+        // fabricating a fresh unread row beside it. That is the shape `mergeFeedResults()` uses
+        // for the same situation (`prev`), and it is what keeps a re-subscribe from storing one
+        // id twice and from resetting the flags the user had set.
+        const prev = storedById.get(item.id);
+        if (prev) {
+          keptItems.push(prev);
+          continue;
+        }
         const art = {
           id: item.id,
           feedId,
@@ -517,7 +542,11 @@ async function addFeedOnce({ url, title, folder }) {
       const newArticles = keptItems;
 
       const feeds = [...freshState.feeds, feedObj];
-      const articles = [...newArticles, ...freshState.articles].sort(
+      // One row per id: the reused rows are already in `freshState.articles`, so merging the two
+      // lists as-is would store each of them twice (that was the re-subscribe duplicate).
+      const reusedIds = new Set(newArticles.filter((a) => storedById.get(a.id) === a).map((a) => a.id));
+      const carried = freshState.articles.filter((a) => !reusedIds.has(a.id));
+      const articles = [...newArticles, ...carried].sort(
         (a, b) => (b.publishedAt || 0) - (a.publishedAt || 0)
       );
       const saved = await saveFeedsAndArticles(
@@ -531,9 +560,11 @@ async function addFeedOnce({ url, title, folder }) {
       // place that answered from its own array. (`newCount` from ADD_FEED is not read by either UI
       // today, so this is an API-correctness fix rather than a wrong toast.)
       const savedIds = saved.length < articles.length ? new Set(saved.map((a) => a.id)) : null;
+      // Only genuinely new rows count: a reused row was already stored and already counted once.
+      const freshRows = newArticles.filter((a) => storedById.get(a.id) !== a);
       const keptNew = savedIds
-        ? newArticles.filter((a) => savedIds.has(a.id)).length
-        : newArticles.length;
+        ? freshRows.filter((a) => savedIds.has(a.id)).length
+        : freshRows.length;
       return { feed: feedObj, newCount: keptNew };
     });
   } finally {
@@ -1364,6 +1395,16 @@ async function importFeedList(entries) {
       // expected) used to throw on `entry.url` and abort the whole import — every feed after
       // the bad row was lost, and the UI showed a raw "Cannot read properties of null" string.
       if (!entry || typeof entry !== 'object') continue;
+      // …and the same holds for the *type* of the two string fields.
+      //
+      // `normalizeFeedUrl()` and `httpSiteUrl()` both do `String(raw ?? '')`, which throws
+      // `TypeError: Cannot convert object to primitive value` for an object whose `toString` is
+      // not callable (`{toString: 1}` — a shape a hand-edited or generated file can carry). The
+      // throw escaped the loop, so *every* entry — the valid ones before it and after it — was
+      // lost and the reply carried a raw engine message. The shipped OPML parser only ever
+      // produces strings, so this is defence in depth, but the cost when a caller gets it wrong
+      // is the whole import.
+      if (typeof entry.url !== 'string') continue;
       const cleanUrl = normalizeFeedUrl(entry.url);
       if (!cleanUrl || !/^https?:\/\//i.test(cleanUrl)) continue;
       // One key per address: `/rss` and `/rss/` are the same subscription here as they already
@@ -1396,7 +1437,8 @@ async function importFeedList(entries) {
           : Boolean(textOrEmpty(entry.title)),
         // Gated like every other ingestion point (parser, OPML): this value becomes the base
         // every relative link in the body resolves against, so it must be http(s).
-        siteUrl: httpSiteUrl(entry.siteUrl),
+        // Same gate, and the same "not a string means no value" rule.
+        siteUrl: typeof entry.siteUrl === 'string' ? httpSiteUrl(entry.siteUrl) : '',
         folder: textOrEmpty(entry.folder),
         icon: getFaviconUrl(entry.siteUrl, cleanUrl, ''),
         etag: '',
