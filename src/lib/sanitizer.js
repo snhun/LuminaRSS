@@ -40,6 +40,15 @@ export const FORBIDDEN_TAGS = new Set([
   // excerpt still read normally. Mid-body it silently swallowed the prose up to the next
   // `</title>`: `<p>a</p><title>x<p>b</p>` showed "a" only.
   'title',
+  // `<map>` / `<area>` are the image-map pair, and they are a *navigation* path that is not an
+  // `<a>`. Only `<a>` gets `target="_blank" rel="noopener noreferrer"` prepended and its own
+  // `target`/`rel` stripped, and `<area>` is not in any forbidden list, so this survived intact:
+  // `<map name="hero"><area shape="rect" coords="0,0,600,400" href="https://evil.test/phish"
+  // target="_self" alt="x"></map><img usemap="#hero" src="/hero.jpg">` — one click on the image
+  // region navigates the *reader's own tab* to the attacker's page, which is exactly what the
+  // `target` policy above exists to prevent. `<area>` is a void element (nothing to vet inside)
+  // and a `<map>` without areas renders nothing, so both go; `<img usemap>` alone is inert.
+  'map', 'area',
 ]);
 
 /**
@@ -85,6 +94,15 @@ export const UNSAFE_ATTRIBUTES = new Set([
   // attribution request: both leak that the reader opened the article, and neither has any
   // business in article markup.
   'ping', 'attributionsrc',
+  // `id` and `name` are *global* names, and article HTML is mounted into the reader's own
+  // document. The reader's dialogs are labelled by IDREF (`aria-labelledby="#feedModalTitle"`,
+  // `#filterModalTitle`, `#settingsModalTitle`) and those elements sit *after* `<main>` in tree
+  // order, so a feed-supplied `<div id="feedModalTitle">…</div>` wins the IDREF and renames the
+  // dialog for screen-reader users; any other duplicate id clobbers whatever `getElementById`
+  // was going to find. DOMPurify strips both by default for the same reason. The cost is real
+  // and accepted: `href="#section"` links inside an article no longer jump, because the target
+  // id is gone (the link itself is kept).
+  'id', 'name',
 ]);
 
 // Event handlers, with three details the plain `on\w+="…"` form misses:
@@ -123,8 +141,20 @@ const CLASS_ATTR_RE = new RegExp(`(?:^|[\\s/])class${ATTR_VALUE}`, 'gi');
 // A `/` is allowed inside a bare value (`formaction=/submit`): excluding it made the name match
 // on its own and left `=/submit` behind as an orphan token on the rebuilt tag. Only `>` ends a
 // value, exactly as in the scanner.
+//
+// The bare run is `*`, not `+`: an empty value is a real shape. `<div style=>` ends the attribute's
+// value after zero characters — the same thing `onload=` already means in the handler pattern above
+// — but requiring one character made this pattern match the *name* alone, and the `=` survived the
+// rebuild: the output was `<div =>`. That is not a fixed point of this module's own scanner (to the
+// scanner `=` there is an attribute name, so a second `sanitizeHtml` pass drops the entire tag and
+// with it the element's content), i.e. the string the reader stored and the string the browser
+// built from it disagreed about where the article ends. Reproduced for all ten names in the set
+// above, with `=` and with `= ` — 20 shapes, every one of them lost its `<div>` on the second pass.
+// Consuming the `=` and its empty value leaves an empty attribute run, so the rebuilt tag is
+// `<div>`: a fixed point, because the next pass sees a tag with no attributes and copies it out
+// verbatim.
 const UNSAFE_ATTR_RE = new RegExp(
-  `(?:^|[\\s/])(?:${[...UNSAFE_ATTRIBUTES].join('|')})(?=[ \\t\\n\\r\\f]{0,16}=|[ \\t\\n\\r\\f]|\\/?>|$)(?:[ \\t\\n\\r\\f]{0,16}=[ \\t\\n\\r\\f]{0,16}(?:"[^"]*"|'[^']*'|[^\\s><]+))?`,
+  `(?:^|[\\s/])(?:${[...UNSAFE_ATTRIBUTES].join('|')})(?=[ \\t\\n\\r\\f]{0,16}=|[ \\t\\n\\r\\f]|\\/?>|$)(?:[ \\t\\n\\r\\f]{0,16}=[ \\t\\n\\r\\f]{0,16}(?:"[^"]*"|'[^']*'|[^\\s><]*))?`,
   'gi'
 );
 
@@ -734,7 +764,13 @@ function isAllowedUrl(rawUrl, attrName) {
   if (decoded.startsWith('#')) return attrName === 'href';
   if (!/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(decoded)) return true;
   if (/^https?:/i.test(decoded)) return true;
-  if (attrName === 'href' && /^mailto:/i.test(decoded)) return true;
+  // `mailto:`, `tel:` and `sms:` are the three schemes a *link* can carry that neither execute
+  // script nor load a resource — they hand a fixed-scheme address to the OS. Only `mailto:` was
+  // allowed, so `<a href="tel:+123">` was rewritten to `#`: a link that scrolls to the top of the
+  // reader, i.e. a phone number rendered as a broken button. The control-character/entity decode
+  // above runs *before* this test, so `tel:` and `te&#9;l:` reach it in the same shape (and
+  // `java\tscript:` is refused as `javascript:` for the same reason).
+  if (attrName === 'href' && /^(?:mailto|tel|sms):/i.test(decoded)) return true;
   if (attrName === 'src' && /^data:image\/(?:png|jpeg|jpg|gif|webp|avif);base64,/i.test(decoded)) {
     return true;
   }
@@ -929,7 +965,17 @@ function sanitizeTagAttributes(tagName, rawAttrs, baseUrl) {
     .replace(CLASS_ATTR_RE, ' ')
     .replace(UNSAFE_ATTR_RE, ' '));
 
-  let isFragmentHref = false;
+  // Whether the link policy below must treat this tag's `href` as a same-page fragment.
+  //
+  // Derived from the **first** `href` only, because that is the one a browser keeps: with a
+  // duplicated attribute the later copies are dropped before the DOM sees them, but this pass
+  // rewrites every occurrence. `<a href="https://evil.test/x" href="#f">click</a>` therefore came
+  // out with no `target`/`rel` at all — the *fragment* copy set the flag while the live, off-site
+  // copy was the one the reader would follow, so the attacker's page opened in the reader's own
+  // tab (and lost `noopener noreferrer`). Later `href`s are still validated and rewritten exactly
+  // as before; they just cannot change the verdict.
+  let firstHrefIsFragment = false;
+  let hrefSeen = 0;
   // This pass reads the values it rewrites, so it used to run on the *unmasked* text. That was
   // the last way a quoted value could be read as markup: the pattern happily matched a `href=`
   // sitting *inside* `title="… href='javascript:1' …"`, and replacing it spliced two quotes into
@@ -945,6 +991,9 @@ function sanitizeTagAttributes(tagName, rawAttrs, baseUrl) {
     /(^|[\s/])(href|src|xlink:href|poster|action)[ \t\n\r\f]{0,16}=[ \t\n\r\f]{0,16}(?:\u0000(\d+)\u0000|([^\s"'<>`]+))/gi,
     (_match, sep, attr, placeholderIndex, uVal) => {
       const attrLower = attr.toLowerCase();
+      // The href policy is decided by the first occurrence only (see `firstHrefIsFragment`).
+      const isFirstHref = attrLower === 'href' && hrefSeen === 0;
+      if (attrLower === 'href') hrefSeen += 1;
       // A quoted value arrives as its placeholder: the original text is what has to be checked,
       // and the replacement below is written into masked text so it can never be re-read.
       const rawVal = (placeholderIndex !== undefined
@@ -952,16 +1001,16 @@ function sanitizeTagAttributes(tagName, rawAttrs, baseUrl) {
         : (uVal ?? '')).trim();
       const prefix = sep.includes('/') ? ' ' : sep;
       if (!isAllowedUrl(rawVal, attrLower)) {
-        if (attrLower === 'href') isFragmentHref = true;
+        if (isFirstHref) firstHrefIsFragment = true;
         return `${prefix}${attrLower}="#"`;
       }
       const resolved = resolveUrlValue(rawVal, baseUrl);
       if (!isAllowedUrl(resolved, attrLower)) {
-        if (attrLower === 'href') isFragmentHref = true;
+        if (isFirstHref) firstHrefIsFragment = true;
         return `${prefix}${attrLower}="#"`;
       }
-      if (attrLower === 'href' && resolved.startsWith('#')) {
-        isFragmentHref = true;
+      if (isFirstHref && resolved.startsWith('#')) {
+        firstHrefIsFragment = true;
       }
       return `${prefix}${attrLower}="${escapeHtml(resolved)}"`;
     }
@@ -980,7 +1029,7 @@ function sanitizeTagAttributes(tagName, rawAttrs, baseUrl) {
     // the *first* occurrence of a duplicated attribute. The strips above normally remove the
     // feed's own `target`/`rel`, but a spelling they miss would otherwise win over these and take
     // the link out of `noopener noreferrer` (and, for `target`, out of a new tab).
-    if (!isFragmentHref) {
+    if (!firstHrefIsFragment) {
       attrs = ` target="_blank" rel="noopener noreferrer"${attrs}`;
     }
   } else if (lowerTag === 'img') {

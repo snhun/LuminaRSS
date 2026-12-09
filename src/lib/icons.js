@@ -148,9 +148,9 @@ export function createIcon(name, className = '') {
 }
 
 /** Replace `el`'s contents with the named icon. */
-export function setIcon(el, name, className = '') {
+export function setIcon(el, name) {
   if (!el) return;
-  el.replaceChildren(createIcon(name, className));
+  el.replaceChildren(createIcon(name));
 }
 
 /** Map the theme setting to its icon name. */

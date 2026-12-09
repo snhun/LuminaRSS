@@ -130,24 +130,33 @@ function paintDetectedButton(btn, subscribed, feedTitle = '') {
 }
 
 /**
- * Identity of the focused row inside `container`, so a rebuild can put the focus back.
+ * Identity *and position* of the focused row inside `container`, so a rebuild can put focus back.
  *
  * `replaceChildren()` throws every row away and a browser then moves the focus to `<body>`. The
  * reader page restores its sidebar row and its article card this way; the popup repaints on
  * *every* storage change (another tab marking one article read is enough), so a keyboard user
  * lost their place constantly. `attr` is the data attribute that identifies a row.
+ *
+ * The position is returned because identity is not always available: a row that *disappears* has
+ * no rebuilt equivalent to look up, and the closest thing to "where the user was" is then the row
+ * that now sits at the same place in the list (see `restoreRowFocus`).
  */
-function focusedRowKey(container, attr) {
+function focusedRowInfo(container, attr) {
   const active = document.activeElement;
-  if (!active || typeof active.closest !== 'function') return '';
+  if (!active || typeof active.closest !== 'function') return null;
   const row = active.closest(`[${attr}]`);
-  if (!row) return '';
+  if (!row) return null;
   // Only a row of *this* container: the two lists rebuild independently, so one must never hand
   // its (stale) focus identity to the other.
   for (let node = row; node; node = node.parentNode) {
-    if (node === container) return row.getAttribute(attr) || '';
+    if (node === container) {
+      return {
+        key: row.getAttribute(attr) || '',
+        index: Array.from(container.querySelectorAll(`[${attr}]`)).indexOf(row),
+      };
+    }
   }
-  return '';
+  return null;
 }
 
 /**
@@ -156,11 +165,38 @@ function focusedRowKey(container, attr) {
  * A row that came back disabled (the detected feed just became 已订阅) cannot take focus in a
  * browser, so it is skipped: a no-op `focus()` would look like success while the keyboard
  * position is still lost.
+ *
+ * Returns whether the focus actually moved, so the caller can tell "the row came back" from "the
+ * row is gone" and hand the focus on (see the article list in `renderAllUnsafe`).
  */
 function restoreRowFocus(container, attr, key) {
-  if (!key) return;
+  if (!key) return false;
   const next = container.querySelector(`[${attr}="${CSS.escape(key)}"]`);
-  if (next && !next.disabled) next.focus?.({ preventScroll: true });
+  if (next && !next.disabled) {
+    next.focus?.({ preventScroll: true });
+    return true;
+  }
+  return false;
+}
+
+/**
+ * Focus the row that now sits where the focused one used to.
+ *
+ * Used when the focused row itself is gone: the article was marked read in another window, by an
+ * auto-read batch, or by a `markRead` rule during a scheduled refresh, so it left the unread list
+ * and the browser blurred the node it was on. Without this the next Tab restarted at the top of
+ * the popup. The empty-list branch already had a fallback (`#openReaderBtn`); this is the same
+ * courtesy for the non-empty case.
+ *
+ * A disabled row never takes the focus, here either: `focus()` on one is a no-op in a browser and
+ * would look like success while the user's place is lost.
+ */
+function focusNeighbourRow(container, attr, index) {
+  const rows = Array.from(container.querySelectorAll(`[${attr}]`)).filter((row) => !row.disabled);
+  if (rows.length === 0) return false;
+  const at = Math.min(Math.max(Number(index) || 0, 0), rows.length - 1);
+  rows[at].focus?.({ preventScroll: true });
+  return true;
 }
 
 /**
@@ -209,8 +245,8 @@ function renderAllUnsafe() {
   updateThemeButton();
 
   // Captured before any list is rebuilt; see restoreRowFocus().
-  const focusedArticleId = focusedRowKey(els.articleList, 'data-article-id');
-  const focusedDetectedIndex = focusedRowKey(els.detectedList, 'data-detected-index');
+  const focusedArticleRow = focusedRowInfo(els.articleList, 'data-article-id');
+  const focusedDetectedRow = focusedRowInfo(els.detectedList, 'data-detected-index');
 
   const feedMap = new Map(state.feeds.map((f) => [f.id, f]));
   const { unreadCount, top: topUnread } = collectUnread(
@@ -267,7 +303,7 @@ function renderAllUnsafe() {
       frag.appendChild(row);
     });
     els.detectedList.replaceChildren(frag);
-    restoreRowFocus(els.detectedList, 'data-detected-index', focusedDetectedIndex);
+    restoreRowFocus(els.detectedList, 'data-detected-index', focusedDetectedRow?.key || '');
   } else if (detectionRan) {
     // The page was inspected and advertises nothing: say so, instead of leaving the user
     // wondering whether the feature exists at all.
@@ -292,7 +328,7 @@ function renderAllUnsafe() {
     els.articleList.replaceChildren();
     // The row that had focus is gone with the list. Put focus somewhere real instead of letting
     // it fall to <body>, where Tab restarts from the top of the popup.
-    if (focusedArticleId) els.openReaderBtn.focus?.({ preventScroll: true });
+    if (focusedArticleRow) els.openReaderBtn.focus?.({ preventScroll: true });
     els.emptyState.hidden = false;
     // "The store could not be read" is not the same message as "you have no subscriptions":
     // rendering the empty-account copy for a failed read tells the user their data is gone.
@@ -334,7 +370,16 @@ function renderAllUnsafe() {
       frag.appendChild(item);
     }
     els.articleList.replaceChildren(frag);
-    restoreRowFocus(els.articleList, 'data-article-id', focusedArticleId);
+    // The row that had the focus may be gone — it became read somewhere else, or a scheduled
+    // refresh's `markRead` rule took it out — so "did the focus land?" decides what happens next.
+    // The browser blurred the replaced node, and without a fallback the next Tab restarted at the
+    // top of the popup, where Enter opens the reader instead of returning to the list.
+    if (!restoreRowFocus(els.articleList, 'data-article-id', focusedArticleRow?.key || '')
+      && focusedArticleRow) {
+      if (!focusNeighbourRow(els.articleList, 'data-article-id', focusedArticleRow.index)) {
+        els.openReaderBtn.focus?.({ preventScroll: true });
+      }
+    }
   }
 }
 
@@ -347,7 +392,7 @@ function reloadState() {
     try {
       do {
         reloadDirty = false;
-        state = await getStorageState();
+        state = await getStorageState({ graves: false });
         loadedOnce = true;
         setLanguage(state.settings.lang);
         applyTheme(state.settings.theme);

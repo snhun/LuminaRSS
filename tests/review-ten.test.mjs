@@ -420,11 +420,19 @@ const ATOM = 'xmlns="http://www.w3.org/2005/Atom"';
 // all ten fields as they were when the dialog opened, so a change made in another tab while it
 // was open was reverted wholesale — including `refreshInterval`, whose new value the background
 // had already applied to the alarm.
+//
+// Round 13 moved the diff one layer down: it is now taken against the values the form *opened*
+// with, not against `state.settings` as it happens to be when 保存 is clicked. `state.settings` is
+// replaced on every settings echo, so a key this dialog never touched but another tab changed
+// while it was open looked "different" and was written back with the stale form value — the same
+// clobbering, through a different door. `tests/review-thirteen-ui.dom.test.mjs` pins the
+// behaviour; this section pins the shape.
 {
   const src = fs.readFileSync(path.join(ROOT, 'src/reader.js'), 'utf8');
   const save = src.slice(src.indexOf('on(els.saveSettingsBtn'), src.indexOf('on(els.saveSettingsBtn') + 2400);
   assert.match(save, /const patch = \{\}/, 'the save builds a patch');
-  assert.match(save, /if \(value !== state\.settings\[key\]\) patch\[key\] = value/, 'of the keys that differ');
+  assert.match(save, /if \(value !== baseline\[key\]\) patch\[key\] = value/, 'of the keys that differ from what the form opened with');
+  assert.match(src, /settingsFormSnapshot = \{/, 'and the form values are snapshotted when the dialog opens');
   assert.match(save, /UPDATE_SETTINGS', settings: patch/, 'and posts that, not the snapshot');
 }
 
@@ -433,11 +441,15 @@ const ATOM = 'xmlns="http://www.w3.org/2005/Atom"';
 // The edit form is prefilled with the current title — the feed's own, for a feed never renamed.
 // Posting it back made the background see "a title was supplied" and freeze it, so renaming only
 // the folder silently stopped the feed's later renames from reaching the sidebar.
+//
+// Round 13: an unchanged title is now left out of the message entirely. `''` means "the user
+// cleared the custom name", and the form used to send it for a title nobody touched — which made
+// a folder-only edit of a *renamed* feed hand its name back to the feed and force a refresh.
 {
   const src = fs.readFileSync(path.join(ROOT, 'src/reader.js'), 'utf8');
-  const submit = src.slice(src.indexOf("on(els.feedForm, 'submit'"), src.indexOf("on(els.feedForm, 'submit'") + 2000);
+  const submit = src.slice(src.indexOf("on(els.feedForm, 'submit'"), src.indexOf("on(els.feedForm, 'submit'") + 2800);
   assert.match(submit, /const titleChanged = nextTitle !== feed\.title/, 'an unchanged title is detected');
-  assert.match(submit, /title: titleChanged \? nextTitle : ''/, 'and not sent back');
+  assert.match(submit, /\.\.\.\(titleChanged \? \{ title: nextTitle \} : \{\}\)/, 'and not sent back');
 }
 
 /* ============ 21. The read-flush give-up path resyncs ================================= */

@@ -142,11 +142,27 @@ function requireFetchableHttpUrl(candidate) {
  * `?id=AbC` and `?id=abc`, or `/RSS` and `/rss`, collapse into one subscription and silently
  * dropped one of two genuinely different feeds on import.
  *
+ * **Precondition, enforced here**: the value is compared in its *stored* form, which is an
+ * absolute http(s) address. Every caller passes one, but the rule documents itself as the single
+ * duplicate check, so it must not depend on that: a scheme-less address produced a key that could
+ * never equal the stored form — `a.test:8080/f` parsed as the protocol `a.test:` and hashed as
+ * `a.test://8080/f`, while the store holds `https://a.test:8080/f`, so the same subscription was
+ * added twice. Anything that is not already an absolute http(s) URL goes through
+ * `normalizeFeedInputUrl()` first (the same repair the add box and the OPML parser use), and a
+ * value that yields nothing there returns '' — every caller already skips an empty key.
+ *
  * @param {string} raw
  * @returns {string} address without a trailing slash, host lower-cased; '' when there is nothing
  */
 export function feedDedupeKey(raw) {
-  const normalized = normalizeFeedUrl(raw);
+  const trimmed = String(raw ?? '').trim();
+  if (!trimmed) return '';
+  // An already-absolute http(s) address keeps the exact old path (`normalizeFeedUrl`), so every
+  // stored value produces a byte-identical key; only the forms the store would never hold are
+  // repaired.
+  const normalized = /^https?:\/\//i.test(trimmed)
+    ? normalizeFeedUrl(trimmed)
+    : normalizeFeedInputUrl(trimmed);
   if (!normalized) return '';
   let key = normalized;
   try {

@@ -81,6 +81,33 @@ const AUTO_READ_FLUSH_MS = 800;
 const READ_FLUSH_MAX_RETRIES = 2;
 const RELOAD_DEBOUNCE_MS = 100;
 
+/**
+ * Enforce the link policy on the parsed tree instead of trusting the string stage.
+ *
+ * The regex stage already prepends `target="_blank" rel="noopener noreferrer"` to every `<a>` that
+ * carries a non-fragment `href`, but it only ever sees text: a body stored by an older build, or
+ * markup it rebuilds differently from the way a browser's tokenizer reads it, can still reach the
+ * pane carrying `target="_self"` (a click then navigates the reader's own tab out from under the
+ * article) or a `rel` that hands the opener over. This layer has the real attributes in front of
+ * it, so the policy is applied here as well.
+ *
+ * A fragment href is a jump inside the article and gets neither: `#section` must not open a second
+ * tab onto the same page, and `<a href="#x">` is common in feed bodies.
+ */
+function hardenAnchorElement(element) {
+  const href = element.getAttribute('href');
+  if (!href || href.startsWith('#')) return;
+  element.setAttribute('target', '_blank');
+  // Merge rather than replace: `nofollow`, `ugc` and friends are the feed's business, and
+  // dropping them would change what the link tells the destination site for no security reason.
+  const tokens = new Set(
+    String(element.getAttribute('rel') || '').toLowerCase().split(/\s+/).filter(Boolean)
+  );
+  tokens.add('noopener');
+  tokens.add('noreferrer');
+  element.setAttribute('rel', [...tokens].join(' '));
+}
+
 /** Second sanitising stage: strip what the regex pass cannot see once the HTML is a tree. */
 function scrubElement(element) {
   for (const attr of Array.from(element.attributes)) {
@@ -98,13 +125,20 @@ function scrubElement(element) {
     }
     if (name === 'href' || name === 'src' || name === 'xlink:href' || name === 'poster' || name === 'action') {
       const val = attr.value.replace(/[\u0000-\u0020]+/g, '');
-      const safeHref = name === 'href' && (val.startsWith('#') || /^mailto:/i.test(val));
+      // `tel:` and `sms:` belong next to `mailto:`: the three schemes a link can carry that hand a
+      // fixed address to the OS instead of executing script or loading a resource. Keeping only
+      // `mailto:` here (while the regex stage allowed all three) meant the second pass stripped
+      // the href off a phone number the feed's markup had spelled correctly, so it rendered as a
+      // dead link with the number as its text.
+      const safeHref = name === 'href'
+        && (val.startsWith('#') || /^(?:mailto|tel|sms):/i.test(val));
       const safeDataImg = name === 'src' && /^data:image\/(?:png|jpeg|jpg|gif|webp|avif);base64,/i.test(val);
       if (!isSafeHttpUrl(val) && !safeHref && !safeDataImg) {
         element.removeAttribute(attr.name);
       }
     }
   }
+  if (String(element.tagName || '').toLowerCase() === 'a') hardenAnchorElement(element);
 }
 
 /**
@@ -520,7 +554,13 @@ function applyColumnWidths(raw) {
   els.resizeList?.setAttribute('aria-valuemin', String(Math.min(COLUMN_LIMITS.list.min, widths.list)));
   // Below this the wordmark would be a few pixels wide in English; drop it so the header
   // actions keep their full width on one line.
-  els.appShell.classList.toggle('narrow-sidebar', widths.sidebar < 240);
+  //
+  // The threshold is on the *fitted* widths, which are the ones this function paints — but below
+  // 900px the stylesheet owns the template and renders the sidebar at 0.55fr of the window
+  // (~150px between 880 and 900) while the fitted number is still 250–260. The class was
+  // therefore off exactly where the sidebar is narrowest, and the header's actions clipped. When
+  // the stylesheet is in charge the sidebar is narrow by construction, so say so.
+  els.appShell.classList.toggle('narrow-sidebar', columnsAreFluid() || widths.sidebar < 240);
   return widths;
 }
 
@@ -1139,6 +1179,16 @@ function renderSidebar() {
   const focusedFeedId = feedMenuFeedId || (active && active.closest
     ? (active.closest('.feed-row[data-feed-id]')?.dataset.feedId || '')
     : '');
+  // …and which control *inside* that row had it.
+  //
+  // The row's refresh affordance is a real `<button>`, and a successful refresh always moves
+  // `lastFetched` — which is part of the sidebar signature — so the row is replaced while that
+  // button has the focus. Restoring the row instead put the focus on the feed, and the Enter a
+  // keyboard user pressed next then opened the feed view instead of refreshing again. The
+  // attribute value is the feed id, so one comparison is enough.
+  const focusedRefreshFeedId = !feedMenuFeedId && active && active.closest
+    ? (active.closest('[data-feed-refresh]')?.dataset.feedRefresh || '')
+    : '';
   // The rows are about to be replaced; a menu anchored to one of them would be orphaned.
   closeFeedMenu(true);
 
@@ -1179,7 +1229,13 @@ function renderSidebar() {
   const prevScroll = els.feedTree.scrollTop;
   // A rebuild replaces every row, which would drop keyboard focus to the document body.
   els.feedTree.replaceChildren(frag);
-  if (focusedFeedId) feedRowEls.get(focusedFeedId)?.row?.focus?.({ preventScroll: true });
+  if (focusedFeedId) {
+    const row = feedRowEls.get(focusedFeedId)?.row;
+    const refreshBtn = focusedRefreshFeedId === focusedFeedId
+      ? row?.querySelector?.('[data-feed-refresh]')
+      : null;
+    (refreshBtn || row)?.focus?.({ preventScroll: true });
+  }
   els.feedTree.scrollTop = prevScroll;
 }
 
@@ -1351,8 +1407,13 @@ function renderArticleList() {
   if (listCount.hint) els.listCount.setAttribute('aria-label', listCount.hint);
   else els.listCount.removeAttribute('aria-label');
   // Bounded: "load more" used to page the whole library into live cards.
-  const window = listWindow(ui.visibleLimit, filtered.length);
-  const visible = filtered.slice(0, window.shown);
+  //
+  // Named `page`, not `window`: this used to shadow the global `window` for the rest of the
+  // function, so any later use of the real one (`matchMedia`, `innerWidth`, `open`) would have hit
+  // a `{shown, hidden, capped}` object instead. Nothing here touches it today, which is exactly
+  // why the shadow survived — a name that has to stay unused is not a good name.
+  const page = listWindow(ui.visibleLimit, filtered.length);
+  const visible = filtered.slice(0, page.shown);
   // Evaluate highlight rules once per visible article and reuse the result for both
   // the change signature and the cards themselves.
   const highlightIds = highlightIdsFor(visible, compiledRules);
@@ -1443,18 +1504,18 @@ function renderArticleList() {
       }
     }
 
-    if (window.hidden > 0) {
-      if (window.capped) {
+    if (page.hidden > 0) {
+      if (page.capped) {
         // Past the cap the button would be a lie: it cannot load more. Say what to do instead.
         const capped = document.createElement('div');
         capped.className = 'list-capped';
-        capped.textContent = t('listCapped', { shown: window.shown, total: filtered.length });
+        capped.textContent = t('listCapped', { shown: page.shown, total: filtered.length });
         frag.appendChild(capped);
       } else {
         const moreBtn = document.createElement('button');
         moreBtn.className = 'btn btn-sm load-more-btn';
         moreBtn.dataset.listAction = 'load-more';
-        moreBtn.textContent = t('loadMore', { n: window.hidden });
+        moreBtn.textContent = t('loadMore', { n: page.hidden });
         frag.appendChild(moreBtn);
       }
     }
@@ -1750,6 +1811,40 @@ function renderAllUnsafe(forceBodyRefresh) {
   refreshRulePanels();
 }
 
+/**
+ * Would a full render drop the row of the article the selection just left?
+ *
+ * `selectArticle()` repaints exactly the two cards whose selection moved and leaves list
+ * membership to `renderArticleList()` — which is what lets the article *being read* keep its row
+ * after it has been marked read (`ui.stickyArticleId`, see `isInScope` in lib/view.js). Moving
+ * the selection retires that exemption, but nothing re-decides membership until something else
+ * happens to render the list: with auto-mark-read off, "open an article → press `m` → open
+ * another" left the read article on screen while `selectArticles()` no longer returned it, and
+ * `#listCount` — computed from that same call — described a list one row shorter than the one on
+ * screen. An unrelated render some seconds later finally dropped it.
+ *
+ * `selectArticles()` is the source of truth (reading it is what stops this from drifting away
+ * from the scope rules), but it is a full O(n) pass — measured 0.8–1.0 ms at 20 000 rows — and
+ * taking the exemption away can only change the verdict in the two read/star-scoped sections.
+ * Every other dimension (feed view, time range, search, hidden-by-rules) is only changed by
+ * paths that render the list themselves. So the pass runs only where the exemption could have
+ * been the deciding input, and only while the card is actually on screen.
+ */
+function departedRowLeavesList(departingId) {
+  if (!departingId) return false;
+  const card = els.articleList
+    .querySelector(`[data-article-id="${CSS.escape(departingId)}"]`);
+  if (!card) return false;
+  const art = articleById.get(departingId);
+  const unreadScoped = ui.view === 'unread' || ui.filter === 'unread';
+  const starredScoped = ui.view === 'starred' || ui.filter === 'starred';
+  const exemptionCouldDecide = !art
+    || (unreadScoped && art.read)
+    || (starredScoped && !art.starred);
+  if (!exemptionCouldDecide) return false;
+  return !getFilteredArticlesWithStats().items.some((item) => item.id === departingId);
+}
+
 async function selectArticle(articleId) {
   // An id that is not in the store (a card removed by a refresh that landed mid-click, a deep
   // link to an article that has since been deleted) used to be adopted anyway: the reading pane
@@ -1757,6 +1852,9 @@ async function selectArticle(articleId) {
   // picked. Refusing it keeps the previous selection and leaves the shortcuts working.
   if (!articleById.has(articleId)) return;
   const prevId = ui.selectedArticleId;
+  // Whose sticky exemption this selection is about to retire: its row is the one that may have
+  // just fallen out of the list (see `departedRowLeavesList`).
+  const departingStickyId = ui.stickyArticleId;
   ui.selectedArticleId = articleId;
   // Keep this row listed while it is being read, even once it is marked read (see isInScope).
   ui.stickyArticleId = articleId;
@@ -1779,6 +1877,14 @@ async function selectArticle(articleId) {
   }
 
   if (mutated) updateSidebarCounts();
+  // The row that just lost the exemption may no longer belong to the list. Re-rendering is what
+  // re-decides membership; the structure signature inside it then differs only when a card really
+  // has to go, so an unrelated render is still cheap.
+  if (departingStickyId
+    && departingStickyId !== articleId
+    && departedRowLeavesList(departingStickyId)) {
+    renderArticleList();
+  }
   // Queued *before* the await: `renderReaderPane` reads storage, and a `reloadState` that lands
   // during that window replaces `state.articles` with the stored snapshot. An id that is only
   // in memory (not yet in `pendingReadIds`/`optimisticFlags`) is not covered by the overlay, so
@@ -2006,7 +2112,7 @@ function reloadState() {
   const run = async () => {
     do {
       reloadDirty = false;
-      state = await getStorageState();
+      state = await getStorageState({ graves: false });
       applyOpeningView();
       // Keep optimistic marks that are still queued for (or in flight to) the background, so
       // a snapshot taken before their write cannot visibly revert them.
@@ -2233,6 +2339,33 @@ function restoreRuleFocus(list, saved) {
     ?.focus?.({ preventScroll: true });
 }
 
+/** The i18n key that explains one `compiledRules.problems` reason. */
+function ruleProblemKey(reason) {
+  if (reason === 'unsafe') return 'ruleProblemUnsafe';
+  if (reason === 'flags') return 'ruleProblemFlags';
+  return 'ruleProblemSyntax';
+}
+
+/**
+ * Append the "this pattern cannot run as written" tag to a rule row.
+ *
+ * Shared by both rule lists: the compiler has always reported these in `compiledRules.problems`,
+ * but only the *user* rule renderer displayed them. A built-in rule edited into something the
+ * engine refuses therefore looked exactly like a healthy rule with no hits — for refused flags it
+ * did nothing at all, and for an unsafe pattern it had been quietly downgraded to a literal search
+ * that can never match what the user wrote.
+ */
+function appendRuleProblemTag(tags, reason) {
+  if (!reason) return;
+  const key = ruleProblemKey(reason);
+  const tag = document.createElement('span');
+  tag.className = 'rule-tag rule-tag-problem';
+  tag.textContent = t(key);
+  // Same text in the tooltip: the tag is only a few words long and truncated in a narrow panel.
+  tag.title = t(key);
+  tags.append(tag);
+}
+
 /** Built-in pack: collapsed by default, individually switchable, editable, never deletable. */
 function renderBuiltinRulesList() {
   const rules = getBuiltinFilterRules(state.settings);
@@ -2241,6 +2374,12 @@ function renderBuiltinRulesList() {
   // feeds is visible (12 hits) instead of invisible until something disappears.
   // Only worth paying for while the group is open.
   const hitsByRule = expanded ? builtinRuleHits() : new Map();
+  // Keyed by rule id, exactly like the user list below: the compiler reports problems for the
+  // whole resolved set (built-ins first), so one map serves both lists.
+  const problemsByRule = new Map();
+  for (const problem of compiledRules.problems || []) {
+    if (problem && problem.id) problemsByRule.set(problem.id, problem.reason);
+  }
   const frag = document.createDocumentFragment();
 
   for (const rule of rules) {
@@ -2294,6 +2433,10 @@ function renderBuiltinRulesList() {
       editedTag.textContent = t('ruleEditedTag');
       tags.append(editedTag);
     }
+
+    // A switched-off rule is not compiled at all, so it has no problem to report — the same
+    // guard the user-rule list uses.
+    appendRuleProblemTag(tags, rule.enabled === false ? null : problemsByRule.get(rule.id));
 
     if (hits && hits.count > 0) {
       const countTag = document.createElement('span');
@@ -2459,17 +2602,7 @@ function renderFilterRulesList() {
 
     tags.append(actionTag, fieldTag, scopeTag);
 
-    const problem = rule.enabled === false ? null : problemsByRule.get(rule.id);
-    if (problem) {
-      const problemTag = document.createElement('span');
-      problemTag.className = 'rule-tag rule-tag-problem';
-      const key = problem === 'unsafe'
-        ? 'ruleProblemUnsafe'
-        : (problem === 'flags' ? 'ruleProblemFlags' : 'ruleProblemSyntax');
-      problemTag.textContent = t(key);
-      problemTag.title = t(key);
-      tags.append(problemTag);
-    }
+    appendRuleProblemTag(tags, rule.enabled === false ? null : problemsByRule.get(rule.id));
     info.append(patternEl, tags);
 
     const delBtn = document.createElement('button');
@@ -2611,6 +2744,36 @@ async function updateStorageSummary() {
   }
 }
 
+/**
+ * The retention limit as the settings dialog normalises it.
+ *
+ * The number input takes free text, so the snapshot taken when the dialog opens and the patch
+ * built when it is saved have to agree on the same clamp — otherwise one typed value could count
+ * as "changed" on one side and unchanged on the other.
+ */
+function formRetentionLimit(rawValue) {
+  return Math.max(
+    ARTICLE_RETENTION_LIMITS.min,
+    Math.min(
+      ARTICLE_RETENTION_LIMITS.max,
+      Number(rawValue) || DEFAULT_MAX_ARTICLES_PER_FEED
+    )
+  );
+}
+
+/**
+ * What the settings dialog showed when it was opened.
+ *
+ * 保存 posts only the keys that differ — but it used to diff against `state.settings` as it
+ * stands *at the click*, and that object is replaced by every settings echo. A key the dialog
+ * never touched but another context changed while it was open therefore looked "different", and
+ * the stale form value was written back over that change (reproduced: open on 中号 → another tab
+ * stores 大号 → click 保存 without touching anything → `[{ fontSize: 'medium' }]` goes out and
+ * the stored value is 中号 again). The baseline has to be the form as it opened, so a field
+ * nobody edited is never written no matter what happened to `state.settings` meanwhile.
+ */
+let settingsFormSnapshot = null;
+
 async function openSettingsModal() {
   rememberFocus();
   els.settingFontSize.value = state.settings.fontSize;
@@ -2625,6 +2788,24 @@ async function openSettingsModal() {
   els.settingOpenUnread.checked = state.settings.openUnread === true;
   els.settingAutoMarkRead.checked = Boolean(state.settings.autoMarkRead);
   els.settingNotifyNew.checked = Boolean(state.settings.notifyNew);
+  // Read the baseline back *from the form* rather than copying `state.settings`: the two differ
+  // wherever a control cannot represent the stored value (an absent `showFavicons` shows as a
+  // checked box, a missing `autoPruneDays` as 不清理), and a copy would then report those fields as
+  // edited on the very first save. `tests/extension.test.mjs` asserts that every `setting…`
+  // control is both loaded here and written back in the save handler, so this list and the one in
+  // `saveSettingsBtn` are already tied together.
+  settingsFormSnapshot = {
+    fontSize: els.settingFontSize.value,
+    contentWidth: els.settingContentWidth.value,
+    showFavicons: els.settingShowFavicons.checked,
+    clickAction: els.settingClickAction.value,
+    refreshInterval: Number(els.settingInterval.value) || 0,
+    maxArticlesPerFeed: formRetentionLimit(els.settingMaxArticles.value),
+    autoPruneDays: Number(els.settingAutoPrune.value) || 0,
+    openUnread: els.settingOpenUnread.checked,
+    autoMarkRead: els.settingAutoMarkRead.checked,
+    notifyNew: els.settingNotifyNew.checked,
+  };
   els.settingsModal.hidden = false;
   updateStorageSummary();
   // The other dialogs focus their first field; this one has no obvious input, so land on
@@ -3453,13 +3634,29 @@ on(document, 'visibilitychange', () => {
   refreshRelativeTimes();
 });
 
-// A reader left open on screen ages too ("3 分钟前" after an hour). One text-only pass a
-// minute over the rendered cards is cheap; it is skipped entirely while the tab is hidden.
-// `unref` is a no-op in the browser and keeps a headless run of this page from hanging.
-const relativeTimeTimer = setInterval(() => {
-  if (document.visibilityState === 'visible') refreshRelativeTimes();
-}, 60_000);
-relativeTimeTimer.unref?.();
+/**
+ * Arm the once-a-minute relative-time pass.
+ *
+ * A reader left open on screen ages too ("3 分钟前" after an hour). One text-only pass a minute
+ * over the rendered cards is cheap; it is skipped entirely while the tab is hidden.
+ * `unref` is a no-op in the browser and keeps a headless run of this page from hanging.
+ *
+ * Idempotent, because the timer is armed from two places now: at load, and again on `pageshow`
+ * (see the handler at the bottom of this file — `pagehide` clears the timer and a tab restored
+ * from the back/forward cache used to come back with none at all, so every "3 分钟前" label
+ * stayed frozen for the rest of the session).
+ */
+let relativeTimeTimer = null;
+
+function armRelativeTimeTimer() {
+  if (relativeTimeTimer) return;
+  relativeTimeTimer = setInterval(() => {
+    if (document.visibilityState === 'visible') refreshRelativeTimes();
+  }, 60_000);
+  relativeTimeTimer.unref?.();
+}
+
+armRelativeTimeTimer();
 
 // Re-clamp on window resize so the reading pane never collapses on a small window.
 let resizeFrame = null;
@@ -3486,7 +3683,9 @@ on(els.feedForm, 'submit', async (e) => {
       // renamed, is the feed's own. Posting it back made `updateFeedMeta` see "a title was
       // supplied" and pin it (`customTitle: true`), so renaming *only the folder* silently froze
       // the feed's name: the site's later renames never reached the sidebar again, with nothing
-      // on screen to explain why. `customTitle` stays as it was unless the text really moved.
+      // on screen to explain why. `customTitle` stays as it was unless the text really moved — and
+      // the key is then left out of the payload (see below), because `''` there means "clear the
+      // custom name".
       const titleChanged = nextTitle !== feed.title;
       if (titleChanged && nextTitle) {
         feed.title = nextTitle;
@@ -3500,9 +3699,9 @@ on(els.feedForm, 'submit', async (e) => {
       const res = await sendMessage({
         type: 'UPDATE_FEED',
         feedId: editId,
-        // `''` with an unchanged title means "leave the naming alone"; the background only pins
-        // a title when it is given one.
-        title: titleChanged ? nextTitle : '',
+        // Sent only when it changed: `''` means "clear the custom name" (the worker then re-fetches
+        // the feed's own), so a folder-only edit that posted one dropped the user's rename.
+        ...(titleChanged ? { title: nextTitle } : {}),
         folder: nextFolder,
       });
       if (!res?.ok) await reportWriteFailure();
@@ -3566,13 +3765,7 @@ on(els.saveSettingsBtn, 'click', async () => {
     showFavicons: els.settingShowFavicons.checked,
     clickAction: els.settingClickAction.value,
     refreshInterval: Number(els.settingInterval.value) || 0,
-    maxArticlesPerFeed: Math.max(
-      ARTICLE_RETENTION_LIMITS.min,
-      Math.min(
-        ARTICLE_RETENTION_LIMITS.max,
-        Number(els.settingMaxArticles.value) || DEFAULT_MAX_ARTICLES_PER_FEED
-      )
-    ),
+    maxArticlesPerFeed: formRetentionLimit(els.settingMaxArticles.value),
     autoPruneDays: Number(els.settingAutoPrune.value) || 0,
     openUnread: els.settingOpenUnread.checked,
     autoMarkRead: els.settingAutoMarkRead.checked,
@@ -3585,9 +3778,17 @@ on(els.saveSettingsBtn, 'click', async () => {
   // tab while it was open was reverted wholesale — including `refreshInterval`, whose new value
   // the background had already applied to the alarm. Sending only the differing keys makes two
   // overlapping saves order-independent, which is the same rule the rule panels already follow.
+  //
+  // …and "changed" has to mean "the user changed it", so the comparison is against
+  // `settingsFormSnapshot` (the values the form opened with), not against `state.settings`.
+  // `state.settings` is replaced by every settings echo, so diffing against it made an untouched
+  // field look edited as soon as another context wrote it, and the stale form value then
+  // overwrote that write. Falls back to the live settings only if the dialog was opened before
+  // this snapshot existed — which cannot happen in one page load, but keeps the handler total.
+  const baseline = settingsFormSnapshot || state.settings;
   const patch = {};
   for (const [key, value] of Object.entries(nextSettings)) {
-    if (value !== state.settings[key]) patch[key] = value;
+    if (value !== baseline[key]) patch[key] = value;
   }
   if (Object.keys(patch).length === 0) {
     // Nothing to save: close without a write, so an idle "保存" cannot clobber anything.
@@ -3978,7 +4179,18 @@ extApi.storage.onChanged.addListener((changes, area) => {
 
 window.addEventListener('pagehide', () => {
   clearInterval(relativeTimeTimer);
+  relativeTimeTimer = null;
   if (pendingReadIds.size > 0) flushPendingReads();
+});
+
+// A tab restored from the back/forward cache comes back with no relative-time timer: `pagehide`
+// cleared it and nothing re-armed it, so the labels ("3 分钟前") froze for the rest of the
+// session — `visibilitychange` only fires when the visibility really changed, and going Back to a
+// cached page does not change it. Re-arm here, with the same "a hidden tab does no work" guard the
+// interval itself carries: a page restored into a background tab has nothing to paint.
+window.addEventListener('pageshow', () => {
+  if (document.visibilityState !== 'visible') return;
+  armRelativeTimeTimer();
 });
 
 (async () => {

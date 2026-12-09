@@ -25,7 +25,7 @@ Chromium 需 110+：更早的版本不会因扩展 API 调用而续命 service w
   （此前只认 `+xml` / `+json` 三种拼写，于是能手动订阅的 RDF 源被报成「此页没有订阅源」）。
 - **过滤规则**：关键词或 `/正则/`，可限定标题/摘要/作者与指定订阅源，动作为**屏蔽隐藏、自动已读、自动收藏、高亮标记**。
   另附一组**内置规则**（广告与赞助、促销与抽奖、论坛引流标签，可选周报与招聘），在规则面板里默认折叠，
-  可整组开关、逐条启用；**任意规则（含内置）点一下即可修改**关键词、匹配范围、生效订阅源与动作，
+  可逐条启用（没有总开关）；**任意规则（含内置）点一下即可修改**关键词、匹配范围、生效订阅源与动作，
   内置规则改过的会标「已修改」，可一键「恢复默认」；
   标签类规则只认 `[推广]` / `【推广】` 这类方括号形态，正文里的「智能合约」「API 中转」不会被误伤。
   每条内置规则会显示**在当前文章里已命中多少篇**并列出示例标题，命中是否合理一眼可判。
@@ -38,6 +38,11 @@ Chromium 需 110+：更早的版本不会因扩展 API 调用而续命 service w
   `.*.*.*x`、`a*a*a*b` 这类以 `*` 堆起来的写法，`(a|a){20}` 这类**同一字符的并列分支**放进有界重复，
   `.{0,100}.{0,100}.{0,100}x` 这类**宽幅有界**重复，`(?:a|a){20}` 这种**非捕获组**写法，
   以及 `[a-z]{0,9}` 连写五次这种**窄幅相乘**的写法，同样降级——它们都曾以正则身份跑满几十秒。
+  还有一条更一般的**链式**判定：把模式摊平成执行路径上的原子，**三个以上**可变长度的原子若能
+  分到同一批字符（中间的原子要么可空、要么也能吃这批字符），就是三次方代价，同样降级——
+  `.*x.*x.*xz`（512 个 `x` 要 14.5 秒）、`(?:.+,){3}z`（512 个逗号 2.3 秒）、连写三十个 `a?`
+  （永不返回）此前都是能跑的正则。`a.*b.*c`、`\s*#?\s*\d+`、`(\d+\.){3}\d+` 这类只有两个、
+  或中间隔着「两边的重复都吃不到」的字符的写法不受影响。
   最后还有一道**实测兜底**：结构规则毕竟都是近似，所以最终会真的把这条正则跑在一段 128/512 字符的
   短样本上（末尾带一个不可能匹配的哨兵，逼它走完所有回溯路径）；只要已经显出超线性代价就降级。
   实测 30 条常见规则（`/sponsored/`、`/\d{4}-\d{2}-\d{2}/`、`/\bword\b/`、邮箱与文件后缀等）
@@ -118,7 +123,7 @@ It is built for subscribing: no account, no server, no recommendation feed — e
   click; when a page genuinely has none, the popup says so instead of showing an empty panel.
 - **Filter rules**: keywords or `/regex/`, scoped by title / summary / author and by feed, with **hide, auto-mark read, auto-star and highlight** actions.
   A **built-in pack** (ads & sponsored, promos & giveaways, forum promo tags, optional digests and job posts) sits collapsed in the
-  rule panel, can be switched off in settings or tuned rule by rule, and **any rule — built-in or not — opens an editor on click**
+  rule panel, can be tuned rule by rule (there is no master switch), and **any rule — built-in or not — opens an editor on click**
   (pattern, match field, feed scope, action); edited built-ins are tagged and can be reset to their shipped default;
   tag rules only match bracketed forms such as `[推广]`, so ordinary titles like "智能合约入门" or "API 中转服务" survive.
   Each built-in rule reports **how many stored articles it matches** plus example titles, so an over-eager pattern is obvious.
@@ -131,6 +136,13 @@ It is built for subscribing: no account, no server, no recommendation feed — e
   (`(a|a){20}`), wide bounded repeats (`.{0,100}.{0,100}.{0,100}x`), the non-capturing spelling
   (`(?:a|a){20}`), and the product of narrow bounds (five `[a-z]{0,9}` in a row) — each of those
   once ran as a regex for tens of seconds on one article.
+  A more general **chain** test sits behind them: the pattern is flattened into the atoms one
+  execution path visits, and **three or more** variable-length atoms that can all be handed the
+  same characters (every atom between them is either nullable or can match those characters too)
+  are cubic, so they are downgraded as well — `.*x.*x.*xz` (14.5 s on 512 `x`s), `(?:.+,){3}z`
+  (2.3 s on 512 commas) and thirty `a?` in a row (never returns) all compiled as regexes before.
+  `a.*b.*c`, `\s*#?\s*\d+` and `(\d+\.){3}\d+` are unaffected: two repeats, or a gap neither
+  repeat can consume.
   A final **measured backstop** covers whatever the structural rules approximate: the pattern is
   run briefly against short hostile samples ending in a character it cannot match (which forces
   every backtracking path to be explored), and downgraded if it already shows super-linear cost.
@@ -149,8 +161,7 @@ It is built for subscribing: no account, no server, no recommendation feed — e
   tune article width and font size, and optionally replace feed icons with a neutral RSS glyph.
   Light / dark / follow-system themes.
 - **Quick gestures**: click a feed's icon to refresh it, right-click a subscription row (or press
-  `Shift+F10`) for refresh / mark all read / copy feed address / edit / delete, and right-click an
-  article title to open the original (switchable in settings).
+  `Shift+F10`) for refresh / mark all read / copy feed address / edit / delete.
 - **Storage you can see**: up to 100 subscriptions and 50 articles per feed by default (adjustable,
   and **a lower limit applies immediately** rather than at the next refresh), optional **auto-cleanup**
   of anything older than 7 / 30 / 90 / 180 days or a year (starred and kept articles are never touched,
@@ -202,7 +213,7 @@ npm test                          # 单元测试 + 语法/清单/构建校验
 node scripts/build.mjs            # 产出 dist/ 下的 Chromium 与 Firefox 包（版本见下文）
 ```
 
-`npm test` 逐个子进程跑 24 个套件，任何一个失败即中断并退出非零。
+`npm test` 逐个子进程跑 29 个套件，任何一个失败即中断并退出非零。
 `tests/*.test.mjs` 里每个文件都必须被 `package.json` 的 `test` 脚本执行到——这条本身有测试兜底，
 新增套件忘了登记会直接失败，而不是悄悄变成死代码。测试构建全部落在系统临时
 目录（`buildAll(version, outDir)`），**不会动你本地的 `dist/`**。
@@ -401,7 +412,8 @@ node scripts/build.mjs            # 产出 dist/ 下的 Chromium 与 Firefox 包
 - **有界的外层重复并不安全**。`(a+){2}` 便宜，但 `(a+){10}` 让回溯器有 `C(n-1, 9)` 种切分
   方式：30 字的标题 868 ms，随长度指数增长；`(a{1,3})+`（有界内层 + 无界外层）同理，
   30 字 926 ms。守卫现在对"外层重复 ≥4 次且组内有任意量词"以及"无界组内有任意量词"一律降级，
-  并对 `\B`（零宽断言，不约束任何字符）按零宽处理。`(a+){2}`、`(ab){2}` 与内置包不受影响。
+  并对 `\B`（零宽断言，不约束任何字符）按零宽处理。`(ab){2}`、`(a+b){2}` 与内置包不受影响；
+  `(a+){2}` 本身在 512 字标题上要 600 ms，也已降级（分割预算是乘积，不是"≥4 次"）。
 - **正文指纹只在写入成功后才落到调用方对象上**。`buildPayload` 把指纹写在"要写入的行"上，
   而随后的预算回收跑在调用方的数组上；一篇本次刚写入、又被同一次预算淘汰的正文，指纹留在了
   盘上而正文已删，合并把"指纹一致"当成"正文是新的"，这篇文章永远只显示 140 字摘要。现在
@@ -552,6 +564,51 @@ node scripts/build.mjs            # 产出 dist/ 下的 Chromium 与 Firefox 包
 - **离开搜索要释放它建的海量文本**。第一次击键会为每一行拼出「标题+摘要+作者」并折叠小写，
   缓存在文章对象上——而阅读器持有整库直到下次完整重载（`refreshInterval: 0` 时永远不重载）。
   20 000 行实测 18–30 MB。搜索框清空时释放；再输入一次付同样的 ~30 ms。
+
+- **正则守卫多了一条"链式"判定，代价是三个通配符的写法被降级**。前五轮都在"再想一个危险形状"，
+  每一轮都被下一种写法绕过；这一轮改成问一个更一般的问题：把模式摊平成执行路径上的原子，
+  有多少个可变长度的原子能分到同一批字符。三个就是三次方（标题由订阅源决定，不由用户决定），
+  `.*x.*x.*xz`、`(?:.+,){3}z`、连写三十个 `a?` 都属于这一类。副作用是 `.*foo.*bar.*baz`
+  这种"三个通配符夹着词"的写法也会降级——它确实能被一篇 512 字的标题拖到几十毫秒一篇。
+  两个通配符（`a.*b.*c`）以及中间隔着两边都吃不到的字符（`\s*#?\s*\d+`、`(\d+\.){3}\d+`）不受影响。
+- **实测兜底现在只接得住"最多两个可分摊重复"的模式**。它是真的去跑正则，所以对 128 字符样本
+  就已经爆炸的写法会卡在守卫自己的验证里（`(?:.*\d){3}z` 要 9.4 秒才被判为不安全，`{4}` 永不返回）。
+  链式判定放在它前面，被它测到的模式最多二次方，代价有界。
+- **降级后的规则是"按整段模式文本字面匹配"，提示语照实写**。旧文案说"已按普通关键词匹配"，
+  而关键词分支的针是整段 `/…/flags` 小写后的文本，只有标题里原样出现这段字符才命中——
+  与其说"几乎不会命中"，不如把话说清楚。`//`、`//i` 这种空正则也不再悄悄变成死规则。
+- **`<map>` / `<area>` 与 `id` / `name` 一律剥离**。`<area>` 是唯一能像 `<a>` 一样导航、
+  却拿不到 `target="_blank"` 待遇的元素，一个带热区的图片就能把阅读器自己的标签页导航到别处；
+  `id` / `name` 是文档级名字，正文挂进阅读器页面后，feed 可以用 `id="feedModalTitle"` 抢走对话框的
+  无障碍名称。代价是正文里 `href="#section"` 的页内跳转不再跳（链接本身保留）。
+- **正文里的 `tel:` / `sms:` 链接保留**。它们和 `mailto:` 一样既不执行脚本也不加载资源，
+  此前被改写成 `#`，一个电话号码于是变成"点了滚回顶部"的假链接。
+- **编码判定先看字节，再看替换字符**。一个 CJK 的 UTF-8 订阅源只要有一个坏字节（截断的下载、
+  手改留下的 0x92）就会被 GB18030 整篇重读成乱码，而替换字符计数完全看不出问题。
+  现在先数「合法的多字节序列」与「非法序列」：合法不少于非法，就是带损伤的 UTF-8。
+- **撞车条目换过 id 之后必须认得回来**。两个订阅源的条目 id 撞车时，后来者存成
+  `<id>_<订阅源 id 的前 4 位>`；而解析器每次给的都是**原始** id，只按原始 id 找就永远找不到
+  自己那行——每轮刷新多存一份、报一次"新文章"、弹一次通知，保留上限再把最老那份挤掉并写一条
+  永远不会再出现的墓碑。现在按后缀反推来源，认得回来的就不再新建。
+- **订阅源的标题与分组有上限**（512 / 256 字符），与解析器对标题的上限一致。用户输入和 OPML
+  文件里的 `text` 属性此前不经过解析器，一个 2 MB 的属性就是 2 MB 的 `feeds` 数组，而它每轮刷新
+  都要整份重写；读取时也会截断，所以已经存进去的会自愈。
+- **预算回收先清指纹、再删正文**。反过来做时，被杀的 worker（或一次非配额原因的写入失败）
+  会留下"行声称有正文、正文已不在"的记录，而合并把指纹一致当成"正文是新的"——那篇文章永远
+  只剩 140 字摘要，在没有 `getKeys()` 的旧版本上没有任何东西能修好它。
+- **保存设置时只写你改过的字段**（与打开时的表单比，而不是与点击那一刻的 `state.settings` 比）。
+  后者每次回显都会被替换，于是另一个标签页刚改的字段会被"没动过的表单值"覆盖回去。
+- **编辑订阅源时没改标题就不带 `title`**。`''` 的含义是"清除自定义名称"（随后会强制刷新去取
+  订阅源自己的名字），而表单此前对没动过的标题也发 `''`，于是只改分组就悄悄丢掉了用户的改名。
+- **窄化的站点授权下，仍会刷新被授权的那些订阅源**。Chromium 的"在特定站点上"只授予用户选中的
+  主机，`contains({ origins: ['<all_urls>'] })` 对这种配置一律回答 false，于是整轮刷新被
+  "请重新授权"挡下——而那些源本来就能抓。现在先问全量（常见情况只花一次调用），被拒后再逐个问
+  订阅源自己的源；一个都没有授权时，提示不变。
+- **在 Firefox 140–142 与 Chromium 110–129 上，孤儿清扫仍要整库反序列化一次**。这两个区间没有
+  `getKeys()`，而 `get(null)` 是唯一的枚举手段；被限制的只是之后检查的键窗口，不是这次转储本身
+  （200 MB 的库实测 0.4–0.8 秒、瞬时堆 200–400 MB）。彻底省掉它需要一份持久化的正文键索引——
+  故意没做：索引一旦偏低，代价是永远收不回的孤儿正文，而存储自身的可修复性比旧版本上的一次
+  清扫更重要。
 
 ## 许可证 / License
 

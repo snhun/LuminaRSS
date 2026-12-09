@@ -2,7 +2,7 @@
  * Cross-browser WebExtension API wrapper (Chromium MV3 & Firefox MV3)
  * and shared UI helpers (theme auto-sync, toast).
  */
-import { FEED_MIME_TYPES } from './parser.js';
+import { FEED_MIME_TYPES, MAX_TITLE_CHARS, MAX_URL_CHARS } from './parser.js';
 
 export const extApi = typeof globalThis.browser !== 'undefined'
   ? globalThis.browser
@@ -36,7 +36,7 @@ export async function sendMessage(payload) {
 }
 
 /**
- * Whether the extension still holds the host permission it needs to fetch feeds.
+ * Whether the extension still holds the host permission it needs to fetch `feeds`.
  *
  * `<all_urls>` is granted at install time, but both browsers let the user revoke it (Firefox's
  * per-site add-on controls, Chromium's "site access"). Without it every fetch rejects with the
@@ -44,17 +44,37 @@ export async function sendMessage(payload) {
  * every subscription and the popup claims the page advertises no feed — a diagnosable
  * configuration problem presented as a network outage.
  *
+ * "All or nothing" is the wrong question once a user narrows access to *specific* sites
+ * (Chromium's "On specific sites"): those feeds are fetchable, but `contains({ origins:
+ * ['<all_urls>'] })` answers false, and the whole refresh was refused with "re-grant access" for
+ * a configuration that works. So the all-or-nothing answer is asked first (one call, and by far
+ * the common case); only when it is false is each feed's own origin asked about, and access to
+ * any one of them is enough to run the refresh — the feeds that are not granted then fail
+ * individually, which is what the per-feed error list is for.
+ *
  * Resolves `true` when the API is unavailable, so an older engine never blocks a refresh on a
  * check it cannot perform.
+ *
+ * @param {Array<{url?: string}>} [feeds] the subscriptions about to be fetched
  */
-export async function hasFeedAccess() {
+export async function hasFeedAccess(feeds = []) {
   const contains = extApi.permissions?.contains;
   if (typeof contains !== 'function') return true;
   try {
-    return await contains({ origins: ['<all_urls>'] });
+    if (await contains({ origins: ['<all_urls>'] })) return true;
   } catch (_) {
     return true;
   }
+  for (const feed of Array.isArray(feeds) ? feeds : []) {
+    try {
+      const url = new URL(String(feed?.url || ''));
+      if (url.protocol !== 'http:' && url.protocol !== 'https:') continue;
+      if (await contains({ origins: [`${url.origin}/*`] })) return true;
+    } catch (_) {
+      // Not an address we can ask about, or an engine that refused the query: try the next one.
+    }
+  }
+  return false;
 }
 
 /**
@@ -245,10 +265,14 @@ export async function detectActiveTabFeeds() {
     const results = await extApi.scripting.executeScript({
       target: { tabId: tab.id },
       // `func` is serialised and runs in the *page's* context, so it cannot close over module
-      // scope: the type list is passed in as an argument instead of being copied inline. The
-      // inline copy had already drifted from `parser.js` (it was missing the RDF/XML labels).
-      args: [FEED_MIME_TYPES],
-      func: (feedMimeTypes) => {
+      // scope: the type list and the field caps are passed in as arguments instead of being
+      // copied inline. The inline copy had already drifted from `parser.js` (it was missing the
+      // RDF/XML labels), and the caps were duplicated as literals here — so changing a limit in
+      // `parser.js` silently left the sniffer enforcing the old one, while README says the two
+      // apply the same limits to the same fields. The MIME-type cap stays a local constant: it is
+      // a property of this function, not a parser limit (the parser has no type field).
+      args: [FEED_MIME_TYPES, MAX_TITLE_CHARS, MAX_URL_CHARS],
+      func: (feedMimeTypes, maxTitleChars, maxUrlChars) => {
         const FEED_TYPES = new Set(feedMimeTypes);
         // Anything else is only a guess, so it has to look like a feed by path as well.
         const FEED_PATH_RE = /(^|\/)(feed|rss|atom|index\.xml|feed\.xml|rss\.xml|atom\.xml|feed\.json)\/?$/i;
@@ -259,8 +283,8 @@ export async function detectActiveTabFeeds() {
         // body, whose `textContent` becomes the title) carried tens of megabytes into the popup's
         // renderer on a single toolbar click — no code execution, but a frozen or killed popup.
         // The caps are the same ones the parser applies to the same fields on the way in.
-        const MAX_TITLE = 512;
-        const MAX_URL = 4096;
+        const MAX_TITLE = maxTitleChars;
+        const MAX_URL = maxUrlChars;
         const MAX_TYPE = 64;
         const clamp = (value, limit) => String(value ?? '').slice(0, limit);
         const seen = new Set();

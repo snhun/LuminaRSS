@@ -8,6 +8,38 @@ const VOID_TAGS = new Set([
   'link', 'meta', 'param', 'source', 'track', 'wbr',
 ]);
 
+/**
+ * Elements the HTML tokenizer fills with *text* rather than markup.
+ *
+ * `<script>`, `<style>`, `<textarea>`, `<title>`, `<xmp>`, `<iframe>`, `<noembed>` and
+ * `<noframes>` are raw-text / RCDATA: everything up to the matching close tag is one text node, so
+ * a `<b>` inside one is *not* an element and a `</div>` inside one closes nothing. Parsing that
+ * content as markup (what this shim used to do) invented nodes a browser never creates — and for a
+ * sanitizer test that is the one direction that matters: content the reader's DOM pass would have
+ * deleted showed up as mounted children. `<plaintext>` is the same family with no close tag at all:
+ * it runs to the end of the input.
+ *
+ * `<noscript>` is deliberately *not* here. Its content is raw text only when scripting is enabled;
+ * every document this shim builds comes from `DOMParser` or `document`, where a browser has
+ * scripting disabled and parses `<noscript>` content as ordinary markup.
+ */
+const RAW_TEXT_TAGS = new Set([
+  'script', 'style', 'textarea', 'title', 'xmp', 'iframe', 'noembed', 'noframes',
+]);
+
+/** One close-tag matcher per raw-text element name (the names are literals from this module). */
+const RAW_TEXT_CLOSE_RES = new Map();
+
+function rawTextCloseRe(name) {
+  let re = RAW_TEXT_CLOSE_RES.get(name);
+  if (!re) {
+    // `[\s/>]` after the name, like the sanitizer: `</script >` and `</script/>` both close it.
+    re = new RegExp(`</${name}(?=[\\s/>])`, 'gi');
+    RAW_TEXT_CLOSE_RES.set(name, re);
+  }
+  return re;
+}
+
 export const NODE = { ELEMENT_NODE: 1, TEXT_NODE: 3, COMMENT_NODE: 8, DOCUMENT_FRAGMENT_NODE: 11 };
 
 function kebabToCamel(name) {
@@ -438,12 +470,54 @@ export function createDocument(htmlString, url = 'chrome-extension://test/reader
   // about what a pane actually says ("the body text is mounted", "text after a raw-text tag
   // survives") could only ever compare against "".
   let textCursor = 0;
-  const appendText = (raw) => {
-    const text = raw;
-    if (!text) return;
-    const node = doc.createTextNode(text);
-    stack[stack.length - 1].appendChild(node);
+  const appendText = (raw, parent = stack[stack.length - 1]) => {
+    if (!raw) return;
+    parent.appendChild(doc.createTextNode(raw));
   };
+
+  /**
+   * Read a start tag's attributes onto `el`, keeping the **first** value of a duplicated name.
+   *
+   * That is what a browser does (the later copies are parse errors and are dropped), and the shim
+   * had it backwards: last-wins. The difference is not academic — it is the exact rule the
+   * sanitizer's link policy now depends on. `<a href="https://evil.test/x" href="#f">` is an
+   * off-site link to a browser, and a shim that reports `#f` would let a test "prove" the safe
+   * behaviour of a tag whose real first attribute is the dangerous one.
+   */
+  const readAttributes = (text, el) => {
+    const attrRe = /([a-zA-Z0-9_:-]+)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'>]+)))?/g;
+    let attr;
+    while ((attr = attrRe.exec(text)) !== null) {
+      const name = attr[1].toLowerCase();
+      if (el.hasAttribute(name)) continue;
+      el.setAttribute(name, attr[2] ?? attr[3] ?? attr[4] ?? '');
+    }
+    return el;
+  };
+
+  /**
+   * Index of the close tag that ends a raw-text element's content, or the end of the input.
+   *
+   * An unclosed `<script>` runs to EOF (a browser's tokenizer has no other way to end it), and
+   * `<plaintext>` has no close tag at all. The "no close tag at or after P" memo is the same trick
+   * the sanitizer uses: without it, a document with many unclosed raw-text tags rescans the tail
+   * once per tag.
+   */
+  const rawTextMiss = new Map();
+  const findRawTextClose = (name, from) => {
+    if (name === 'plaintext') return htmlString.length;
+    const missedAt = rawTextMiss.get(name);
+    if (missedAt !== undefined && from >= missedAt) return htmlString.length;
+    const re = rawTextCloseRe(name);
+    re.lastIndex = from;
+    const found = re.exec(htmlString);
+    if (!found) {
+      rawTextMiss.set(name, from);
+      return htmlString.length;
+    }
+    return found.index;
+  };
+
   while ((match = tagRe.exec(htmlString)) !== null) {
     appendText(htmlString.slice(textCursor, match.index));
     textCursor = match.index + match[0].length;
@@ -451,21 +525,44 @@ export function createDocument(htmlString, url = 'chrome-extension://test/reader
     const isClose = match[1] === '/';
     const tag = match[2].toLowerCase();
     if (isClose) {
+      // `</body>` / `</html>` close nothing in a browser: the tree keeps its single html and body
+      // elements and content after them is still inserted into the body. Popping here (what the
+      // shim did) moved that content *out* of the element the reader adopts, i.e. silently dropped
+      // it — `<p>before</p></body><p>after</p>` mounted "before" only.
+      if (tag === 'body' || tag === 'html') continue;
       // Pop to the matching element if present.
       for (let i = stack.length - 1; i > 0; i -= 1) {
         if (stack[i].tagName === tag.toUpperCase()) { stack.length = i; break; }
       }
       continue;
     }
-    const el = new Element(tag, doc);
-    const attrRe = /([a-zA-Z0-9_:-]+)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'>]+)))?/g;
-    let attr;
-    while ((attr = attrRe.exec(match[3] || '')) !== null) {
-      const value = attr[2] ?? attr[3] ?? attr[4] ?? '';
-      el.setAttribute(attr[1], value);
+    // A repeated `<html>` / `<body>` start tag merges its attributes into the element that already
+    // exists and creates nothing: a document has exactly one of each. The shim nested a second
+    // body, and since `doc.body` then pointed at *that* one, `mountSafeArticleHtml` — which adopts
+    // the body's children — mounted `<p>after</p>` alone for
+    // `<p>before</p><body class="wrap"><p>after</p>`, dropping the text before it.
+    if (tag === 'html' || tag === 'body') {
+      const existing = tag === 'html' ? root : doc.body;
+      if (existing) {
+        readAttributes(match[3] || '', existing);
+        if (existing.id) byId.set(existing.id, existing);
+        continue;
+      }
     }
+    const el = readAttributes(match[3] || '', new Element(tag, doc));
     stack[stack.length - 1].appendChild(el);
     if (el.id) byId.set(el.id, el);
+    // Raw text: content is one text node up to the matching close tag, and the element is closed by
+    // it — not pushed, so the `</script>` token found next is a no-op on the stack. The self-closing
+    // slash does not make it empty: a browser ignores it on a non-void HTML element and still reads
+    // the content as text until the close tag (or EOF).
+    if (RAW_TEXT_TAGS.has(tag) || tag === 'plaintext') {
+      const close = findRawTextClose(tag, textCursor);
+      appendText(htmlString.slice(textCursor, close), el);
+      textCursor = close;
+      tagRe.lastIndex = close;
+      continue;
+    }
     if (!VOID_TAGS.has(tag) && !match[4]) stack.push(el);
     if (tag === 'body') doc.body = el;
   }

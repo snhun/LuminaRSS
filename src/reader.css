@@ -1538,17 +1538,31 @@ button.filter-group-head:hover {
    (display only, like `fitColumnsToViewport`), so widening the window restores it exactly. */
 @media (max-width: 900px) {
   .app-shell {
-    /* Minima sum to 610px, so a window between 610 and 900 no longer pushes the reading column
-       past the viewport edge. It used to sum to 710: with `overflow-x: hidden` there was no
-       scrollbar either, so at 640px the last ~19px of every line was cut off. */
-    grid-template-columns: minmax(140px, 0.55fr) 10px minmax(200px, 1fr) 10px minmax(270px, 1.6fr);
+    /* Every track here is a hard commitment, the two divider tracks included: 140 + 5 + 195 + 5
+       + 265 = 610. `.app-shell` is `width: 100vw` with the horizontal overflow hidden, so a
+       window narrower than this sum clips the right edge of the reading pane and gives the user
+       no scrollbar to reach it. The previous numbers claimed "minima sum to 610px" while the
+       declaration really asked for 630 (140 + 200 + 270 plus the two 10px dividers), so a
+       621–629px window — above the single-column breakpoint, below the real floor — cut up to
+       9px off every line.
+       The divider track is 5px instead of the 10px the three-pane template uses because below
+       900px the stylesheet owns `grid-template-columns` and dragging cannot move anything:
+       `persistColumnWidths()` refuses to store a split while `columnsAreFluid()` is true, so the
+       track is not a pointer target here — it is a 1px line plus a gutter. The phone layout
+       (620px and below) hides both dividers outright. */
+    grid-template-columns: minmax(140px, 0.55fr) 5px minmax(195px, 1fr) 5px minmax(265px, 1.6fr);
   }
 }
 
 /* A phone-sized window: the sidebar folds away and the list sits above the reading column.
    Both survive — hiding the list left a pointer user with no way to open a single article,
    because the only other visible child (`main.reader-pane`) is the empty state until something
-   is selected, and nothing in the page can switch panes. */
+   is selected, and nothing in the page can switch panes.
+   This breakpoint deliberately stays *above* the fluid template's 610px floor (140 + 5 + 195 + 5
+   + 265): the template is only ever applied to windows wider than this one, so its minima always
+   fit. `tests/review-thirteen-ui.dom.test.mjs` pins that relationship — and the 610px budget the
+   two invisible 10px divider tracks used to blow — so moving either number on its own now fails
+   instead of silently clipping the reading column again. */
 @media (max-width: 620px) {
   .app-shell {
     grid-template-columns: minmax(0, 1fr);

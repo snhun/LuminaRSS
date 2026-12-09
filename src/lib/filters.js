@@ -38,7 +38,24 @@ const MAX_PATTERN_LEN = 200;
 // between them (`a.*b.*c`) is what ordinary patterns look like and is left alone. The threshold
 // cannot go lower: the shipped digest rule itself contains `\s*#?\s*\d+`, so a stricter scan
 // would reject a built-in pattern and disable a feature.
+//
+// Since round 13 there is a fourth, more general test — the *chain* (`hasCubicChain`). Every test
+// above reasons about one shape at a time, and each round found another spelling that slipped
+// between them; the chain asks the single question they all approximate: how many variable-length
+// atoms can the engine hand the *same* characters to, with only atoms between them that those
+// same characters satisfy? Three is cubic in the title length, and the title is chosen by the
+// feed, not by the user. `.*x.*x.*xz` (14.5 s on 512 `x`s), `(?:.+,){3}z` (2.3 s on 512 commas)
+// and thirty `a?` in a row (never returns) all compile as regexes without it.
 const UNSAFE_FLAT_RUN = 3;
+// Chain length at which a pattern is refused (see `hasCubicChain`).
+const UNSAFE_CHAIN = 3;
+// How many repetitions of a group the chain test expands. Three is all it needs: a fourth
+// repetition can only make a chain longer than `UNSAFE_CHAIN`, never shorter.
+const CHAIN_REPEAT_CAP = 3;
+// Ceiling on the atoms one pattern is flattened into, so nested repetition (`(?:(?:a+){9}){9}`…)
+// cannot make the analysis itself expensive. Past it the pattern is treated as one unknown
+// variable atom, which is the conservative answer.
+const CHAIN_ATOM_BUDGET = 4000;
 // Budget for the measured backstop (`regexShowsBacktracking`).
 //
 // Calibrated against two corpora on a 128-character haystack. Thirty ordinary user rules (ad
@@ -235,8 +252,15 @@ function regexShowsBacktracking(body) {
     // `i` only: `u`/`v` change what compiles, `m`/`s` do not change the cost of these haystacks.
     re = new RegExp(body, 'i');
   } catch (_) {
-    // Not a regex this engine accepts: the caller reports it as a syntax problem, not as unsafe.
-    return false;
+    try {
+      // A pattern that is only valid with `u` (`\p{L}`, `\u{1F600}`) must still be measured:
+      // returning "safe" here because the probe could not compile it left the *structural* tests
+      // as the only defence for a rule the engine will happily run.
+      re = new RegExp(body, 'iu');
+    } catch (_2) {
+      // Not a regex this engine accepts: the caller reports it as a syntax problem, not as unsafe.
+      return false;
+    }
   }
   const run = (hay) => {
     // Warm-up, then the minimum of three.
@@ -345,6 +369,15 @@ function hasUnsafeQuantifiers(body) {
 
   if (hasUnsafeFlatRun(body, sites)) return true;
 
+  // Chain: three or more variable-length atoms that can all be handed the same characters.
+  //
+  // This is the generalisation of the three tests above, and it runs before the probe on
+  // purpose: the probe *measures*, and a pattern that is already cubic at its 128-character
+  // sample blocks inside its own validation (`/(?:.*\d){3}z/i` took 9.4 s to be reported unsafe,
+  // `{4}` never returned). With the chain refused up front, the probe only ever sees patterns
+  // whose cost it can actually bound.
+  if (hasCubicChain(body)) return true;
+
   // Final backstop: actually run the pattern, briefly.
   //
   // Every test above is a structural approximation, and each round of this guard has found a shape
@@ -431,7 +464,13 @@ function hasSplittableRepeat(body) {
       // 25 s — all of them compiling as real regexes with no problem reported, while the
       // *unbounded* spellings (`(a|a)+`, `(b+){12}`) were correctly refused. The bar in the
       // group body is what silenced the whole split test.
-      const inner = body.slice(start + 1, i - 1);
+      // The group modifier (`?:`, `?=`, `?<name>`…) is syntax, not the body's first atom.
+      // Leaving it in made `firstAtomRanges` read `?` as the first character, which overlaps
+      // nothing — so the non-capturing spelling of every split shape (`(?:a+){2}z`, `(?:.+,){2}z`)
+      // reported "no shared character" and skipped the test its capturing twin is refused by.
+      const rawInner = body.slice(start + 1, i - 1);
+      const modifier = /^\?(?::|<[=!]|<[A-Za-z_$][\w$]*>|[=!])/.exec(rawInner);
+      const inner = modifier ? rawInner.slice(modifier[0].length) : rawInner;
       const branches = splitTopLevelAlternation(inner);
       if (branches) {
         // Two branches that can start with the same character are the `(a|a)` / `(a|aa)` shape:
@@ -450,10 +489,12 @@ function hasSplittableRepeat(body) {
         if (!ambiguous) {
           // Disjoint alternatives: the split test still applies to any branch that itself ends in
           // a variable atom and can hand characters to the next repetition (`(x|b+){12}`).
-          const variable = branches.filter((branch) => endsWithVariableAtom(branch) && canSplitRun(branch));
+          const variable = branches.filter(
+            (branch) => (endsWithVariableAtom(branch) || handsOverToTail(branch)) && canSplitRun(branch)
+          );
           if (variable.length === 0) continue;
         }
-      } else if (!endsWithVariableAtom(inner)) {
+      } else if (!endsWithVariableAtom(inner) && !handsOverToTail(inner)) {
         continue;
       }
       // A repeat can only hand a run to the next repetition if its first and last atoms can
@@ -480,15 +521,59 @@ const WORD_RANGES = [[0x30, 0x39], [0x41, 0x5a], [0x5f, 0x5f], [0x61, 0x7a]];
 const SPACE_RANGES = [[0x09, 0x0d], [0x20, 0x20]];
 const ANY_RANGES = [[0x00, 0x10ffff]];
 
+/** Everything outside `ranges`. */
+function complementRanges(ranges) {
+  const sorted = ranges.map(([lo, hi]) => [lo, hi]).sort((a, b) => a[0] - b[0]);
+  const out = [];
+  let next = 0;
+  for (const [lo, hi] of sorted) {
+    if (lo > next) out.push([next, lo - 1]);
+    if (hi + 1 > next) next = hi + 1;
+  }
+  if (next <= 0x10ffff) out.push([next, 0x10ffff]);
+  return out;
+}
+
+/**
+ * The same set plus the other case of every ASCII letter it covers.
+ *
+ * A rule may carry the `i` flag and the guard has to assume it does: `/[a-z]+x[A-Z]+x[a-z]+z/i`
+ * measured 2.4 s on a 512-character title, and with case-sensitive ranges the two letter runs
+ * look disjoint, so every structural test passed it.
+ */
+function withCaseFold(ranges) {
+  const out = [];
+  for (const [lo, hi] of ranges) {
+    out.push([lo, hi]);
+    const upperLo = Math.max(lo, 0x41);
+    const upperHi = Math.min(hi, 0x5a);
+    if (upperLo <= upperHi) out.push([upperLo + 32, upperHi + 32]);
+    const lowerLo = Math.max(lo, 0x61);
+    const lowerHi = Math.min(hi, 0x7a);
+    if (lowerLo <= lowerHi) out.push([lowerLo - 32, lowerHi - 32]);
+  }
+  return out;
+}
+
+// The negated escapes are the *complement* of their class, not "anything". Approximating `\S`
+// as everything made `\S+` and `\s+` look like one run, so `/\S+\s+\S+\s+\S+/` — the shape of
+// every "three words in a row" rule — was downgraded to a literal search that can never match.
+const NON_DIGIT_RANGES = complementRanges(DIGIT_RANGES);
+const NON_WORD_RANGES = complementRanges(WORD_RANGES);
+const NON_SPACE_RANGES = complementRanges(SPACE_RANGES);
+
 /** Character ranges for one escape sequence (`\d`, `\w`, `\s`, `\.`), or null if unknown. */
 function escapeRanges(code) {
   if (code === 'd') return DIGIT_RANGES;
-  if (code === 'D') return ANY_RANGES;
+  if (code === 'D') return NON_DIGIT_RANGES;
   if (code === 'w') return WORD_RANGES;
-  if (code === 'W') return ANY_RANGES;
+  if (code === 'W') return NON_WORD_RANGES;
   if (code === 's') return SPACE_RANGES;
-  if (code === 'S') return ANY_RANGES;
+  if (code === 'S') return NON_SPACE_RANGES;
   if (code === 'b' || code === 'B') return [];
+  // `\p{…}` / `\P{…}`: which characters a Unicode property covers cannot be approximated here.
+  // "Unknown" is read as "overlaps everything", which is the safe answer.
+  if (code === 'p' || code === 'P') return null;
   return [[code.charCodeAt(0), code.charCodeAt(0)]];
 }
 
@@ -515,8 +600,10 @@ function classRanges(body) {
     ranges.push([lo, lo]);
     i += 1;
   }
-  // A negated class overlaps almost anything; treating it as "everything" is the safe answer.
-  return negated ? ANY_RANGES : ranges;
+  // A negated class is the complement of its members. "Everything" was the safe-but-wrong
+  // answer: it made `[^,]+,[^,]+` look like two overlapping runs separated by a character they
+  // can both match. The complement is folded first, so `[^x]` excludes `X` under `i` too.
+  return negated ? complementRanges(withCaseFold(ranges)) : ranges;
 }
 
 /**
@@ -660,8 +747,10 @@ function matchingGroupStart(body, closeIndex) {
 /** Do two range lists share at least one character? Unknown input counts as "yes". */
 function rangesOverlap(a, b) {
   if (!a || !b) return true;
-  for (const [alo, ahi] of a) {
-    for (const [blo, bhi] of b) {
+  const left = withCaseFold(a);
+  const right = withCaseFold(b);
+  for (const [alo, ahi] of left) {
+    for (const [blo, bhi] of right) {
       if (alo <= bhi && blo <= ahi) return true;
     }
   }
@@ -1002,6 +1091,314 @@ function gapOverlapsRuns(gap, a, b) {
   return sawRequired;
 }
 
+// --- chain analysis ---------------------------------------------------------
+//
+// The chain test flattens a pattern into the atoms one execution path visits and asks how many
+// of them are variable-length *and* can be handed the same characters. Two such atoms are
+// quadratic in the title length, which the existing pair test already refuses for unbounded
+// repeats; three are cubic, and that is what this adds — plus the shapes the pair test cannot
+// see at all: `?` chains (`a?a?a?…`, 2^n), bounded repeats inside a group that is itself
+// repeated (`(?:.+,){3}`), and literal gaps the runs can consume (`.*x.*x.*x`).
+//
+// A gap between two variable atoms does not separate them when every atom in it is either
+// nullable or can match what both runs match: `a.*b.*c` stays a regex because `b` and `c` are
+// consumed by the `.*`s, but there are only two of those. `\s*#?\s*\d+` stays a regex because a
+// digit is not whitespace. `(\d+\.){3}\d+` stays a regex because a dot is not a digit.
+const ZERO_WIDTH_ATOM = Object.freeze({
+  ranges: [],
+  variable: false,
+  nullable: true,
+  zeroWidth: true,
+  barrier: false,
+});
+// Lookarounds are assertions: their atoms are evaluated, and can backtrack *among themselves*,
+// but they never combine with the atoms around them. A barrier keeps a chain from crossing one.
+const BARRIER_ATOM = Object.freeze({ ...ZERO_WIDTH_ATOM, barrier: true });
+const UNKNOWN_ATOM = Object.freeze({
+  ranges: null,
+  variable: true,
+  nullable: true,
+  zeroWidth: false,
+  barrier: false,
+});
+
+/**
+ * The quantifier starting at `i`, or null when there is none.
+ * @returns {{end: number, min: number, max: number, variable: boolean, nullable: boolean}|null}
+ */
+function readQuantifier(body, i) {
+  const ch = body[i];
+  let min;
+  let max;
+  let end;
+  if (ch === '*') {
+    min = 0;
+    max = Infinity;
+    end = i + 1;
+  } else if (ch === '+') {
+    min = 1;
+    max = Infinity;
+    end = i + 1;
+  } else if (ch === '?') {
+    min = 0;
+    max = 1;
+    end = i + 1;
+  } else if (ch === '{') {
+    const brace = /^\{(\d+)(,(\d*))?\}/.exec(body.slice(i));
+    if (!brace) return null;
+    min = Number(brace[1]);
+    max = brace[2] === undefined ? min : (brace[3] === '' ? Infinity : Number(brace[3]));
+    end = i + brace[0].length;
+  } else {
+    return null;
+  }
+  // A lazy marker changes which match is preferred, never how many there are.
+  if (body[end] === '?') end += 1;
+  return { end, min, max, variable: max > min, nullable: min === 0 };
+}
+
+/** Index of the `)` that closes the group opened at `openIndex`, or -1. */
+function matchingGroupEnd(body, openIndex) {
+  let depth = 0;
+  for (let i = openIndex; i < body.length; i += 1) {
+    const ch = body[i];
+    if (ch === '\\') {
+      i += 1;
+      continue;
+    }
+    if (ch === '[') {
+      let j = i + 1;
+      if (body[j] === '^') j += 1;
+      if (body[j] === ']') j += 1;
+      while (j < body.length && body[j] !== ']') j += body[j] === '\\' ? 2 : 1;
+      i = j;
+      continue;
+    }
+    if (ch === '(') depth += 1;
+    else if (ch === ')') {
+      depth -= 1;
+      if (depth === 0) return i;
+    }
+  }
+  return -1;
+}
+
+/**
+ * Flatten `body` into the atoms an execution path visits, in order.
+ *
+ * Groups are expanded by their repetition count (capped at `CHAIN_REPEAT_CAP`) so that a chain
+ * running across the boundary between two repetitions is visible; an alternation contributes
+ * its branches one after another, which can only make the answer more conservative. Anything
+ * this walk cannot read becomes `UNKNOWN_ATOM` — variable, and overlapping everything.
+ *
+ * @param {string} body
+ * @param {Array<object>} out
+ * @param {{count: number}} budget shared atom budget, so nesting cannot blow the cost up
+ */
+function flattenAtoms(body, out, budget) {
+  let i = 0;
+  const push = (ranges, quant, forcedVariable = false) => {
+    budget.count += 1;
+    out.push({
+      ranges,
+      variable: forcedVariable || Boolean(quant && quant.variable),
+      nullable: forcedVariable || Boolean(quant && quant.nullable),
+      zeroWidth: false,
+      barrier: false,
+    });
+  };
+  while (i < body.length) {
+    if (budget.count >= CHAIN_ATOM_BUDGET) {
+      out.push(UNKNOWN_ATOM);
+      return;
+    }
+    const ch = body[i];
+    if (ch === '\\') {
+      const code = body[i + 1] || '';
+      i += 2;
+      if (code === 'b' || code === 'B') {
+        out.push(ZERO_WIDTH_ATOM);
+        continue;
+      }
+      let ranges = null;
+      let forcedVariable = false;
+      if (code >= '1' && code <= '9') {
+        // A backreference matches whatever its group matched: any length, any characters.
+        forcedVariable = true;
+      } else if (code === 'k') {
+        const named = /^<[^>]*>/.exec(body.slice(i));
+        if (named) i += named[0].length;
+        forcedVariable = true;
+      } else if (code === 'p' || code === 'P') {
+        const property = /^\{[^}]*\}/.exec(body.slice(i));
+        if (property) i += property[0].length;
+      } else if (code === 'x') {
+        const hex = /^[0-9a-fA-F]{2}/.exec(body.slice(i));
+        if (hex) {
+          ranges = [[parseInt(hex[0], 16), parseInt(hex[0], 16)]];
+          i += 2;
+        }
+      } else if (code === 'u') {
+        const braced = /^\{([0-9a-fA-F]{1,6})\}/.exec(body.slice(i));
+        const plain = /^[0-9a-fA-F]{4}/.exec(body.slice(i));
+        if (braced) {
+          const cp = parseInt(braced[1], 16);
+          ranges = cp <= 0x10ffff ? [[cp, cp]] : null;
+          i += braced[0].length;
+        } else if (plain) {
+          ranges = [[parseInt(plain[0], 16), parseInt(plain[0], 16)]];
+          i += 4;
+        }
+      } else if (code === 'c') {
+        // Control escape (`\cA`): one more letter follows; the character is not worth resolving.
+        i += 1;
+      } else {
+        ranges = escapeRanges(code);
+      }
+      const quant = readQuantifier(body, i);
+      if (quant) i = quant.end;
+      push(ranges, quant, forcedVariable);
+      continue;
+    }
+    if (ch === '[') {
+      let j = i + 1;
+      if (body[j] === '^') j += 1;
+      if (body[j] === ']') j += 1;
+      while (j < body.length && body[j] !== ']') j += body[j] === '\\' ? 2 : 1;
+      if (j >= body.length) {
+        out.push(UNKNOWN_ATOM);
+        return;
+      }
+      const ranges = classRanges(body.slice(i + 1, j));
+      i = j + 1;
+      const quant = readQuantifier(body, i);
+      if (quant) i = quant.end;
+      push(ranges, quant);
+      continue;
+    }
+    if (ch === '(') {
+      const close = matchingGroupEnd(body, i);
+      if (close === -1) {
+        // Unbalanced: the pattern does not compile, and the caller's own syntax check says so.
+        out.push(UNKNOWN_ATOM);
+        return;
+      }
+      const inner = body.slice(i + 1, close);
+      i = close + 1;
+      const quant = readQuantifier(body, i);
+      if (quant) i = quant.end;
+      const modifier = /^\?(?::|<[=!]|<[A-Za-z_$][\w$]*>|[=!])/.exec(inner);
+      const isLookaround = Boolean(modifier) && /^\?(?:=!?|<[=!])/.test(modifier[0]);
+      const innerBody = modifier ? inner.slice(modifier[0].length) : inner;
+      const branches = splitTopLevelAlternation(innerBody) || [innerBody];
+      const max = quant ? quant.max : 1;
+      const reps = max === 0 ? 0 : Math.min(Math.max(max, 1), CHAIN_REPEAT_CAP);
+      if (isLookaround) out.push(BARRIER_ATOM);
+      for (let r = 0; r < reps; r += 1) {
+        for (const branch of branches) flattenAtoms(branch, out, budget);
+      }
+      if (isLookaround) out.push(BARRIER_ATOM);
+      continue;
+    }
+    if (ch === '^' || ch === '$') {
+      out.push(ZERO_WIDTH_ATOM);
+      i += 1;
+      continue;
+    }
+    if (ch === ')' || ch === '|' || ch === '*' || ch === '+' || ch === '?' || ch === '{') {
+      // Stray punctuation: a quantifier with nothing to repeat, or structure this walk already
+      // consumed. It constrains nothing, so it neither joins nor separates a chain.
+      i += 1;
+      continue;
+    }
+    const ranges = ch === '.' ? ANY_RANGES : [[ch.charCodeAt(0), ch.charCodeAt(0)]];
+    const quant = readQuantifier(body, i + 1);
+    i = quant ? quant.end : i + 1;
+    push(ranges, quant);
+  }
+}
+
+/** Can the atoms between `i` and `j` be satisfied by the characters both of them consume? */
+function atomsLinked(atoms, i, j) {
+  const a = atoms[i].ranges;
+  const b = atoms[j].ranges;
+  if (!rangesOverlap(a, b)) return false;
+  for (let k = i + 1; k < j; k += 1) {
+    const gap = atoms[k];
+    if (gap.zeroWidth || gap.nullable) continue;
+    if (!rangesOverlap(gap.ranges, a) || !rangesOverlap(gap.ranges, b)) return false;
+  }
+  return true;
+}
+
+/** Is there a chain of `minLength` linked variable atoms in `atoms`? */
+function hasChainOf(atoms, minLength) {
+  const segments = [[]];
+  for (const atom of atoms) {
+    if (atom.barrier) segments.push([]);
+    else segments[segments.length - 1].push(atom);
+  }
+  for (const segment of segments) {
+    const variable = [];
+    for (let i = 0; i < segment.length; i += 1) {
+      if (segment[i].variable) variable.push(i);
+    }
+    const longest = new Map();
+    for (const i of variable) {
+      let best = 1;
+      for (const j of variable) {
+        if (j >= i) break;
+        if (!atomsLinked(segment, j, i)) continue;
+        best = Math.max(best, (longest.get(j) || 1) + 1);
+      }
+      if (best >= minLength) return true;
+      longest.set(i, best);
+    }
+  }
+  return false;
+}
+
+/**
+ * Shape 5: three or more variable-length atoms that can all be handed the same characters.
+ *
+ * Measured on 512-character titles (the parser's cap): `/(?:.+,){3}z/i` 2.3 s, `/.*x.*x.*xz/`
+ * 14.5 s, `/(?:.+x){8}z/` never returned, and thirty `a?` in a row never returned — every one of
+ * them compiling as a real regex, because each structural test above looks at a different
+ * shape and none of them asks how many repeats can share one run. `a.*b.*c` (two), `(\d+\.){3}\d+`
+ * and `\s*#?\s*\d+` are unaffected: their gaps require characters the runs cannot consume.
+ */
+function hasCubicChain(body) {
+  const branches = splitTopLevelAlternation(body) || [body];
+  for (const branch of branches) {
+    const atoms = [];
+    flattenAtoms(branch, atoms, { count: 0 });
+    if (hasChainOf(atoms, UNSAFE_CHAIN)) return true;
+  }
+  return false;
+}
+
+/**
+ * Can a variable atom *inside* `inner` hand characters to the atom the body ends with?
+ *
+ * `endsWithVariableAtom` only sees a quantifier on the last atom, so `(?:.+,)` — which ends in
+ * a required comma that its own `.+` can consume — looked pinned and skipped the split test
+ * entirely: `/(?:.+,){3}z/i` cost 2.3 s on 512 commas. A required atom between the two that
+ * cannot match the tail's character pins it again (`a+ba`, `(\d+\.){3}`).
+ */
+function handsOverToTail(inner) {
+  const tail = lastAtomRanges(inner);
+  if (!tail || tail.length === 0) return false;
+  const atoms = [];
+  flattenAtoms(inner, atoms, { count: 0 });
+  let handed = false;
+  for (const atom of atoms) {
+    if (atom.zeroWidth) continue;
+    if (atom.variable && rangesOverlap(atom.ranges, tail)) handed = true;
+    else if (handed && !atom.nullable && !rangesOverlap(atom.ranges, tail)) handed = false;
+  }
+  return handed;
+}
+
 /**
  * Can this quantifier consume an *unbounded* number of characters?
  *
@@ -1219,8 +1616,17 @@ export const BUILTIN_FILTER_RULES = Object.freeze([
     defaultEnabled: true,
     // English matches the disclosure *marker* ("Sponsored: …", "[Sponsored]", "paid post"),
     // so a headline like "How sponsored content changed media" survives.
+    //
+    // The bracket family used to be spelled `\[ads?|adv|advert(?:isement)?|paid|promoted|promo|sponsored\]`
+    // — a group that was never opened, so five bare words (`adv`, `advertisement`, `paid`,
+    // `promoted`, `promo`) sat at the top level of a *hide* rule that is on by default. A fresh
+    // install silently hid "Advanced TypeScript patterns", "Unpaid internships and the law",
+    // "Promote your open-source project" and every other headline containing one of them.
+    // `advert\w*` keeps the family ("advert", "advertisement", "advertising") inside the
+    // brackets without pushing the whole pattern past the 200-character rule cap — a built-in
+    // longer than that is silently truncated the moment a user saves it unchanged.
     pattern: '/【广告】|\\[广告\\]|（广告）|\\(广告\\)|赞助内容|软文推广|商业推广'
-      + '|\\[ads?|adv|advert(?:isement)?|paid|promoted|promo|sponsored\\]'
+      + '|\\[(?:ads?|adv|advert\\w*|paid|promoted|promo|sponsored)\\]'
       + '|\\bsponsored\\s*(?:post|content)?\\s*[:：|｜–—-]'
       + '|\\bpaid (?:post|partnership)\\b|\\badvertorial\\b/i',
   },
@@ -1699,12 +2105,16 @@ function compilePattern(pattern) {
       // `/r/programming` used to be read as "pattern r, flags rogramming" — the unknown flags
       // were dropped and the rule became `/r/i`, hiding every title with an "r" in it. Such a
       // pattern is a plain keyword, not a broken regex, so it falls through to the bottom.
-      if (body && VALID_REGEX_FLAGS.test(rawFlags)) {
+      if (VALID_REGEX_FLAGS.test(rawFlags)) {
         // `v` and `y` cannot be honoured, and dropping them does not preserve the rule: dropping
         // `v` reinterprets character classes (`/[a&&b]/v` starts matching "a" and "&"), dropping
         // `y` turns "anchored at lastIndex" into "anywhere in the title". Refusing the rule is
         // honest; applying a different rule than the one the user wrote is not.
         if (/[vy]/.test(rawFlags)) return { type: 'invalid', problem: 'flags' };
+        // `//` and `//i` are regex literals with nothing in them. They used to fall through to
+        // the keyword branch below as the two-character needle `//i`, so the rule was dead and
+        // no problem was reported — the one shape a user is most likely to mistype.
+        if (!body) return { type: 'substring', needle: literalNeedle, problem: 'syntax' };
         if (hasUnsafeQuantifiers(body)) {
           return { type: 'substring', needle: literalNeedle, problem: 'unsafe' };
         }

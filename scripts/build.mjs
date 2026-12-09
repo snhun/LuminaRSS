@@ -442,9 +442,13 @@ export function parseVersionArg(argv) {
   let version = '';
   let sawVersionFlag = false;
   for (let i = 0; i < argv.length; i++) {
-    // `--version ''` is a value the user did pass, so it goes through validation (and fails);
-    // a bare trailing `--version` has no value at all and keeps the default.
-    if (argv[i] === '--version' && i + 1 < argv.length) {
+    // `--version ''` is a value the user did pass, so it goes through validation (and fails).
+    // A bare trailing `--version` has no value at all: it used to fall through to the unknown-flag
+    // branch below and report `Unknown option "--version"`, which points at the wrong problem.
+    if (argv[i] === '--version') {
+      if (i + 1 >= argv.length) {
+        throw new Error('--version needs a value, e.g. --version 1.2.3 (or --version=1.2.3)');
+      }
       version = argv[i + 1].trim().replace(/^v/i, '');
       sawVersionFlag = true;
       i += 1;
@@ -539,6 +543,31 @@ export function buildAll(version = packageVersion(), outDir = DIST_DIR) {
   if (coversProtected || isFilesystemRoot || insideSource) {
     throw new Error(
       `refusing to build into "${outRoot}": it is, or contains, part of the repository. Pass a dedicated output directory.`
+    );
+  }
+  // Two more shapes the predicates above cannot see, both reachable from a mistyped path:
+  //
+  //  - A *file*. Every comparison above is against a directory, and `fs.rmSync` deletes a regular
+  //    file as happily as a tree: `buildAll(v, '<repo>/README.md')` destroyed the file, then
+  //    built over it and exited 0 — and with `package.json` the next build could not even read
+  //    its version. A symlink is refused for the same reason: `rmSync` would unlink it, and a
+  //    directory behind it is not ours to wipe.
+  //  - Anything else sitting directly in the repository root (`node_modules/`,
+  //    `web-ext-artifacts/`, a scratch directory). Only `dist/` is a build output.
+  let targetStat = null;
+  try {
+    targetStat = fs.lstatSync(outRoot);
+  } catch (_) {
+    // Does not exist yet: that is the normal case.
+  }
+  if (targetStat && !targetStat.isDirectory()) {
+    throw new Error(
+      `refusing to build into "${outRoot}": it is a file, not a directory. Pass a dedicated output directory.`
+    );
+  }
+  if (path.dirname(outRoot) === ROOT && outRoot !== DIST_DIR) {
+    throw new Error(
+      `refusing to build into "${outRoot}": inside the repository root only "${DIST_DIR}" may be wiped.`
     );
   }
   // Rebuild from scratch: a stale target dir would keep modules deleted from src/ and hide

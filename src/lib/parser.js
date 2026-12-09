@@ -359,6 +359,91 @@ function escapeTagName(tagName) {
 }
 
 /**
+ * Namespace URIs whose *conventional* prefixes both readers hard-code.
+ *
+ * An XML prefix is an arbitrary local label; only the URI identifies the namespace. Both readers
+ * matched the six conventional spellings literally (`content:encoded`, `dc:creator`, `dc:date`,
+ * `itunes:summary`, `itunes:author`, `media:description`), so a valid RSS 2.0 document that
+ * declared `xmlns:c="http://purl.org/rss/1.0/modules/content/"` and wrote `<c:encoded>` parsed as
+ * if the item had no body at all — a blank article while the usable summary sat right there. The
+ * same applies to `dc:date`: under any other prefix the item came out undated, and an undated
+ * item is stored as "now", so it jumped to the top of the list as the newest article on *every*
+ * parse. That is a data-corruption class, not a display nit.
+ */
+const NAMESPACE_URIS = {
+  content: 'http://purl.org/rss/1.0/modules/content/',
+  dc: 'http://purl.org/dc/elements/1.1/',
+  itunes: 'http://www.itunes.com/dtds/podcast-1.0.dtd',
+  media: 'http://search.yahoo.com/mrss/',
+};
+
+// `xmlns:PREFIX="URI"` — one linear scan per document.
+//
+// The prefix run is bounded and the value must be quoted, for the same reason `ATTR_RE` is
+// bounded: an unbounded name run in front of a mandatory `=` backtracks over the whole run at
+// every start position. Quotes make the value a unit, so a `>` inside it cannot truncate the
+// declaration. Unquoted spellings are not XML and are ignored.
+const XMLNS_RE = /xmlns:([a-zA-Z_][\w.-]{0,64})[ \t\n\r\f]{0,8}=[ \t\n\r\f]{0,8}(?:"([^"]*)"|'([^']*)')/g;
+
+/**
+ * Prefix -> namespace URI, from the document's own declarations.
+ *
+ * Scanned on the **CDATA-masked** text: a declaration quoted inside a CDATA body is text, not
+ * markup, and must not be able to re-point a namespace. First declaration wins, which for a
+ * normal feed is the root element's — the one that applies to the whole document.
+ *
+ * @param {string} masked document with CDATA replaced by placeholders
+ * @returns {Map<string, string>}
+ */
+function collectNamespacePrefixes(masked) {
+  const prefixes = new Map();
+  if (!masked || !masked.includes('xmlns:')) return prefixes;
+  XMLNS_RE.lastIndex = 0;
+  let match;
+  while ((match = XMLNS_RE.exec(masked)) !== null) {
+    const uri = (match[2] ?? match[3] ?? '').trim();
+    if (uri && !prefixes.has(match[1])) prefixes.set(match[1], uri);
+  }
+  return prefixes;
+}
+
+/**
+ * Expand conventional tag names with the same-namespace spellings *this* document declares.
+ *
+ * The conventional name stays the **first** candidate, so a feed that declares no namespaces —
+ * or the usual ones — parses byte-identically to before; an alias is only ever appended, and
+ * only for a prefix bound to the very URI the conventional prefix conventionally means. A prefix
+ * bound to something else never becomes an alias (`xmlns:dc="https://example.test/other"` cannot
+ * shadow Dublin Core).
+ *
+ * Aliases are inserted immediately after their conventional spelling so precedence inside a
+ * single namespace family is preserved: `['published', 'updated', 'dc:date']` becomes
+ * `['published', 'updated', 'dc:date', 'dcterms:date']`, and `updated` still beats a
+ * `dcterms:date` the way it beat `dc:date`.
+ *
+ * @param {string[]} tagNames conventional names, in precedence order
+ * @param {Map<string, string>} prefixes the document's declarations
+ * @returns {string[]} the same list, with aliases appended in place
+ */
+function withNamespaceAliases(tagNames, prefixes) {
+  if (prefixes.size === 0) return tagNames;
+  const expanded = [];
+  for (const tagName of tagNames) {
+    expanded.push(tagName);
+    const colon = tagName.indexOf(':');
+    if (colon <= 0) continue;
+    const conventional = tagName.slice(0, colon);
+    const uri = NAMESPACE_URIS[conventional];
+    if (!uri) continue;
+    const localName = tagName.slice(colon + 1);
+    for (const [prefix, boundUri] of prefixes) {
+      if (boundUri === uri && prefix !== conventional) expanded.push(`${prefix}:${localName}`);
+    }
+  }
+  return expanded;
+}
+
+/**
  * Remove `<name …>…</name>` blocks from a fragment, linearly.
  *
  * Both call sites used `<name(?=[\s/>])[\s\S]*?</name\s*>` with the `g` flag. A lazy body
@@ -403,10 +488,30 @@ function stripElementBlocks(text, names) {
     }
     const name = text.slice(nameStart, k).toLowerCase();
     // Find this tag's `>`, honouring quotes.
+    //
+    // The walk also stops at `<`, and that is load-bearing, not cosmetic. A tag body never
+    // contains `<` outside a quoted value, so a `<` here means the opener never closes — but
+    // this loop used to run past it to the next `>` anywhere in the document. A header made of
+    // `'<image '.repeat(n) + '>'` was therefore rescanned to EOF from *every* opener, and the
+    // `missFrom` memo below cannot help: it is only consulted *after* this walk. Measured on
+    // this module before the fix: n=2 000 33 ms, 4 000 107 ms, 8 000 417 ms, 16 000 1 301 ms —
+    // 4× per doubling, i.e. tens of minutes of a blocked service worker at the 5 MB feed
+    // ceiling. The same shape with `'<source '` inside one Atom `<entry>` is identical
+    // (16 000 → 1.6 s), because this one function serves both strips.
+    //
+    // Treating it as unterminated (`end = text.length`) is exactly the outcome the `end >=
+    // text.length` break below already had for "there is no `>` anywhere", so a well-formed
+    // fragment — where every opener closes before the next `<` — behaves byte-identically:
+    // `'<image/>'` is still removed on its own, a `>` inside a quoted attribute value still
+    // does not end the tag, and an unclosed opener is still left alone.
     let end = k;
     while (end < text.length) {
       const code = text.charCodeAt(end);
       if (code === 0x3e) break;
+      if (code === 0x3c) {
+        end = text.length;
+        break;
+      }
       if (code === 0x22 || code === 0x27) {
         const closeQuote = text.indexOf(text[end], end + 1);
         if (closeQuote === -1) {
@@ -464,10 +569,18 @@ function stripElementBlocks(text, names) {
  * for minutes before MV3 killed it mid-refresh. `indexOf` from an advancing cursor is linear in
  * every case and cannot be made to rescan.
  *
+ * The opener's attributes travel with the block body. RFC 4287 §2 allows `xml:base` on *any*
+ * element, and an entry that declares its own base is a real pattern (an aggregator re-hosting
+ * posts on a CDN prefix); reading only the root `<feed>`'s base resolved such an entry's
+ * `posts/1.html` against the wrong host, so "open original" 404'd. Handing the attributes to the
+ * callback is the minimal change: the block boundaries are untouched, so this cannot shift what
+ * counts as an item.
+ *
  * @param {string} xml document (already CDATA-masked)
  * @param {string} name element name, `item` or `entry`
  * @param {number} limit stop after this many blocks
- * @param {(block: string) => void} onBlock receives each block body in document order
+ * @param {(block: string, attrs: object) => void} onBlock receives each block body and the
+ *   parsed attributes of its opening tag
  */
 function forEachBlock(xml, name, limit, onBlock) {
   // Searched with `gi` patterns on the *original* string, not `xml.toLowerCase()`.
@@ -490,13 +603,17 @@ function forEachBlock(xml, name, limit, onBlock) {
     const start = open.index;
     const bodyStart = xml.indexOf('>', start);
     if (bodyStart < 0) return;
+    // `open[0]` is `<entry` / `<item` (the pattern stops at the first delimiter), so the slice
+    // between it and `>` is exactly the attribute run — the tag name itself is never parsed as
+    // an attribute because it carries no `=`.
+    const attrs = parseAttributes(xml.slice(start + open[0].length, bodyStart));
     // A self-closing `<item/>` is an empty block, not the opening of the next one.
     //
     // Without this the scanner looked for `</item>` and found the *next* item's closing tag, so
     // `<item/><item>…</item>` produced one item whose body was the second one's — the real first
     // item vanished and the second was silently duplicated as its own content.
     if (xml.charCodeAt(bodyStart - 1) === 0x2f) {
-      onBlock('');
+      onBlock('', attrs);
       count += 1;
       cursor = bodyStart + 1;
       continue;
@@ -505,7 +622,7 @@ function forEachBlock(xml, name, limit, onBlock) {
     const close = closeRe.exec(xml);
     // No closing tag left: the rest of the document is not a usable block.
     if (!close) return;
-    onBlock(xml.slice(bodyStart + 1, close.index));
+    onBlock(xml.slice(bodyStart + 1, close.index), attrs);
     count += 1;
     cursor = close.index + close[0].length;
   }
@@ -963,7 +1080,14 @@ function plainTitle(tag, restore) {
     // generators emit (`Alice &amp;amp; Bob` reached the sidebar and the OPML export as
     // `Alice &amp; Bob`), and it cannot introduce markup: what it decodes to is stripped by the
     // very next pass, and the result is rendered with `textContent`.
-    return decodeXmlEntities(text).replace(/<[^>]*>/g, ' ').replace(/\s+/g, ' ').trim();
+    //
+    // `[^<>]*`, not `[^>]*`: a tag body cannot contain `<`, and letting the class cross one made
+    // this scan quadratic. At every `<` the body ran to the end of the text looking for a `>`
+    // that is not there, then backtracked, then retried at the next `<`. Measured on this module
+    // with `'<'.repeat(n)`: 5 000 → 7.4 ms, 10 000 → 30 ms, 20 000 → 107 ms, 40 000 → 440 ms —
+    // 4× per doubling. The 512-character clamp happens *after* this call, so it bounded nothing;
+    // a feed could park a multi-second scan in `plainTitle` on every refresh.
+    return decodeXmlEntities(text).replace(/<[^<>]*>/g, ' ').replace(/\s+/g, ' ').trim();
   }
   return text.trim();
 }
@@ -1051,9 +1175,20 @@ function parseAtom(xml, feedUrl, maxItems, idBase) {
   // all — and author-scoped filter rules and author search could never match those articles.
   const feedAuthor = authorNameFrom(restore, extractTags(headerXml, 'author')[0]?.inner || '');
 
+  // Prefixes are labels; only the URI identifies the namespace (see `withNamespaceAliases`).
+  // Atom's own elements are unprefixed by the time we get here (`stripNamespacePrefix`), but
+  // `dc:creator` / `dc:date` arrive under whatever prefix the document declared — a feed that
+  // spells them `<dcterms:creator>` was credited to nobody and dated "now", so it sorted as the
+  // newest article on every parse.
+  const prefixes = collectNamespacePrefixes(masked);
+  const creatorTags = withNamespaceAliases(['dc:creator'], prefixes);
+  const dateTags = withNamespaceAliases(['published', 'updated', 'dc:date'], prefixes);
+  const contentTags = withNamespaceAliases(['content', 'summary', 'media:description'], prefixes);
+  const summaryTags = withNamespaceAliases(['summary', 'media:description'], prefixes);
+
   const items = [];
   const fallbackKey = makeFallbackKeyer();
-  forEachBlock(masked, 'entry', maxItems, (block) => {
+  forEachBlock(masked, 'entry', maxItems, (block, openerAttrs) => {
     // Same rule as the header: read tags from the masked block, restore only the values.
     //
     // `<source>` describes the *original* feed of a republished entry and carries its own
@@ -1066,10 +1201,16 @@ function parseAtom(xml, feedUrl, maxItems, idBase) {
     const links = extractTags(entry, 'link');
     const chosenLink = pickAlternateLink(links);
     const rawLink = restore(chosenLink?.attrs?.href || chosenLink?.text || '');
-    const link = resolveUrl(rawLink, feedBase || siteUrl || feedUrl);
+    // RFC 4287 §2 allows `xml:base` on *any* element, and it is resolved against the enclosing
+    // base, so an entry that declares one rebases only its own IRIs. Reading just the root's base
+    // resolved a CDN-prefixed entry against the site and every "open original" click 404'd. The
+    // entry's own declaration wins; without one the root's base still applies (review-ten pins
+    // that), and item ids are untouched because they key on the link *as declared*.
+    const entryBase = resolveUrl(restore(openerAttrs?.['xml:base'] || ''), feedBase) || feedBase;
+    const link = resolveUrl(rawLink, entryBase || siteUrl || feedUrl);
 
-    const contentTag = firstTagWithAttrs(block, ['content', 'summary', 'media:description']);
-    const summaryTag = firstTag(block, ['summary', 'media:description']);
+    const contentTag = firstTagWithAttrs(block, contentTags);
+    const summaryTag = firstTag(block, summaryTags);
     // `<content src="…"/>` keeps the body out of line (RFC 4287 §4.1.3.2). It has no text, so
     // the body came out empty and the card showed a bare title with an empty reading pane. The
     // address is the honest substitute, and it goes through the attribute escaper.
@@ -1087,15 +1228,24 @@ function parseAtom(xml, feedUrl, maxItems, idBase) {
     // article was credited to the source blog and dated by the *source feed's* last update, which
     // put it above genuinely newer items. `content`/`summary` deliberately stay on `block`: the
     // strip regex would also delete a media `<source src="…">` inside an HTML5 `<video>`.
-    const author = clampText(
-      // `<author>` only ever goes through `authorNameFrom` (its text is child markup); the flat
-      // `dc:creator`/`author` lookup is the last resort for feeds that put a bare string there.
-      authorNameFrom(restore, extractTags(entry, 'author')[0]?.inner || '')
-        || authorNameFrom(restore, firstTagText(entry, ['dc:creator']))
-        || feedAuthor,
-      MAX_AUTHOR_CHARS
-    );
-    const dateInfo = parseDateInfo(restore(firstTagText(entry, ['published', 'updated', 'dc:date'])));
+    // RFC 4287 §4.1.2: the feed-level author is inherited **only** by an entry that carries no
+    // `<author>` element of its own.
+    //
+    // The old chain was `entry author || dc:creator || feedAuthor`, and `authorNameFrom` returns
+    // '' for an `<author>` that holds only a `<uri>` (round ten: "no name and no email means no
+    // byline"). So an entry that deliberately declared an author *without* a name was credited to
+    // the feed owner instead — the one reading the spec rules out. Presence of the element is the
+    // signal, not the emptiness of the extracted name.
+    const authorTags = extractTags(entry, 'author');
+    let authorNames = '';
+    if (authorTags.length > 0) {
+      // `<author>` only ever goes through `authorNameFrom` (its text is child markup).
+      authorNames = authorNameFrom(restore, authorTags[0].inner);
+    } else {
+      authorNames = authorNameFrom(restore, firstTagText(entry, creatorTags)) || feedAuthor;
+    }
+    const author = clampText(authorNames, MAX_AUTHOR_CHARS);
+    const dateInfo = parseDateInfo(restore(firstTagText(entry, dateTags)));
     const publishedAt = dateInfo.ms;
 
     items.push({
@@ -1139,29 +1289,53 @@ function parseRss(xml, feedUrl, maxItems, idBase) {
   const header = stripElementBlocks(channelBlock, [
     'image', 'textInput', 'textinput', 'cloud', 'skipHours', 'skipDays',
   ]);
-  const feedTitle = clampText(restore(firstTagText(header, ['title'])) || feedUrl, MAX_TITLE_CHARS);
+  // Prefixes are labels; only the URI identifies the namespace (see `withNamespaceAliases`).
+  // Built once for the document, so a feed that binds the content module to `c:` is read the same
+  // way as one that uses `content:` — without making the conventional spelling any slower or any
+  // less preferred.
+  const prefixes = collectNamespacePrefixes(masked);
+  const encodedTags = withNamespaceAliases(['content:encoded'], prefixes);
+  const descriptionTags = withNamespaceAliases(
+    ['description', 'summary', 'itunes:summary', 'media:description'],
+    prefixes
+  );
+  const authorTags = withNamespaceAliases(['dc:creator', 'author', 'itunes:author'], prefixes);
+  const dateTags = withNamespaceAliases(['pubDate', 'dc:date', 'published', 'updated'], prefixes);
+  // Every value is trimmed **after** `restore()`.
+  //
+  // `firstTagText` trims the *masked* text, and while a CDATA section is masked it is a
+  // placeholder (`\u0000<n>\u0000`) — never empty, so the "skip an empty element" rule never
+  // fires for a whitespace-only section. `<title><![CDATA[   ]]></title>` therefore produced the
+  // title "   " (which beat the `|| 'Untitled'` fallback because it is truthy), an author of
+  // spaces, and a `content:encoded` of spaces that suppressed the perfectly good `<description>`
+  // — a blank reading pane while a usable summary sat in `summary`. Atom already trims in
+  // `plainTitle` / `formatAtomContent` / `authorNameFrom`; this is the RSS side catching up.
+  // The fallbacks are evaluated *after* the trim (`… .trim() || feedUrl`), which is the whole
+  // point: a whitespace-only value must lose to the fallback, not win the `||`.
+  const feedTitle = clampText(restore(firstTagText(header, ['title'])).trim() || feedUrl, MAX_TITLE_CHARS);
   // http(s) only: this becomes the base for every relative link in the body (see url.js).
   const siteUrl = httpSiteUrl(resolveUrl(restore(firstTagText(header, ['link'])), feedUrl));
-  const description = restore(firstTagText(header, ['description']));
+  const description = restore(firstTagText(header, ['description'])).trim();
 
   const icon = resolveUrl(restore(firstTagText(imageBlock, ['url'])), siteUrl || feedUrl);
 
   const items = [];
   const fallbackKey = makeFallbackKeyer();
   forEachBlock(masked, 'item', maxItems, (block) => {
-    // Read tags from the masked block, restore only the values that are kept.
-    const title = clampText(restore(firstTagText(block, ['title'])) || 'Untitled', MAX_TITLE_CHARS);
+    // Read tags from the masked block, restore only the values that are kept. Each value is
+    // trimmed after the restore for the reason documented on `feedTitle` above.
+    const title = clampText(restore(firstTagText(block, ['title'])).trim() || 'Untitled', MAX_TITLE_CHARS);
     const guid = restore(firstTagText(block, ['guid']));
     const rawLink = restore(firstTagText(block, ['link'])) || (/^https?:\/\//i.test(guid) ? guid : '');
     const link = resolveUrl(rawLink, siteUrl || feedUrl);
-    const encoded = restore(firstTagText(block, ['content:encoded']));
-    const desc = restore(firstTagText(block, ['description', 'summary', 'itunes:summary', 'media:description']));
+    const encoded = restore(firstTagText(block, encodedTags)).trim();
+    const desc = restore(firstTagText(block, descriptionTags)).trim();
     const content = encoded || desc;
     const author = clampText(
-      restore(firstTagText(block, ['dc:creator', 'author', 'itunes:author'])),
+      restore(firstTagText(block, authorTags)).trim(),
       MAX_AUTHOR_CHARS
     );
-    const dateInfo = parseDateInfo(restore(firstTagText(block, ['pubDate', 'dc:date', 'published', 'updated'])));
+    const dateInfo = parseDateInfo(restore(firstTagText(block, dateTags)));
     const publishedAt = dateInfo.ms;
 
     items.push({
@@ -1297,7 +1471,12 @@ function stripNamespacePrefix(xml, prefix) {
   // silently edited the author's text (and the same happened inside any attribute value). Masking
   // keeps CDATA verbatim while the tags around it are still normalised.
   const { masked, restore } = maskCdata(xml);
-  const open = new RegExp(`<(/?)${prefix}:`, 'gi');
+  // `escapeTagName`, not the raw prefix: an NCName may contain `.` (and `-`), and this string
+  // comes verbatim from the root element's name. `<a.b:feed>` compiled to `/<(\/?)a.b:/`, whose
+  // `.` matches *any* character, so the rewrite also stripped `<axb:title>` and `<axb:link>` — a
+  // foreign namespace's elements became the feed's own title and every entry's link, which
+  // re-pointed the whole subscription (and, through the link, every article id).
+  const open = new RegExp(`<(/?)${escapeTagName(prefix)}:`, 'gi');
   return restore(masked.replace(open, '<$1'));
 }
 

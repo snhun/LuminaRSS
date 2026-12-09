@@ -8,6 +8,14 @@ import { normalizeFeedInputUrl, feedDedupeKey, httpSiteUrl } from './url.js';
 const XML_ILLEGAL_CHARS = /[\u0000-\u0008\u000B\u000C\u000E-\u001F]/g;
 
 /**
+ * Outline `type` values that declare a feed, for OPML 1.0's `url=` attribute.
+ *
+ * Compared case-insensitively and trimmed (`RSS`, ` rss `): `parseAttributes` lower-cases
+ * attribute *names* only, so the value is whatever the exporter wrote.
+ */
+const LEGACY_FEED_TYPES = new Set(['rss', 'feed', 'atom', 'rdf', 'rss1', 'rss2']);
+
+/**
  * Escape a value for an XML attribute.
  *
  * The five entities alone are not enough for an attribute: a raw newline is *legal* XML but a
@@ -97,7 +105,15 @@ export function parseOpml(xmlText, defaultFolder = '') {
     // exporter that writes `type="RSS"` was read as a folder and every feed in the file vanished
     // from the import with no error. Trimming covers `type=" rss "`.
     const outlineType = String(attrs.type || '').trim().toLowerCase();
-    const legacyUrl = outlineType === 'rss' || outlineType === 'feed' ? attrs.url : '';
+    // Every spelling that declares a feed, not just the two RSS ones.
+    //
+    // OPML 1.0/1.1 exporters write `type="atom"` and `type="rdf"` for exactly the two formats
+    // this module parses, and `rss1`/`rss2` appear in FeedDemon-era files. Honouring `url=` only
+    // for `rss`/`feed` dropped those outlines *silently*: the outline has a `url=`, so it was
+    // neither imported as a feed nor kept as a folder, and the user simply saw a shorter list.
+    // A `type="link"` / `"include"` outline (and one with no `type` at all) is still a folder:
+    // its `url` is a web page or another OPML file, not a subscription.
+    const legacyUrl = LEGACY_FEED_TYPES.has(outlineType) ? attrs.url : '';
     const xmlUrl = normalizeFeedInputUrl(attrs.xmlurl || legacyUrl);
     const title = (attrs.title || attrs.text || '').trim();
 

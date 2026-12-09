@@ -48,6 +48,9 @@ import {
   updateUnreadBadge,
   uniqueFeedId,
   getFaviconUrl,
+  clampFeedText,
+  MAX_FEED_TITLE_CHARS,
+  MAX_FEED_FOLDER_CHARS,
   normalizeFeedUrl,
   normalizeFeedInputUrl,
   feedDedupeKey,
@@ -238,6 +241,39 @@ function isSameFeedUrl(feed, url) {
   return feedDedupeKey(feed.url) === needle || feedDedupeKey(feed.idBase) === needle;
 }
 
+/**
+ * Rows of one feed whose id carries that feed's collision suffix, keyed by the parser id the
+ * item had before it was re-keyed.
+ *
+ * Two subscriptions can hash an item to the same 32-bit id. The newcomer is stored as
+ * `<parser id>_<4 hex of the feed id><n>` so both articles survive with their own flags and body
+ * — but the parser hands back the *original* id on every refresh, and a lookup by that id alone
+ * never finds the row. Deriving the origin from the suffix is what lets a refresh recognise its
+ * own re-keyed rows instead of storing a fresh duplicate each time.
+ *
+ * @param {Array<object>} rows stored rows belonging to this feed
+ * @param {string} feedId
+ * @returns {Map<string, object>} parser id -> the stored row (first one wins)
+ */
+function rekeyedRowsByOrigin(rows, feedId) {
+  const hash = fnv1a(feedId).slice(0, 4);
+  const out = new Map();
+  for (const row of rows) {
+    if (!row || typeof row.id !== 'string') continue;
+    const at = row.id.lastIndexOf('_');
+    if (at <= 0) continue;
+    const tail = row.id.slice(at + 1);
+    // `<4 chars of the feed hash><digits>` only: an item id is `art_` plus a base-36 hash and
+    // never carries a suffix of its own, so this cannot be confused with a plain id that happens
+    // to end in digits (its "origin" would be `art`, which the check below rejects).
+    if (!tail.startsWith(hash) || !/^\d*$/.test(tail.slice(4))) continue;
+    const origin = row.id.slice(0, at);
+    if (!/^art_[0-9a-z]+$/.test(origin)) continue;
+    if (!out.has(origin)) out.set(origin, row);
+  }
+  return out;
+}
+
 /** Absolute http(s) URL of the response after redirects, or the requested URL. */
 function canonicalUrlOf(res, fallback) {
   const finalUrl = res && typeof res.finalUrl === 'string' ? res.finalUrl : '';
@@ -322,6 +358,11 @@ const activeFeedAdds = new Map();
 
 function addFeed(payload) {
   const { url } = payload || {};
+  // Type-checked before the dedupe key, not only inside `addFeedOnce`: `normalizeFeedInputUrl`
+  // stringifies its argument, and a payload whose `toString` is not callable (`{toString: 1}`)
+  // threw "Cannot convert object to primitive value" here — a raw engine message the handler's
+  // catch-all forwarded to the user, while the `INVALID_URL` guard a few lines down never ran.
+  if (typeof url !== 'string') return addFeedOnce(payload);
   const key = feedDedupeKey(normalizeFeedInputUrl(url));
   if (!key) return addFeedOnce(payload);
   const running = activeFeedAdds.get(key);
@@ -438,10 +479,10 @@ async function addFeedOnce({ url, title, folder }) {
         // row offered 订阅 again, re-downloaded the feed and then answered "该订阅源已在列表中".
         // The OPML importer has always stored the requested address for the same reason.
         idBase: cleanUrl,
-        title: textOrEmpty(title) || parsed.title || cleanUrl,
+        title: clampFeedText(textOrEmpty(title) || parsed.title || cleanUrl, MAX_FEED_TITLE_CHARS),
         customTitle: Boolean(textOrEmpty(title)),
         siteUrl: parsed.siteUrl || '',
-        folder: textOrEmpty(folder),
+        folder: clampFeedText(textOrEmpty(folder), MAX_FEED_FOLDER_CHARS),
         icon: getFaviconUrl(parsed.siteUrl, canonicalUrl, parsed.icon),
         etag: res.etag || '',
         lastModified: res.lastModified || '',
@@ -478,19 +519,31 @@ async function addFeedOnce({ url, title, folder }) {
       for (const art of freshState.articles) {
         if (!storedById.has(art.id)) storedById.set(art.id, art);
       }
+      // Rows this subscription already holds under a *re-keyed* id (see `rekeyedRowsByOrigin`).
+      const rekeyedByOrigin = rekeyedRowsByOrigin(
+        freshState.articles.filter((art) => art.feedId === feedId),
+        feedId
+      );
       const dedupedItems = [];
       for (const item of parsed.items) {
         if (seenIds.has(item.id)) continue;
-        // A colliding id must not fuse two subscriptions into one row (see `idOwners` above).
-        const owner = idOwners.get(item.id);
-        if (owner && owner !== feedId) {
-          let candidate = `${item.id}_${fnv1a(feedId).slice(0, 4)}`;
-          let suffix = 2;
-          while (idOwners.has(candidate) || seenIds.has(candidate)) {
-            candidate = `${item.id}_${fnv1a(feedId).slice(0, 4)}${suffix}`;
-            suffix += 1;
+        // A pinned row this subscription left behind under a re-keyed id is the same article:
+        // adopt that id rather than minting a second one beside it.
+        const rekeyed = rekeyedByOrigin.get(item.id);
+        if (rekeyed) {
+          item.id = rekeyed.id;
+        } else {
+          // A colliding id must not fuse two subscriptions into one row (see `idOwners` above).
+          const owner = idOwners.get(item.id);
+          if (owner && owner !== feedId) {
+            let candidate = `${item.id}_${fnv1a(feedId).slice(0, 4)}`;
+            let suffix = 2;
+            while (idOwners.has(candidate) || seenIds.has(candidate)) {
+              candidate = `${item.id}_${fnv1a(feedId).slice(0, 4)}${suffix}`;
+              suffix += 1;
+            }
+            item.id = candidate;
           }
-          item.id = candidate;
         }
         idOwners.set(item.id, feedId);
         seenIds.add(item.id);
@@ -840,6 +893,8 @@ function mergeFeedResults(fetchResults, { final = true } = {}) {
       });
 
       const existingById = new Map(existingForFeed.map((a) => [a.id, a]));
+      // Rows this feed already stores under a *re-keyed* id, by the parser id they came from.
+      const rekeyedByOrigin = rekeyedRowsByOrigin(existingForFeed, feed.id);
       const seenIds = new Set();
       const mergedForFeed = [];
       // Items that are new to us this round; they only count once retention keeps them.
@@ -851,11 +906,25 @@ function mergeFeedResults(fetchResults, { final = true } = {}) {
       for (const item of parsed.items) {
         if (seenIds.has(item.id)) continue;
         seenIds.add(item.id);
+        // The row a colliding item was given lives under a feed-suffixed id, so looking the item
+        // up by its parser id alone missed its own row on every refresh: the item looked new,
+        // took the next free suffix and was stored again — one duplicate per refresh, each
+        // counted (and announced) as a new article, with retention evicting the oldest copy and
+        // tombstoning an id nothing can produce again.
+        const rekeyed = existingById.has(item.id) ? null : rekeyedByOrigin.get(item.id);
         // Deleted on purpose earlier: the feed still lists it, and re-adding it would undo
         // the cleanup and report it as a brand-new unread article.
-        if (isGraveArticle(item.id, graves)) continue;
+        // The tombstone is keyed by the id we *stored*, which for a re-keyed row is the suffixed
+        // one, so both spellings have to be consulted or a deleted article comes back.
+        if (isGraveArticle(item.id, graves) || (rekeyed && isGraveArticle(rekeyed.id, graves))) continue;
 
-        const prev = existingById.get(item.id);
+        const prev = rekeyed || existingById.get(item.id);
+        if (rekeyed) {
+          item.id = rekeyed.id;
+          // So the "rows the feed no longer lists" pass below does not re-add the row we just
+          // matched, and so a later colliding item cannot be handed the same id.
+          seenIds.add(rekeyed.id);
+        }
         // A *never stored* item that the age cleanup would delete in this same run is not
         // worth a write, and must not be counted: it produced a "2 new articles" toast while
         // the list stayed empty (fetched, counted, then pruned before the write).
@@ -900,7 +969,7 @@ function mergeFeedResults(fetchResults, { final = true } = {}) {
           if (owner && owner !== feed.id) {
             let candidate = `${item.id}_${fnv1a(feed.id).slice(0, 4)}`;
             let suffix = 2;
-            while (idOwners.has(candidate)) {
+            while (idOwners.has(candidate) || seenIds.has(candidate)) {
               candidate = `${item.id}_${fnv1a(feed.id).slice(0, 4)}${suffix}`;
               suffix += 1;
             }
@@ -1111,7 +1180,7 @@ async function refreshFeedsJob(targetFeedId = null, isBackground = false, option
   // A revoked host permission makes every fetch reject with the same wording a network outage
   // produces, so the whole list would read "网络连接失败" with no hint that the fix is to
   // re-grant access. Report it as its own condition instead.
-  if (!(await hasFeedAccess())) {
+  if (!(await hasFeedAccess(initialState.feeds))) {
     return {
       // `ok: false` so the reply cannot be read as a partial failure. `refreshSummary()` only
       // prints `errors[0]` when *every* feed failed, so with two or more subscriptions this
@@ -1157,10 +1226,17 @@ async function refreshFeedsJob(targetFeedId = null, isBackground = false, option
 
   const articleCountByFeed = new Map();
   // Rows that claim no cached body. See `hasBodyless` in `fetchFeedBatch`.
+  //
+  // Only a row that *should* have one counts. An item that declares no content at all (an RSS
+  // `<item>` with no `<description>`, a JSON Feed entry with neither `content_html` nor
+  // `content_text`) has no excerpt either, and it can never acquire a `bodyKey` — so counting it
+  // left `hasBodyless` true for ever and that feed was re-downloaded and re-parsed in full on
+  // every run, while its stored ETag was never sent. A row with an excerpt and no `bodyKey` is
+  // the real case: a body the per-save budget refused, which the next full parse can supply.
   const bodylessByFeed = new Map();
   for (const a of initialState.articles) {
     articleCountByFeed.set(a.feedId, (articleCountByFeed.get(a.feedId) || 0) + 1);
-    if (!a.bodyKey) bodylessByFeed.set(a.feedId, (bodylessByFeed.get(a.feedId) || 0) + 1);
+    if (!a.bodyKey && a.excerpt) bodylessByFeed.set(a.feedId, (bodylessByFeed.get(a.feedId) || 0) + 1);
   }
 
   const errors = [];
@@ -1429,7 +1505,7 @@ async function importFeedList(entries) {
         url: cleanUrl,
         // Salt for item ids; pinned now so a later redirect cannot re-key the articles.
         idBase: cleanUrl,
-        title: textOrEmpty(entry.title) || cleanUrl,
+        title: clampFeedText(textOrEmpty(entry.title) || cleanUrl, MAX_FEED_TITLE_CHARS),
         // A title the file explicitly marked as *the feed's own* stays unpinned, so a
         // round trip through our own OPML export cannot freeze every subscription's name.
         customTitle: entry.customTitle === false
@@ -1439,7 +1515,7 @@ async function importFeedList(entries) {
         // every relative link in the body resolves against, so it must be http(s).
         // Same gate, and the same "not a string means no value" rule.
         siteUrl: typeof entry.siteUrl === 'string' ? httpSiteUrl(entry.siteUrl) : '',
-        folder: textOrEmpty(entry.folder),
+        folder: clampFeedText(textOrEmpty(entry.folder), MAX_FEED_FOLDER_CHARS),
         icon: getFaviconUrl(entry.siteUrl, cleanUrl, ''),
         etag: '',
         lastModified: '',
@@ -1583,18 +1659,36 @@ function updateFeedMeta({ feedId, title, folder }) {
     if (!feed) return { updated: false };
     // `(title || '').trim()` threw on a non-string (`title: 5` → ".trim is not a function"),
     // and because the throw escaped the handler it also discarded the perfectly valid `folder`
-    // sent alongside it. A non-string is treated as "no title given".
-    const nextTitle = typeof title === 'string' ? title.trim() : '';
+    // sent alongside it.
+    //
+    // An absent (or non-string) `title` means "leave the naming alone"; an explicit `''` clears a
+    // custom title and hands naming back to the feed. The edit form used to send `''` for a title
+    // the user did not touch, which made a folder-only edit silently drop a renamed feed's custom
+    // name and force a refresh to fetch the feed's own.
+    const nextTitle = typeof title === 'string'
+      ? clampFeedText(title.trim(), MAX_FEED_TITLE_CHARS)
+      : null;
     // Clearing the custom title hands naming back to the feed itself.
-    const resetTitle = !nextTitle && Boolean(feed.customTitle);
+    const resetTitle = nextTitle === '' && Boolean(feed.customTitle);
+    // A submit that changes nothing must not write: `saveFeedsOnly` serialises the whole feeds
+    // array, and the edit form always sends `folder`, so every "open, look, save" on a 100-feed
+    // store rewrote all of it for no reason.
+    let changed = false;
     if (nextTitle) {
+      if (feed.title !== nextTitle || !feed.customTitle) changed = true;
       feed.title = nextTitle;
       feed.customTitle = true;
     } else if (resetTitle) {
       feed.customTitle = false;
+      changed = true;
     }
     // Only a message that actually carries a folder may rewrite it.
-    if (typeof folder === 'string') feed.folder = folder.trim();
+    if (typeof folder === 'string') {
+      const nextFolder = clampFeedText(folder.trim(), MAX_FEED_FOLDER_CHARS);
+      if (feed.folder !== nextFolder) changed = true;
+      feed.folder = nextFolder;
+    }
+    if (!changed) return { updated: false, resetTitle: false };
     await saveFeedsOnly(state.feeds);
     return { updated: true, resetTitle };
   }).then((result) => {

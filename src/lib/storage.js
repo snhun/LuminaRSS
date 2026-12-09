@@ -293,6 +293,26 @@ export function trimToRetentionLimit(articles, maxPerFeed) {
 export const DEFAULT_MAX_ARTICLES_PER_FEED = 50;
 export const ARTICLE_RETENTION_LIMITS = Object.freeze({ min: 20, max: 200 });
 /**
+ * Ceilings on the two free-text fields a subscription row keeps.
+ *
+ * The parser clamps a feed's own title at 512 characters for the same reason it clamps an
+ * article title: it is stored once per subscription, rendered in the sidebar and written back
+ * out by the OPML export. A title the *user* or an OPML file supplies never went through the
+ * parser, so a file with a 2 MB `text` attribute put 2 MB into `feeds` — an array that is
+ * rewritten in full on every refresh. `repairFeedRow` clamps on read as well, so a store that
+ * already holds one heals itself.
+ */
+export const MAX_FEED_TITLE_CHARS = 512;
+export const MAX_FEED_FOLDER_CHARS = 256;
+
+/** Trim to `limit` on a code-point boundary, marking the cut. */
+export function clampFeedText(value, limit) {
+  const str = typeof value === 'string' ? value : '';
+  if (str.length <= limit) return str;
+  const cut = str.slice(0, limit - 1);
+  return `${cut.replace(/[\uD800-\uDBFF]$/, '')}…`;
+}
+/**
  * Allowed range for the auto-refresh interval, in minutes. `0` means manual only.
  *
  * The upper bound is not cosmetic: `chrome.alarms` takes any positive number, so a stored
@@ -378,7 +398,15 @@ export function sanitizeColumnWidths(raw) {
 export function sanitizeSettings(raw) {
   const merged = { ...DEFAULT_SETTINGS, ...(raw || {}) };
   const interval = Number(merged.refreshInterval);
-  const maxArt = Number(merged.maxArticlesPerFeed);
+  // Only a number or a numeric string is a retention limit. `Number(null)`, `Number('')`,
+  // `Number(false)` and `Number([])` are all 0 — finite, so they passed the guard below and were
+  // clamped to the *minimum* retention: the most destructive legal value, applied immediately
+  // and with tombstones, while a merely unparsable value ('lots') fell back to the default. An
+  // unreadable setting must fall back to the shipped default, never to the floor.
+  const maxArtRaw = merged.maxArticlesPerFeed;
+  const maxArt = typeof maxArtRaw === 'number' || (typeof maxArtRaw === 'string' && maxArtRaw.trim() !== '')
+    ? Number(maxArtRaw)
+    : NaN;
   const pruneDays = Number(merged.autoPruneDays);
   const next = {
     lang: merged.lang === 'en' ? 'en' : 'zh_CN',
@@ -549,8 +577,11 @@ function normalizeFeeds(raw) {
  * are still valid.
  */
 function repairFeedRow(feed) {
-  const title = typeof feed.title === 'string' ? feed.title : String(feed.title ?? feed.url);
-  const folder = typeof feed.folder === 'string' ? feed.folder : '';
+  const title = clampFeedText(
+    typeof feed.title === 'string' ? feed.title : String(feed.title ?? feed.url),
+    MAX_FEED_TITLE_CHARS
+  );
+  const folder = clampFeedText(typeof feed.folder === 'string' ? feed.folder : '', MAX_FEED_FOLDER_CHARS);
   const icon = typeof feed.icon === 'string' ? feed.icon : '';
   const siteUrl = typeof feed.siteUrl === 'string' ? feed.siteUrl : '';
   const lastError = typeof feed.lastError === 'string' ? feed.lastError : '';
@@ -693,17 +724,23 @@ function normalizeArticles(raw, flagsTable) {
 
 /**
  * Load lightweight state (feeds, article metadata, settings, filterRules).
+ *
+ * @param {{graves?: boolean}} [options] `graves: false` leaves the tombstone map out of the read.
+ *   Only the worker consults it (ingestion); the reader and the popup used to deserialise and
+ *   re-validate up to 20 000 ids (~0.9 MB of JSON) on every open and on every storage echo for
+ *   a value they never read.
  */
-export async function getStorageState() {
+export async function getStorageState({ graves = true } = {}) {
   const data = await extApi.storage.local.get([
-    'feeds', 'articles', 'articleFlags', 'articleGraves', 'settings', 'filterRules',
+    'feeds', 'articles', 'articleFlags', 'settings', 'filterRules',
+    ...(graves ? ['articleGraves'] : []),
   ]);
   const settings = rememberSettings(sanitizeSettings(data.settings));
   return {
     feeds: normalizeFeeds(data.feeds),
     articles: normalizeArticles(data.articles, data.articleFlags),
     // Ids the user deleted on purpose; ingestion skips them so a cleanup stays done.
-    articleGraves: sanitizeArticleGraves(data.articleGraves),
+    articleGraves: graves ? sanitizeArticleGraves(data.articleGraves) : {},
     settings,
     filterRules: sanitizeFilterRules(data.filterRules),
   };
@@ -814,6 +851,15 @@ export function saveFeedsOnly(feeds) {
 // So the fallback is bounded by *count*, not skipped: a store that cannot be enumerated cheaply
 // is swept over the newest `ORPHAN_SCAN_MAX_KEYS` keys, which is where a body orphaned by a
 // cleanup or a retention eviction actually lives (bodies are written newest-first).
+//
+// What that bounds is the window of keys examined *afterwards* — not the dump itself. On those
+// runtimes one sweep still costs one whole-store deserialisation (measured on a 200 MB store:
+// 152 ms of `JSON.parse` plus 287 ms to serialise it back, and a 200–400 MB transient heap inside
+// the worker), once per final refresh batch. Chromium 110–129 has `getBytesInUse` but not
+// `getKeys`, so it pays the same dump here. Removing it entirely needs a persisted index of body
+// keys, which is deliberately not built: an index that ever drifts low turns into an orphan that
+// is never reclaimed, and the store's ability to repair itself is worth more than one sweep on
+// runtimes that are long past their end of life.
 const ORPHAN_SCAN_MAX_KEYS = 4000;
 
 /**
@@ -950,7 +996,16 @@ function buildPayload(
     const body = capBody(html, bodyLimit);
     payload[bodyKey(article.id)] = body;
     const row = rowsById.get(article.id);
-    if (row) row.bodyKey = bodyFingerprint(body);
+    const fingerprint = bodyFingerprint(body);
+    if (row) row.bodyKey = fingerprint;
+    // …and on the object the caller handed in, which `payloadFor()` snapshots into
+    // `fingerprintRows` and `commitFingerprints()` applies to the caller's array once the write
+    // has landed. Setting it only on the row (the `toArticleRow()` output) left the snapshot
+    // holding the *pre-save* value, so the caller's array never learned which bodies this save
+    // wrote: the budget pass could not see them as eviction candidates, and its write-back of
+    // that array stripped their fingerprints from disk — after which the trailing orphan sweep
+    // deleted the bodies it had just stored, in the same call.
+    article.bodyKey = fingerprint;
     written.add(article.id);
     budget -= body.length;
   }
@@ -965,6 +1020,9 @@ function buildPayload(
     if (!newBodies[article.id] || written.has(article.id)) continue;
     const row = rowsById.get(article.id);
     if (row) delete row.bodyKey;
+    // Same reason as above: the caller must be told the body was refused, or its array keeps
+    // advertising a fingerprint the store no longer honours.
+    delete article.bodyKey;
   }
   return payload;
 }
@@ -1142,7 +1200,10 @@ export function saveFeedsAndArticles(
     // Apply the fingerprints of a payload that has been written successfully.
     const commitFingerprints = () => {
       for (const article of savedArticles) {
-        if (fingerprintRows.has(article.id)) article.bodyKey = fingerprintRows.get(article.id);
+        if (!fingerprintRows.has(article.id)) continue;
+        const fingerprint = fingerprintRows.get(article.id);
+        if (fingerprint) article.bodyKey = fingerprint;
+        else delete article.bodyKey;
       }
       fingerprintRows.clear();
       // The save has now observed these evictions, so the next one must not re-apply them.
@@ -1408,11 +1469,10 @@ export async function trimBodyStorage(articles) {
 
   const target = Math.floor(STORAGE_BUDGET_BYTES * STORAGE_TARGET_RATIO);
   let removed = 0;
-  // Rows whose body was just evicted. Their `bodyKey` has to go too: the merge treats a
-  // matching fingerprint as "the cached body is current", so a row that keeps its key after the
-  // body is deleted never re-downloads — the article degrades to its 140-character excerpt
-  // permanently, and starring it later does not help (pinning is not retroactive).
-  const evictedRows = [];
+  // An evicted row's `bodyKey` has to go too: the merge treats a matching fingerprint as "the
+  // cached body is current", so a row that keeps its key after the body is deleted never
+  // re-downloads — the article degrades to its 140-character excerpt permanently, and starring
+  // it later does not help (pinning is not retroactive).
 
   // One measurement up front, then arithmetic.
   //
@@ -1452,39 +1512,45 @@ export async function trimBodyStorage(articles) {
       break;
     }
     const batch = batches.shift();
+    // Clear the rows' claims *first*, then delete the bodies. The other order — remove, then
+    // write the cleared fingerprints at the very end — left a window in which a killed worker
+    // (or a `set` that rejects for any reason other than quota) left rows on disk that claim a
+    // body which is gone. The merge reads a matching fingerprint as "the cached body is
+    // current", so those articles showed their 140-character excerpt for good, and on the
+    // runtimes without `getKeys()` nothing ever repaired it. In this order the same
+    // interruption leaves only an *unclaimed* body, which the next orphan sweep removes.
+    for (const article of batch) {
+      // Every evicted row is recorded, not only the ones that already carried a fingerprint.
+      // A body written by the save that is running this pass has its fingerprint on the
+      // *stored* row, which the caller's array may not reflect; clearing only rows that
+      // already had one left that fingerprint on disk with no body behind it.
+      if (!article) continue;
+      // Remember the eviction so an in-flight save's snapshot cannot write the fingerprint
+      // back for a body that is now gone (see `evictedBodyIds`).
+      evictedBodyIds.add(article.id);
+      // `bodyKey` records the body's real UTF-8 byte length, which is the unit the budget is
+      // measured in — see `bodyFingerprint`.
+      freedBytes += bodyBytesOf(article);
+      delete article.bodyKey;
+    }
+    try {
+      // Rewriting `articles` is cheap next to the bodies it frees, and it is the only way the
+      // next merge can tell a body is missing.
+      await extApi.storage.local.set({ articles: articles.map(toArticleRow) });
+    } catch (_) {
+      // Nothing was deleted: the rows still claim their bodies and the bodies are still there.
+      break;
+    }
     try {
       await extApi.storage.local.remove(batch.map((a) => bodyKey(a.id)));
       removed += batch.length;
-      for (const article of batch) {
-        // Every evicted row is recorded, not only the ones that already carried a fingerprint.
-        // A body written by the save that is running this pass has its fingerprint on the
-        // *stored* row, which the caller's array may not reflect; clearing only rows that
-        // already had one left that fingerprint on disk with no body behind it.
-        if (!article) continue;
-        // Remember the eviction so an in-flight save's snapshot cannot write the fingerprint
-        // back for a body that is now gone (see `evictedBodyIds`).
-        evictedBodyIds.add(article.id);
-        // `bodyKey` records the body's real UTF-8 byte length, which is the unit the budget is
-        // measured in — see `bodyFingerprint`.
-        freedBytes += bodyBytesOf(article);
-        delete article.bodyKey;
-        evictedRows.push(article);
-      }
     } catch (_) {
+      // The rows no longer claim these bodies; what is left behind is an orphan the next sweep
+      // reclaims. Stop: the store is not in a state where further passes are worth the risk.
       break;
     }
   }
 
-  // Persist the cleared keys. Rewriting `articles` is cheap next to the bodies it just freed,
-  // and it is the only way the next merge can tell the body is missing. Best-effort: a failure
-  // here leaves today's (broken) behaviour rather than breaking the save that called us.
-  if (evictedRows.length > 0) {
-    try {
-      await extApi.storage.local.set({ articles: articles.map(toArticleRow) });
-    } catch (_) {
-      // Ignore: the budget pass is housekeeping and must never fail the caller.
-    }
-  }
   return removed;
 }
 

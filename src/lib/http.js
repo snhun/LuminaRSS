@@ -23,7 +23,8 @@ function decodeOr(bytes, label) {
 
 /**
  * Decode a response body using, in order: BOM, HTTP `Content-Type` charset,
- * XML prolog `encoding=`, HTML `<meta charset>`, strict UTF-8, then GB18030.
+ * XML prolog `encoding=`, HTML `<meta charset>`, strict UTF-8, then the *damaged* reading —
+ * a declared multi-byte label or GB18030, decided by the byte-level evidence below.
  */
 export function decodeResponseBytes(bytes, contentType = '') {
   if (bytes.byteLength >= 3 && bytes[0] === 0xef && bytes[1] === 0xbb && bytes[2] === 0xbf) {
@@ -102,33 +103,69 @@ export function decodeResponseBytes(bytes, contentType = '') {
       // Either an unsupported label or a label this body does not satisfy -> heuristics below.
     }
   }
+  // Everything below is the *damage* path: strict UTF-8 did not return above (it was refused by
+  // the bytes, or kept out of the way by the NUL probe), and the declared label — when there was
+  // one — could not decode these bytes cleanly either.
+  const lenient = new TextDecoder('utf-8').decode(bytes);
+
+  // 1. A byte-level UTF-8 profile decides whether this is UTF-8 *with damage*.
+  //
+  // The old code decided that from the decoded text, and only for bodies whose damage looked like
+  // a Latin-1 byte: one stray 0x92 in a Chinese feed costs zero U+FFFD under GB18030 (it re-pairs
+  // the 3-byte UTF-8 CJK into 2-byte GBK characters, swallowing the extra byte), and `gluedCjkRatio`
+  // looks for CJK glued into *Latin* words — a CJK document has none. So a truncated download or
+  // one bad byte re-decoded the whole document: `<rss><channel><title>中文标题</title>` came back
+  // as `<rss><chan抏l><title>涓枃鏍囬…`. The bytes themselves say which encoding they are: a real
+  // GBK / GB18030 / Big5 / Shift_JIS / EUC-KR / Windows-1251 body contains essentially *no* valid
+  // multi-byte UTF-8 sequences (measured: 9 valid against 48 invalid for 151 bytes of GBK, 4/23
+  // for Shift_JIS, 0/24 for Windows-1251, 1/6 for the eight bytes of 中文标题), while a damaged
+  // UTF-8 document is almost all valid sequences with one or two breaks (17/1 with one stray byte,
+  // 16/1 cut inside a character). Comparing the two counts — not a threshold on either — is what
+  // keeps both sides working: `valid >= invalid` means the bytes are UTF-8 and only the stragglers
+  // are broken.
+  const damage = utf8ByteProfile(bytes);
+  if (damage.valid >= damage.invalid) return lenient;
+
+  let gbText;
   try {
-    return new TextDecoder('utf-8', { fatal: true }).decode(bytes);
-  } catch (_) {
-    // Strict UTF-8 rejects the whole document over one bad byte, and GB18030 accepts almost
-    // any byte stream — so a single stray Windows-1252 byte (0x92 in a hand-edited feed) used
-    // to re-decode a perfectly good UTF-8 document as GB18030 and turn every Chinese character
-    // into mojibake. Decode both leniently and keep GB18030 only when it is clearly the better
-    // fit; on a tie the document was UTF-8 with a few bad bytes.
-    const lenient = new TextDecoder('utf-8').decode(bytes);
-    let gbText;
-    try {
-      gbText = new TextDecoder('gb18030').decode(bytes);
-    } catch (_2) {
-      return lenient;
-    }
-    // A real GBK/GB18030 body read as UTF-8 loses most of its non-ASCII characters (CJK is
-    // ~2 bytes per character), so the improvement is large. But counting replacement characters
-    // alone is not enough: GB18030 pairs a high byte with the *next* byte, so a Latin-1 word
-    // ("Président") decodes to CJK that swallows the following letter — two "errors" for the
-    // price of zero U+FFFD. That made `0 * 2 < 1` true and handed back "Pr閟ident de la soci閠",
-    // which is strictly worse than the one replacement character lenient UTF-8 produces.
-    //
-    // So a GB18030 reading is refused when its CJK characters are *glued* into Latin words: a
-    // genuine Chinese body has its CJK in runs, not one character spliced between ASCII letters.
-    if (countReplacementChars(gbText) * 2 >= countReplacementChars(lenient)) return lenient;
-    return gluedCjkRatio(gbText) >= 0.5 ? lenient : gbText;
+    gbText = new TextDecoder('gb18030').decode(bytes);
+  } catch (_2) {
+    return lenient;
   }
+  const lenientBad = countReplacementChars(lenient);
+  const gbBad = countReplacementChars(gbText);
+
+  // 2. A declared multi-byte label beats the GB18030 contest.
+  //
+  // The declared label only reaches this line when its *fatal* decode failed, which is exactly what
+  // a body cut inside a character does: `charset=shift_jis` with the last ス truncated threw, and
+  // the contest then picked a reading with no replacement characters at all — `<rss><title>僥僗�`
+  // instead of `テス�`. A label that names a CJK multi-byte encoding and decodes these bytes at
+  // least as cleanly as GB18030 does (`declaredBad <= gbBad`) and better than lenient UTF-8
+  // (`declaredBad < lenientBad`) is the declaration finally agreeing with the bytes, so it wins.
+  // Deliberately *not* extended to single-byte labels: a `windows-1252` declaration over a real
+  // GBK body always decodes "cleanly" (every byte maps), and letting it win would hand back
+  // `ÖÐÎÄ±êÌâ` for `中文标题` — that case has to keep going through the contest below.
+  const declared = declaredMultibyteReading(bytes, charset);
+  if (declared && declared.bad <= gbBad && declared.bad < lenientBad) return declared.text;
+
+  // 3. The GB18030 contest. Strict UTF-8 rejects the whole document over one bad byte, and GB18030
+  //    accepts almost any byte stream — so a single stray Windows-1252 byte (0x92 in a hand-edited
+  //    feed) used to re-decode a perfectly good UTF-8 document as GB18030 and turn every Chinese
+  //    character into mojibake. Decode both leniently and keep GB18030 only when it is clearly the
+  //    better fit; on a tie the document was UTF-8 with a few bad bytes.
+  //
+  // A real GBK/GB18030 body read as UTF-8 loses most of its non-ASCII characters (CJK is ~2 bytes
+  // per character), so the improvement is large. But counting replacement characters alone is not
+  // enough: GB18030 pairs a high byte with the *next* byte, so a Latin-1 word ("Président")
+  // decodes to CJK that swallows the following letter — two "errors" for the price of zero U+FFFD.
+  // That made `0 * 2 < 1` true and handed back "Pr閟ident de la soci閠", which is strictly worse
+  // than the one replacement character lenient UTF-8 produces.
+  //
+  // So a GB18030 reading is refused when its CJK characters are *glued* into Latin words: a
+  // genuine Chinese body has its CJK in runs, not one character spliced between ASCII letters.
+  if (gbBad * 2 >= lenientBad) return lenient;
+  return gluedCjkRatio(gbText) >= 0.5 ? lenient : gbText;
 }
 
 /**
@@ -169,6 +206,119 @@ function countReplacementChars(text) {
     if (text.charCodeAt(i) === 0xfffd) bad += 1;
   }
   return bad;
+}
+
+/**
+ * Count valid multi-byte UTF-8 sequences and invalid ones in one forward scan.
+ *
+ * This is the byte-level half of "is a body that failed strict UTF-8 *UTF-8 with damage*, or a
+ * different encoding altogether". The decoder cannot answer that: it rejects the document at the
+ * first bad byte and says nothing about the other 99.99%. Counting sequences (not bytes) is what
+ * makes the comparison meaningful, and the scan consumes each byte once, so it is linear.
+ *
+ * `invalid` counts bytes that cannot start a valid sequence (`0x80`–`0xC1`, `0xF5`–`0xFF` and a
+ * lone continuation byte) plus valid leads whose continuations do not follow the UTF-8 ranges —
+ * including an over-long form, a surrogate, and a sequence truncated by the end of the body, which
+ * is exactly the shape a cut download takes. A byte that failed as a continuation is re-examined
+ * as a possible lead, so one stray byte costs one error instead of derailing the rest of the scan.
+ *
+ * ASCII bytes (and NUL) are neither valid nor invalid here: they mean the same thing in every
+ * encoding this module considers.
+ *
+ * @param {Uint8Array} bytes
+ * @returns {{valid: number, invalid: number}} multi-byte sequence counts
+ */
+function utf8ByteProfile(bytes) {
+  let valid = 0;
+  let invalid = 0;
+  const length = bytes.byteLength;
+  let i = 0;
+  while (i < length) {
+    const lead = bytes[i];
+    if (lead < 0x80) {
+      i += 1;
+      continue;
+    }
+    // Sequence length, plus the tighter range the first continuation must obey: 0xE0/0xF0
+    // exclude over-long forms, 0xED excludes UTF-16 surrogates and 0xF4 stops at U+10FFFF.
+    let need;
+    let low = 0x80;
+    let high = 0xbf;
+    if (lead >= 0xc2 && lead <= 0xdf) {
+      need = 1;
+    } else if (lead >= 0xe0 && lead <= 0xef) {
+      need = 2;
+      if (lead === 0xe0) low = 0xa0;
+      else if (lead === 0xed) high = 0x9f;
+    } else if (lead >= 0xf0 && lead <= 0xf4) {
+      need = 3;
+      if (lead === 0xf0) low = 0x90;
+      else if (lead === 0xf4) high = 0x8f;
+    } else {
+      invalid += 1;
+      i += 1;
+      continue;
+    }
+    let complete = true;
+    for (let k = 1; k <= need; k += 1) {
+      const next = i + k < length ? bytes[i + k] : -1;
+      const min = k === 1 ? low : 0x80;
+      const max = k === 1 ? high : 0xbf;
+      if (next < min || next > max) {
+        complete = false;
+        break;
+      }
+    }
+    if (complete) {
+      valid += 1;
+      i += need + 1;
+    } else {
+      invalid += 1;
+      i += 1;
+    }
+  }
+  return { valid, invalid };
+}
+
+/**
+ * Canonical `TextDecoder` names of the multi-byte CJK encodings a feed plausibly declares.
+ *
+ * Canonical, not as written: `gb2312`, `GBK` and `x-gbk` all canonicalise to `gbk`, and `sjis` to
+ * `shift_jis`, so the test has to run on `new TextDecoder(label).encoding` rather than on the
+ * spelling a server happened to use.
+ */
+const MULTIBYTE_LABELS = new Set([
+  'gbk', 'gb18030', 'big5', 'shift_jis', 'euc-kr', 'euc-jp', 'iso-2022-jp',
+]);
+
+/**
+ * Lenient reading of `bytes` through a declared *multi-byte* label, with its U+FFFD count.
+ *
+ * `null` when nothing was declared, when the label is not one of the multi-byte CJK encodings, or
+ * when the runtime does not know it. Only those labels are trusted against the GB18030 contest
+ * (step 2 of `decodeResponseBytes`): a single-byte label decodes *anything* without a replacement
+ * character, so it could never lose that comparison on merit.
+ *
+ * @param {Uint8Array} bytes
+ * @param {string} charset the declared label, as written
+ * @returns {{text: string, bad: number}|null}
+ */
+function declaredMultibyteReading(bytes, charset) {
+  if (!charset) return null;
+  let encoding;
+  try {
+    encoding = new TextDecoder(charset).encoding;
+  } catch (_) {
+    return null;
+  }
+  if (!MULTIBYTE_LABELS.has(encoding)) return null;
+  let text;
+  try {
+    text = new TextDecoder(encoding).decode(bytes);
+  } catch (_) {
+    return null;
+  }
+  return { text, bad: countReplacementChars(text) };
 }
 
 /**
