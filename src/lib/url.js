@@ -20,12 +20,38 @@
  *
  * Lives here so the parser, the importer and the store share one rule instead of three.
  *
+ * The test is a **parse**, not a prefix match. `/^https?:\/\//` accepted `https://` and `http://`
+ * (no host at all) and `https://a b/c` (a host the URL parser rejects), and every one of them is
+ * "usable" as far as the callers are concerned: `resolveUrl('/posts/1.html', 'https://')` throws
+ * and returns the raw relative path, which `isSafeHttpUrl` then refuses forever; the refresh merge
+ * (`parsed.siteUrl || feed.siteUrl`) keeps the broken value and throws away the good stored one;
+ * `getFaviconUrl` derives a favicon from nothing. Credentials are refused for the same reason as
+ * `requireFetchableHttpUrl`: a site URL with a password in it would be exported in plain text.
+ *
+ * Deliberately **not** `normalizeFeedUrl()`: the contract here is "the value as declared, gated".
+ * OPML export writes `htmlUrl` from this value, and rewriting it (dropping a fragment, re-casing
+ * the host) would edit the publisher's declared address. This is a gate, not a canonicalisation.
+ *
  * @param {string} raw
  * @returns {string} absolute http(s) URL, or ''
  */
 export function httpSiteUrl(raw) {
   const trimmed = String(raw ?? '').trim();
-  return /^https?:\/\//i.test(trimmed) ? trimmed : '';
+  if (!trimmed) return '';
+  // The scheme test stays in front of the parse: `new URL('javascript:alert(1)')` succeeds, so
+  // the parse alone would let every scheme through, and a scheme-less value must not be repaired
+  // here (that is `normalizeFeedInputUrl`'s job, and it would turn `example.com` into a site URL
+  // the feed never declared).
+  if (!/^https?:\/\//i.test(trimmed)) return '';
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return '';
+    if (!parsed.hostname || /\s/.test(parsed.hostname)) return '';
+    if (parsed.username || parsed.password) return '';
+  } catch (_) {
+    return '';
+  }
+  return trimmed;
 }
 
 /**

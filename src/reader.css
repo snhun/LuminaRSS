@@ -21,9 +21,19 @@ html, body {
   grid-template-columns: var(--sidebar-w) 10px var(--list-w) 10px minmax(360px, 1fr);
   height: 100vh;
   width: 100vw;
-  /* `overflow: hidden` on both axes was what made the squeezed layout unrecoverable; a horizontal
-     scrollbar is the honest fallback when the window is narrower than the panes allow. */
-  overflow: hidden auto;
+  /* Two values, so the order matters: this is `<overflow-x> <overflow-y>`.
+     `overflow: hidden auto` reads as **x: hidden / y: auto** — the opposite of what the reason
+     below asks for, and the exact state this change was made to leave behind. It was written that
+     way in review eight and has been clipping the right edge of the reading pane ever since:
+     the base template commits to 260 + 10 + 340 + 10 + 360 = 980px, so a window between 901 and
+     979px overflows horizontally until `applyColumnWidths()` runs `fitColumnsToViewport()`, and
+     with `overflow-x: hidden` that first frame is cropped with no scrollbar to reach the rest.
+     (Below 900px the stylesheet takes over with a fluid template, and above 980px nothing
+     overflows, so the cropped band is narrow — but it is a real window size, and the
+     "unrecoverable squeezed layout" it was supposed to fix is precisely what it still does.)
+     `auto hidden` keeps the vertical axis as it was (the shell is exactly `100vh`, so it never
+     scrolls vertically) and gives the horizontal axis the scrollbar the comment promises. */
+  overflow: auto hidden;
 }
 
 /* Draggable dividers between the three panes */

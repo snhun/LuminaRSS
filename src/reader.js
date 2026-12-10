@@ -59,6 +59,7 @@ import {
   feedLimitMessage,
   refreshSummary,
   languageSwitchLabel,
+  languageSwitchAccessibleName,
   formatRelativeTime,
   formatFullDateTime,
   formatFileSize,
@@ -335,6 +336,18 @@ const pendingReadIds = new Set();
  * the write actually settles (either way: after a failure the batch is re-queued for a retry).
  */
 const inflightReadIds = new Set();
+/**
+ * Ids currently carried by a `flushPendingReads` batch, i.e. the only ids a retry can re-queue.
+ *
+ * `inflightReadIds` holds two unrelated kinds of id: the ones an auto-read flush will *re-queue*
+ * if the write fails, and the ones a bulk action (全部已读, 整源已读) painted optimistically and
+ * will only ever roll back. Only the first kind can bring an id back after the user pressed `m`,
+ * which is the single thing `explicitlyUnreadIds` exists to stop — so the guard's lifetime has to
+ * be measured against *this* set, not against the shared one. Counting bulk ids there made a
+ * guard un-releasable for as long as an unrelated bulk write was in flight, and no bulk handler
+ * ever runs the release: the same leak, through a third door.
+ */
+const inflightFlushIds = new Set();
 /**
  * Ids the user explicitly marked unread, so a failed auto-read batch cannot re-mark them.
  *
@@ -814,6 +827,27 @@ function queueAutoRead(articleId) {
   readFlushTimer = setTimeout(() => { flushPendingReads(); }, AUTO_READ_FLUSH_MS);
 }
 
+/**
+ * Drop guards that nothing can re-queue any more.
+ *
+ * A guard's whole purpose is to stop a *failed* `flushPendingReads` batch from re-marking an
+ * article the user explicitly marked unread, so its lifetime has to be tied to "a flush could
+ * still carry this id". Testing the collections from inside `toggleArticleRead` is not enough:
+ * that call removes its own id from `inflightReadIds` *before* asking, so one *other* batch in
+ * flight makes it refuse — and when that batch then settles, its own branch only deletes its own
+ * ids and the guard is left behind with no timer and no queue to ever clear it. From then on the
+ * article's auto-read is single-shot: one transient failure, the re-queue loop skips the id, the
+ * next flush finds an empty queue and returns silently, and the card says read while the store
+ * says unread. Every settling branch of `flushPendingReads` therefore ends with this call.
+ *
+ * The test is on `inflightFlushIds` rather than `inflightReadIds`: only a flush batch re-queues
+ * anything, and a bulk batch (全部已读 / 整源已读) has no release point of its own.
+ */
+function releaseStaleGuards() {
+  if (readFlushTimer || pendingReadIds.size > 0 || inflightFlushIds.size > 0) return;
+  explicitlyUnreadIds.clear();
+}
+
 async function flushPendingReads() {
   if (readFlushTimer) {
     clearTimeout(readFlushTimer);
@@ -829,24 +863,50 @@ async function flushPendingReads() {
     // 瞬时失败后再也不重试 → `pendingReadIds` 为空 → 走到 `READ_FLUSH_MAX_RETRIES` 放弃
     // 分支，只弹 toast 不写库：卡片显示已读、库里仍是未读（实测原版 `explicit ['a6']`、
     // MARK 只尝试 1 次；修复后 `[]`、尝试 2 次并成功）。
-    if (inflightReadIds.size === 0) explicitlyUnreadIds.clear();
+    //
+    // 有别的 flush 批次在飞时不能整片清空：那些 id 正是那个批次的保护对象，清掉它们会让在飞
+    // 批次落地后把用户刚按的 `m` 覆盖回已读。按 id 精确释放——只丢既不在队列、也不在飞的那
+    // 些，它们已经没有任何批次能再入队了。
+    //
+    // 判据是 `inflightFlushIds` 而不是 `inflightReadIds`：只有 flush 批次会重入队，批量已读
+    // （全部已读 / 整源已读）只会回滚，而它们自己的 `finally` 不会调本函数——按共用的集合判，
+    // 一个无关的批量写就能把守卫锁死（实测第三条泄漏路径）。
+    if (inflightFlushIds.size === 0) {
+      explicitlyUnreadIds.clear();
+    } else {
+      for (const id of explicitlyUnreadIds) {
+        if (!pendingReadIds.has(id) && !inflightFlushIds.has(id)) explicitlyUnreadIds.delete(id);
+      }
+    }
     return;
   }
   const ids = [...pendingReadIds];
   pendingReadIds.clear();
-  for (const id of ids) inflightReadIds.add(id);
+  for (const id of ids) {
+    inflightReadIds.add(id);
+    inflightFlushIds.add(id);
+  }
   let res;
   try {
     res = await sendMessage({ type: 'MARK_ARTICLES_READ', articleIds: ids });
   } finally {
     // Settled one way or the other: a failed batch is re-queued below, a successful one is in
     // the store, so the overlay must let go of these ids now.
-    for (const id of ids) inflightReadIds.delete(id);
+    for (const id of ids) {
+      inflightReadIds.delete(id);
+      inflightFlushIds.delete(id);
+    }
   }
   if (res?.ok) {
     readFlushRetries = 0;
     // The batch is settled: the ids it carried no longer need protecting from a retry.
     for (const id of ids) explicitlyUnreadIds.delete(id);
+    // …but a guard left behind by *another* id's toggle while this batch was in flight has just
+    // lost the last thing that could have cleared it: `toggleArticleRead`'s own release refused
+    // (this batch was in flight), and this success branch used to delete only its own ids. With
+    // no timer armed and an empty queue, nothing would ever run `flushPendingReads` again, so the
+    // guard stayed for the session and made that article's next auto-read single-shot.
+    releaseStaleGuards();
     return;
   }
   // The worker may be restarting: keep the optimistic marks and retry on the flush timer
@@ -879,6 +939,9 @@ async function flushPendingReads() {
         // The toast above already said it; a failing read means the page is unusable anyway.
       }
     }
+    // Same reason as the success branch: this batch is done, so any guard it was holding up for
+    // an id that nothing else can re-queue has to go now — nothing after this return will run.
+    releaseStaleGuards();
     return;
   }
   readFlushRetries += 1;
@@ -919,8 +982,20 @@ function maybeReleaseDerivedText() {
 
 /** What the second pane says when the current query produced no rows. */
 function emptyListMessage() {
-  if (ui.view === 'hidden') return t('hiddenEmptyList');
-  if (ui.view === 'unread' && !queryNarrowsList()) return t('emptyUnreadList');
+  // One guard in front of both view-specific messages, because both of them make a claim about
+  // the *view* ("nothing is being filtered here", "everything is read") and that claim is only
+  // true while the list shows the whole view. A search, a time range or the 收藏 pill narrows it,
+  // so a list that is empty because of the query has to say so — otherwise the message
+  // contradicts the `0 / 3` printed right next to it in `#listCount`.
+  //
+  // The 被过滤 branch had no such guard (the unread one did), so searching a word no hidden
+  // article contains showed "当前范围内没有被过滤的文章" beside a count of `0 / 3`. Merging the two
+  // into one front check means a third view cannot be added later and have its guard forgotten:
+  // it either joins this block or falls through to `emptyArticleList`.
+  if (!queryNarrowsList()) {
+    if (ui.view === 'hidden') return t('hiddenEmptyList');
+    if (ui.view === 'unread') return t('emptyUnreadList');
+  }
   return t('emptyArticleList');
 }
 
@@ -1572,6 +1647,16 @@ function renderArticleList() {
     ? (active.closest('.article-card[data-article-id] [data-card-action]')?.dataset.cardAction || '')
     : '';
   els.articleList.replaceChildren(frag);
+  // Both fallbacks below assume the new window still holds at least one card, and the operation
+  // that empties the list is exactly the one that takes the focus: un-starring the only card in
+  // 我的收藏, keeping the only filtered article, or 重新过滤 on it. Both `querySelector`s then
+  // return null, `?.` swallows the call, and focus stays on `<body>` — where the next Tab
+  // restarts at the top of the page and Enter lands on 全部刷新. `#searchInput` is the one
+  // list-level control that always exists, and it is where "the list is empty" points anyway.
+  const listFallbackFocus = () => {
+    (els.articleList.querySelector('.article-card[data-article-id]') || els.searchInput)
+      ?.focus?.({ preventScroll: true });
+  };
   if (focusedArticleId) {
     const card = els.articleList
       .querySelector(`[data-article-id="${CSS.escape(focusedArticleId)}"]`);
@@ -1586,8 +1671,7 @@ function renderArticleList() {
       // hides the row removes the node the user just activated. Nothing was focused, so focus
       // fell to `<body>` and the next Tab restarted at the top of the page (Enter then landed on
       // 全部刷新). Hand focus to the first card of the new window instead.
-      els.articleList.querySelector('.article-card[data-article-id]')
-        ?.focus?.({ preventScroll: true });
+      listFallbackFocus();
     }
   } else if (focusedAction) {
     const restored = els.articleList
@@ -1597,8 +1681,8 @@ function renderArticleList() {
     // by cards) all remove themselves. Focus then fell to `<body>`, and the next Tab landed on
     // 全部刷新 in the sidebar — pressing Enter there refreshed every feed. Land on the first card
     // of the new window instead, which is where the user's attention just moved.
-    (restored || els.articleList.querySelector('.article-card[data-article-id]'))
-      ?.focus?.({ preventScroll: true });
+    if (restored) restored.focus?.({ preventScroll: true });
+    else listFallbackFocus();
   }
   if (keepScroll) els.articleList.scrollTop = prevScroll;
   else els.articleList.scrollTop = 0;
@@ -1783,12 +1867,28 @@ function trackCardTimeNode(el, articleId, publishedAt) {
   cardTimeNodes.push({ el, articleId, publishedAt });
 }
 
+/**
+ * Repaint the relative time of every rendered card, once a minute.
+ *
+ * Both properties are guarded, for the same reason `#listCount` and the reading-pane header are:
+ * assigning an identical string still replaces the child node, so an unguarded pass over 300
+ * cards did 600 attribute/text writes a minute for a string that changes at most once. The
+ * granularity is a minute, so on the overwhelming majority of passes neither value differs.
+ *
+ * `hidden` is maintained here too, so this function and `buildArticleCard()` — which decides
+ * `hidden` from the same formatted string at build time — cannot drift: an article whose stored
+ * timestamp is invalid formats to `''`, and leaving the node visible would draw the CSS "·"
+ * separator in front of nothing.
+ */
 function refreshRelativeTimes() {
   for (const entry of cardTimeNodes) {
     const art = articleById.get(entry.articleId);
     if (!art) continue;
-    entry.el.textContent = formatRelativeTime(art.publishedAt);
-    entry.el.title = formatFullDateTime(art.publishedAt);
+    const text = formatRelativeTime(art.publishedAt);
+    if (entry.el.textContent !== text) entry.el.textContent = text;
+    const title = formatFullDateTime(art.publishedAt);
+    if (entry.el.title !== title) entry.el.title = title;
+    if (entry.el.hidden !== !text) entry.el.hidden = !text;
   }
 }
 
@@ -1808,6 +1908,12 @@ function renderAllUnsafe(forceBodyRefresh) {
   applyI18nIfNeeded();
   syncDocumentTitle();
   els.langQuickBtn.textContent = languageSwitchLabel();
+  // The name is re-derived here, not just in `applyI18nToDOM`, so it always describes the label
+  // this line just wrote. `applyI18nToDOM` runs first and names the button from
+  // `languageSwitchLabel()` too, which is already correct — but only because the shared pass
+  // special-cases this one key; a reader that left it to the generic rules would announce the
+  // previous language's label. The popup does the same two lines, so the two pages cannot drift.
+  els.langQuickBtn.setAttribute('aria-label', languageSwitchAccessibleName());
   applyTheme(state.settings.theme);
   updateThemeButton();
   updateSortButton();
@@ -2037,9 +2143,14 @@ async function toggleArticleRead(articleId) {
   // session, so a later auto-read of that article that hit a restarting worker was silently
   // dropped — the UI showed it read while the store said unread.
   //
-  // So: keep it while anything is queued or in flight, drop it once nothing is.
+  // So: keep it while anything is queued or a flush batch is in flight, drop it once nothing is.
+  //
+  // `inflightFlushIds` and not `inflightReadIds`: only a flush re-queues an id, while a bulk
+  // 全部已读 / 整源已读 batch merely rolls back on failure and never calls `releaseStaleGuards`
+  // itself — blocking the release on one of those leaked the guard with no timer, no queue and
+  // no bulk handler left to clear it (measured: 1 attempt, card read, store unread).
   const releaseGuardIfIdle = () => {
-    if (pendingReadIds.size === 0 && inflightReadIds.size === 0 && !readFlushTimer) {
+    if (pendingReadIds.size === 0 && inflightFlushIds.size === 0 && !readFlushTimer) {
       explicitlyUnreadIds.delete(articleId);
     }
   };
@@ -2295,11 +2406,29 @@ function filterActionLabel(action) {
   return t('filterActionHide');
 }
 
-/** Show/hide the built-in group and keep its header in sync. */
+/**
+ * Show/hide the built-in group and keep its header in sync.
+ *
+ * Reachable from a cross-tab echo, not only from the toggle button: `refreshRulePanels()` runs
+ * from `renderAll`, which a `settings` storage event triggers. If the keyboard focus was inside
+ * the group when another tab collapsed it, hiding the subtree dropped `activeElement` to `<body>`
+ * — and the dialog's Tab trap never sees a keydown that starts there, so the next Tab walked out
+ * behind the backdrop. The toggle button is where the group used to be and its meaning is exactly
+ * "expand again", so it is the replacement; the `hidden` write has to come first because the
+ * browser blurs the focused node at that assignment.
+ *
+ * `isInside`, not `contains`: the same question, and it also works in `tests/dom-shim.mjs`.
+ */
 function applyBuiltinExpanded(expanded) {
   const open = expanded === true;
+  const active = document.activeElement;
+  const losingFocus = !open
+    && active
+    && active !== document.body
+    && isInside(els.filterBuiltinList, active);
   els.filterBuiltinList.hidden = !open;
   els.filterBuiltinToggle.setAttribute('aria-expanded', String(open));
+  if (losingFocus) els.filterBuiltinToggle.focus();
 }
 
 async function setBuiltinExpanded(expanded) {
@@ -2579,12 +2708,34 @@ function renderBuiltinRulesList() {
   applyBuiltinExpanded(expanded);
 }
 
-/** Keep the form's submit label and banner consistent with "create" vs "edit". */
+/**
+ * Keep the form's submit label and banner consistent with "create" vs "edit".
+ *
+ * Both controls it hides can be the one that was just activated, and a browser blurs a focused
+ * element the moment it becomes `hidden`: `#filterCancelEditBtn` lives inside the edit banner that
+ * leaving edit mode hides, and `#filterResetBtn` hides *itself* once 恢复默认 has dropped the
+ * override it existed for. `activeElement` then falls to `<body>`, and the dialog's Tab trap only
+ * sees keydowns that bubble to the modal — the next Tab walked out behind the backdrop, where
+ * Enter on 全部刷新 refetched every feed with the dialog still open. Neither button is inside the
+ * two rule lists, so `captureRuleFocus`/`restoreRuleFocus` never covered this path.
+ *
+ * The replacement has to be assigned *after* the `hidden` writes: the browser drops focus at the
+ * assignment itself, so focusing first would be undone by the very next line.
+ */
 function updateFilterFormMode() {
   const editing = ui.editingRule;
+  const active = document.activeElement;
   els.filterSubmitBtn.textContent = editing ? t('filterSaveEdit') : t('filterAddBtn');
-  els.filterEditBanner.hidden = !editing;
-  els.filterResetBtn.hidden = !(editing && editing.builtin && editing.edited);
+  const hideBanner = !editing;
+  const hideReset = !(editing && editing.builtin && editing.edited);
+  // Only while the panel is on screen: `applyI18nIfNeeded` calls this from every render, and a
+  // closed dialog must not pull focus into a control nobody can see.
+  const losingFocus = els.filterModal?.hidden === false
+    && ((hideBanner && active === els.filterCancelEditBtn)
+      || (hideReset && active === els.filterResetBtn));
+  els.filterEditBanner.hidden = hideBanner;
+  els.filterResetBtn.hidden = hideReset;
+  if (losingFocus) els.filterPatternInput.focus();
   if (!editing) {
     els.filterEditLabel.textContent = '';
     return;
@@ -2661,11 +2812,21 @@ function refreshRulePanels() {
 }
 
 function renderFilterRulesList() {
+  // 捕获必须在**任何** `replaceChildren` 之前，空状态分支也不例外。
+  //
+  // 删掉最后一条规则走的就是空状态分支：被删除的那个删除按钮正持有焦点，`replaceChildren`
+  // 把它移出文档，浏览器按 focus fixup 规则把 `activeElement` 修回 `<body>`。而
+  // `trapTabKey` 绑在 `#filterModal` 上——焦点在 `<body>` 时 `keydown` 根本不派发到 modal，
+  // 下一次 Tab 直接走出对话框落到背景页面的「全部刷新」上。所以 `savedFocus` 在函数开头就
+  // 取，空状态分支也要走一遍 `restoreRuleFocus`（它在行不存在时落到 `filterPatternInput`，
+  // 正是「列表空了」该去的地方）。
+  const savedFocus = captureRuleFocus(els.filterRulesList);
   if (state.filterRules.length === 0) {
     const empty = document.createElement('div');
     empty.className = 'filter-rules-empty';
     empty.textContent = t('filterEmptyList');
     els.filterRulesList.replaceChildren(empty);
+    restoreRuleFocus(els.filterRulesList, savedFocus);
     return;
   }
 
@@ -2744,7 +2905,9 @@ function renderFilterRulesList() {
     item.append(toggle, info, delBtn);
     frag.appendChild(item);
   }
-  const savedFocus = captureRuleFocus(els.filterRulesList);
+  // `savedFocus` was taken at the top of the function: the empty-state branch above needs it too,
+  // and a second `captureRuleFocus()` here would read `<body>` after the first one had already been
+  // invalidated by nothing — one capture, one restore per render.
   els.filterRulesList.replaceChildren(frag);
   restoreRuleFocus(els.filterRulesList, savedFocus);
 }
@@ -3424,6 +3587,14 @@ function setRuleControlsBusy(busy) {
       if (busy && el === document.activeElement) continue;
       el.disabled = busy;
     }
+    // 行本身也是编辑入口，而 `disabled` 对 `<div role="button">` 无效——上面那个选择器从来
+    // 没碰到过它。状态改用 `aria-disabled` 表达（对辅助技术可见），行为上的互斥由
+    // `editRuleFromRow` 里的 `savingRules` 守卫保证。不改成真 `<button disabled>`：那会在
+    // 赋值那一刻 blur 掉持有焦点的行，正是第 14 轮 F6 的教训。
+    for (const row of list.querySelectorAll('.filter-rule-item[data-rule-id]')) {
+      if (busy) row.setAttribute('aria-disabled', 'true');
+      else row.removeAttribute('aria-disabled');
+    }
   }
 }
 
@@ -3543,6 +3714,18 @@ function ruleRowFromEvent(e) {
 
 function editRuleFromRow(row, builtin) {
   if (!row) return;
+  // Same guard the submit and delete paths already carry, and it is load-bearing here.
+  //
+  // Entering edit mode is a *form* change, and a rule write in flight will finish by calling
+  // `cancelRuleEdit(true)` — which blanks the form and leaves edit mode. Without this guard the
+  // sequence "edit A → 保存 (write in flight) → click B's row" ended with A's reply wiping the form
+  // the user had just pointed at B, and the next 保存 went down the *create* branch: a rule
+  // appeared in the store that the user never meant to add (measured: 3 rules where 2 existed).
+  //
+  // A guard rather than `disabled`: a row is a `<div role="button">`, where `disabled` does
+  // nothing, and making it a real disabled button would blur the focus it holds — the exact
+  // regression round 14's F6 was about. `aria-disabled` carries the state without moving focus.
+  if (savingRules) return;
   const rule = builtin
     ? getBuiltinFilterRules(state.settings).find((r) => r.id === row.dataset.ruleId)
     : state.filterRules.find((r) => r.id === row.dataset.ruleId);
@@ -3605,9 +3788,34 @@ async function setFilterExempt(articleId, exempt) {
   if (!art) return;
   if (Boolean(art.filterExempt) === exempt) return;
 
+  // Captured *before* the await: the rollback has to restore what the user actually had, and by
+  // the time the reply arrives `art` may already be a different object (see below).
+  const previous = Boolean(art.filterExempt);
   // Registered as an optimistic mark: a reload that snapshots the store before this write
   // lands would otherwise re-hide an article the user just asked to keep.
-  if (!await persistArticleFlags(articleId, { filterExempt: exempt })) return;
+  if (!await persistArticleFlags(articleId, { filterExempt: exempt })) {
+    // This was the only flag write with no rollback, and the one whose absence is most visible:
+    // `persistArticleFlags` puts the mark into `optimisticFlags` *before* awaiting, so a
+    // `storage.onChanged` echo landing in that window makes `reloadState()` → `overlayOptimisticMarks()`
+    // paint `filterExempt: true` onto the freshly loaded rows. When the write is then refused,
+    // `persistArticleFlags` has already dropped the key from `optimisticFlags` — nothing will
+    // overlay it again and nothing undoes it — so the reader kept believing "kept" while the store
+    // still had the rule hiding the article: the card showed 已免过滤, the article appeared in
+    // 全部文章, it vanished from 被过滤, and `#countHidden` dropped to 0, until some unrelated
+    // full reload happened to correct it.
+    //
+    // The rollback goes on the **live** record, for the same reason as `toggleArticleRead` /
+    // `toggleArticleStar`: a reload during the await replaced `state.articles` and rebuilt
+    // `articleById`, so `art` may be an orphan and writing to it changes nothing the UI reads.
+    const liveArt = articleById.get(articleId) || art;
+    applyFlag(liveArt, 'filterExempt', previous);
+    // `filterExempt` decides `isArticleHidden()`, so the card has to re-decide whether it belongs
+    // in this view at all and `#countHidden` has to go back — a repaint, not a flag patch.
+    builtinHitsCache = null;
+    rebuildIndexes();
+    renderAll(false);
+    return;
+  }
   applyFlag(art, 'filterExempt', exempt);
   // The only flag that changes a built-in rule's hit count: a kept article is never counted.
   builtinHitsCache = null;
@@ -3765,10 +3973,6 @@ on(els.markAllReadBtn, 'click', async () => {
     updateSidebarCounts();
     renderArticleList();
     renderReaderPane(false).catch(() => {});
-    // Say it out loud. In the unread view this empties the list, and `#listCount` is written as
-    // an empty string in an empty section — so the only live region goes silent and a screen
-    // reader user gets no confirmation that the action happened at all.
-    showToast(t('markAllReadDone', { n: unreadIds.length }));
     let res;
     try {
       res = await sendMessage({ type: 'MARK_ARTICLES_READ', articleIds: unreadIds });
@@ -3779,7 +3983,22 @@ on(els.markAllReadBtn, 'click', async () => {
     // `changed: 0` alone is not a failure — it also means every one of those rows was already
     // read, which is a no-op, not a refusal. Only "none of the ids exist any more" leaves the
     // optimistic repaint above showing a state the store does not have.
-    if (!res?.ok || res.found === 0) await reportWriteFailure();
+    if (!res?.ok || res.found === 0) {
+      await reportWriteFailure();
+      return;
+    }
+    // Announced **after** the write is confirmed, not before it was sent.
+    //
+    // The reason it used to be announced early is still valid: in the unread view this empties the
+    // list, and `#listCount` is written as an empty string in an empty section — so the only live
+    // region goes silent and a screen reader user gets no confirmation that the action happened.
+    // What was wrong was the *order*. `#toast` is `role="status" aria-live="polite"`, so two
+    // `textContent` writes are two separate announcements, and a refused write produced "已把 5 篇
+    // 标为已读" followed by "操作失败，请稍后重试" — a screen reader user was told it succeeded and
+    // then told it failed, for one click. A sighted user never saw the first one (the second
+    // replaced it), which is exactly why it survived: the defect only exists for the audience that
+    // cannot see the toast being overwritten.
+    showToast(t('markAllReadDone', { n: unreadIds.length }));
   }
 });
 
@@ -4025,6 +4244,23 @@ on(els.settingFontSize, 'change', () => {
   applyFontSize(els.settingFontSize.value);
 });
 
+/**
+ * Show the retention clamp in the field itself, as soon as the user leaves it.
+ *
+ * `formRetentionLimit` silently maps anything outside `[20, 200]` onto the nearest bound, and the
+ * save path then diffs that clamped number against the *already clamped* baseline. So when the
+ * stored value sits on a bound, typing a value beyond it clamps back to the same number, the patch
+ * comes out empty, and the dialog closed reporting success while the typed number was dropped
+ * without a word (measured: stored 200, typed 999, nothing sent, field back to 200 on reopen).
+ * Writing the clamp back at `change` time makes the correction visible where it happens, and needs
+ * no new message key — the number input already carries `min`/`max`.
+ */
+on(els.settingMaxArticles, 'change', () => {
+  const raw = els.settingMaxArticles.value;
+  const clamped = String(formRetentionLimit(raw));
+  if (raw.trim() !== clamped) els.settingMaxArticles.value = clamped;
+});
+
 on(els.saveSettingsBtn, 'click', async () => {
   const nextSettings = {
     fontSize: els.settingFontSize.value,
@@ -4064,6 +4300,13 @@ on(els.saveSettingsBtn, 'click', async () => {
   if (Object.keys(patch).length === 0) {
     // Nothing to save: close without a write, so an idle "保存" cannot clobber anything.
     hideModal('settingsModal');
+    // …but closing has a second job, exactly like `closeModal()`: while this dialog is open
+    // `renderAllUnsafe` deliberately skips re-applying the stored font size and content width, so
+    // the pane is showing the *preview*. If another context changed one of them meanwhile, nothing
+    // else will ever paint it: the dialog closed on the stored value while the pane kept the old
+    // one until some unrelated render happened. (Measured: stored `large`, reader class
+    // `font-medium`, and it stayed that way.) Same call as the Esc / 取消 / backdrop path.
+    restoreSettingsPreview();
     return;
   }
   savingSettings = true;
@@ -4100,6 +4343,24 @@ on(els.saveSettingsBtn, 'click', async () => {
 });
 
 on(els.clearReadBtn, 'click', async () => {
+  // This is the only irreversible bulk delete in the reader, so it gets the same second look
+  // 取消订阅 already gets — and 取消订阅 is the *recoverable* one of the two (subscribe again).
+  //
+  // `clearReadArticles()` writes a tombstone for every row it drops, which is exactly what makes
+  // the cleanup stick: the next refresh will not re-fetch them. There is no undo, the button is
+  // `btn-danger` and sits next to 保存, and one stray click is permanent data loss.
+  //
+  // The count goes into the prompt because it is the one thing the user needs before deciding, and
+  // it is computed from the same predicate the worker uses (`!read || pinned` in
+  // `clearReadArticles`, `isPinnedArticle` here), so the number shown is the number that will go.
+  // A zero count returns early: a confirm dialog asking about "0 articles" is noise, and it also
+  // avoids the pointless "已清理 0 篇" toast afterwards.
+  const removable = state.articles.filter((a) => a.read && !isPinnedArticle(a)).length;
+  if (removable === 0) {
+    showToast(t('clearReadNone'));
+    return;
+  }
+  if (!window.confirm(t('confirmClearRead', { n: removable }))) return;
   const res = await sendMessage({ type: 'CLEAR_READ_ARTICLES' });
   if (!res?.ok) {
     await reportWriteFailure();

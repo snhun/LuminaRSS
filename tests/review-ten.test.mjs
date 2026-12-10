@@ -427,9 +427,20 @@ const ATOM = 'xmlns="http://www.w3.org/2005/Atom"';
 // while it was open looked "different" and was written back with the stale form value — the same
 // clobbering, through a different door. `tests/review-thirteen-ui.dom.test.mjs` pins the
 // behaviour; this section pins the shape.
+//
+// The window is **structural**, not a character count. It used to be `+ 2400`, which silently
+// stopped covering the handler the moment a later round lengthened it: round 15's fix for "an
+// empty patch closed the dialog without restoring the preview" added a comment and one call, and
+// `UPDATE_SETTINGS', settings: patch` fell from offset ~2100 to 2934 — outside the window, so the
+// assertion failed on a *correct* handler. A fixed budget can only ever be wrong in one direction,
+// and it fails by accusing the wrong thing. Ending the slice at the next top-level `on(els.` keeps
+// it to exactly this handler however long it grows.
 {
   const src = fs.readFileSync(path.join(ROOT, 'src/reader.js'), 'utf8');
-  const save = src.slice(src.indexOf('on(els.saveSettingsBtn'), src.indexOf('on(els.saveSettingsBtn') + 2400);
+  const start = src.indexOf('on(els.saveSettingsBtn');
+  assert.ok(start > 0, 'premise: the save handler exists');
+  const next = src.indexOf('\non(els.', start + 1);
+  const save = src.slice(start, next > 0 ? next : src.length);
   assert.match(save, /const patch = \{\}/, 'the save builds a patch');
   assert.match(save, /if \(value !== baseline\[key\]\) patch\[key\] = value/, 'of the keys that differ from what the form opened with');
   assert.match(src, /settingsFormSnapshot = \{/, 'and the form values are snapshotted when the dialog opens');
@@ -456,10 +467,23 @@ const ATOM = 'xmlns="http://www.w3.org/2005/Atom"';
 
 // Every other refused write reloads the store; this branch only toasted, leaving the cards
 // painted "read" while the toolbar badge (computed from the store) still counted them unread.
+//
+// Same structural window as section 19, and for the same reason: this used to be `+ 3200`, which
+// covered the give-up *branch* only while the branch was short. The marker
+// `readFlushRetries >= READ_FLUSH_MAX_RETRIES` sat at offset 2895 of that window and the branch's
+// `reloadState()` call at 3200+ — so the slice was cut 305 characters in, and the assertion failed
+// on a branch that does exactly what it is asked to. A character budget measures the *comment
+// volume* of whatever happens to be above the line it cares about; ending the slice at the next
+// top-level declaration measures the thing itself.
 {
   const src = fs.readFileSync(path.join(ROOT, 'src/reader.js'), 'utf8');
-  const flush = src.slice(src.indexOf('async function flushPendingReads'), src.indexOf('async function flushPendingReads') + 3200);
+  const start = src.indexOf('async function flushPendingReads');
+  assert.ok(start > 0, 'premise: flushPendingReads exists');
+  const after = src.slice(start + 10);
+  const nextDecl = after.search(/\n(?:async function |function |const |let |on\(|export )/);
+  const flush = src.slice(start, nextDecl > 0 ? start + 10 + nextDecl : src.length);
   const giveUp = flush.slice(flush.indexOf('readFlushRetries >= READ_FLUSH_MAX_RETRIES'));
+  assert.ok(giveUp.length > 0, 'premise: the give-up branch exists');
   assert.match(giveUp, /reloadState\(\)/, 'the abandoned batch is rolled back to the store\'s truth');
   assert.match(giveUp, /readFlushFailed/, 'while keeping the specific wording');
 }

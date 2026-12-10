@@ -399,6 +399,19 @@ const NAMESPACE_URIS = {
   media: 'http://search.yahoo.com/mrss/',
 };
 
+// 前缀声明的数量上限，以及每个常规名最多派生一个别名（见 `withNamespaceAliases`）。
+//
+// 一条 `xmlns:cN="…"` 只要 52 字节，而它派生出的每个别名都让 `firstTag` 对**每个条目**多做一遍
+// `extractTags` 全文扫描：单条目代价 O(别名数)，整文档 O(别名数 × 条目数)，两个量都由攻击者控制
+// 且都在同一个 5 MB 下载预算里。实测（1000 条目 = MAX_ITEMS_PER_FEED）：别名 0 个 8 ms、5000 个
+// 2.5 s、40000 个 29 s；把 5 MB 填满（88000 条声明）76.4 s，而同样大小的无别名文档 21 ms。
+//
+// 一份真实订阅源不会声明 8 个以上的已知命名空间前缀，所以这是硬上限而不是启发式。
+const MAX_NAMESPACE_PREFIXES = 8;
+
+// 只有这四个 URI 能派生别名，绑定到其它 URI 的声明永远不会被用到，因此根本不必存进 Map。
+const ALIASABLE_URIS = new Set(Object.values(NAMESPACE_URIS));
+
 // `xmlns:PREFIX="URI"` — one linear scan per document.
 //
 // The prefix run is bounded and the value must be quoted, for the same reason `ATTR_RE` is
@@ -408,11 +421,23 @@ const NAMESPACE_URIS = {
 const XMLNS_RE = /xmlns:([a-zA-Z_][\w.-]{0,64})[ \t\n\r\f]{0,8}=[ \t\n\r\f]{0,8}(?:"([^"]*)"|'([^']*)')/g;
 
 /**
- * Prefix -> namespace URI, from the document's own declarations.
+ * Prefix -> namespace URI, from the document's own declarations, capped and de-noised.
  *
  * Scanned on the **CDATA-masked** text: a declaration quoted inside a CDATA body is text, not
  * markup, and must not be able to re-point a namespace. First declaration wins, which for a
  * normal feed is the root element's — the one that applies to the whole document.
+ *
+ * Only declarations that can actually become an alias are kept (a known namespace URI), and
+ * **at most one prefix per URI** — `withNamespaceAliases` uses one alias per conventional name,
+ * so a second spelling of the same namespace is dead weight that only costs another whole-block
+ * scan per item. That also makes the map's size a constant (the four aliasable URIs) instead of a
+ * function of the document, which is the whole point: this map is the multiplier in the
+ * aliases × items cost. `MAX_NAMESPACE_PREFIXES` stays as a backstop.
+ *
+ * Per-URI rather than a flat "first N declarations": with a flat cap, a hostile document could
+ * spend the whole budget on one namespace (`xmlns:c0…c7` all bound to the content module) and
+ * starve the Dublin Core alias that a legitimate neighbour needs. A real feed that declares both
+ * keeps both, whatever order it declares them in.
  *
  * @param {string} masked document with CDATA replaced by placeholders
  * @returns {Map<string, string>}
@@ -420,11 +445,16 @@ const XMLNS_RE = /xmlns:([a-zA-Z_][\w.-]{0,64})[ \t\n\r\f]{0,8}=[ \t\n\r\f]{0,8}
 function collectNamespacePrefixes(masked) {
   const prefixes = new Map();
   if (!masked || !masked.includes('xmlns:')) return prefixes;
+  const takenUris = new Set();
   XMLNS_RE.lastIndex = 0;
   let match;
   while ((match = XMLNS_RE.exec(masked)) !== null) {
+    const prefix = match[1];
     const uri = (match[2] ?? match[3] ?? '').trim();
-    if (uri && !prefixes.has(match[1])) prefixes.set(match[1], uri);
+    if (!uri || prefixes.has(prefix) || !ALIASABLE_URIS.has(uri) || takenUris.has(uri)) continue;
+    if (prefixes.size >= MAX_NAMESPACE_PREFIXES) break;
+    takenUris.add(uri);
+    prefixes.set(prefix, uri);
   }
   return prefixes;
 }
@@ -443,6 +473,13 @@ function collectNamespacePrefixes(masked) {
  * `['published', 'updated', 'dc:date', 'dcterms:date']`, and `updated` still beats a
  * `dcterms:date` the way it beat `dc:date`.
  *
+ * **At most one alias per conventional name.** Every alias costs one whole-block `extractTags`
+ * scan per item, and a document can declare an unbounded number of prefixes for the same URI, so
+ * "one alias per declaration" made the parse linear-in-declarations times items — both attacker
+ * controlled, both inside the same 5 MB budget (see `collectNamespacePrefixes`). The first
+ * non-conventional prefix bound to the URI is the one kept — document order, so the choice is
+ * deterministic and a feed that declares `xmlns:c` once behaves exactly as before.
+ *
  * @param {string[]} tagNames conventional names, in precedence order
  * @param {Map<string, string>} prefixes the document's declarations
  * @returns {string[]} the same list, with aliases appended in place
@@ -459,7 +496,10 @@ function withNamespaceAliases(tagNames, prefixes) {
     if (!uri) continue;
     const localName = tagName.slice(colon + 1);
     for (const [prefix, boundUri] of prefixes) {
-      if (boundUri === uri && prefix !== conventional) expanded.push(`${prefix}:${localName}`);
+      if (boundUri === uri && prefix !== conventional) {
+        expanded.push(`${prefix}:${localName}`);
+        break;
+      }
     }
   }
   return expanded;
@@ -759,9 +799,17 @@ function parseDateInfo(dateStr) {
   // reading is UTC (appending `Z`, because a bare `…T10:00` is local time by specification and
   // would reintroduce the same dependence). Only this exact shape is rewritten: `… 10:00 +0800`
   // and `… 10:00Z` already name an instant and keep it.
-  const spaceForm = /^\d{4}-\d{2}-\d{2}[ \t]+\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?$/.test(s)
-    ? `${s.replace(/[ \t]+/, 'T')}Z`
-    : '';
+  //
+  // **Both** no-zone shapes, `T` as well as space. The separator was the whole difference: the
+  // space form was normalised and the `T` form — the one RFC 3339 actually prescribes, and the
+  // one every generator emits — fell straight through to `Date.parse`, which reads a bare
+  // `2024-03-04T10:00:00` as *local* time. Measured across zones: 10:00Z in UTC, 02:00Z in
+  // Asia/Shanghai, 15:00Z in America/New_York — the same ±14 h spread, and the same
+  // re-keying/sorting damage, for a one-character difference in the document. The `$` anchor is
+  // what keeps this honest: an offset or `Z` after the time does not match, so those three forms
+  // are still handed to `Date.parse` verbatim.
+  const zoneLess = /^(\d{4}-\d{2}-\d{2})(?:[ \t]+|T)(\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?)$/i.exec(s);
+  const spaceForm = zoneLess ? `${zoneLess[1]}T${zoneLess[2]}Z` : '';
   let parsed = spaceForm ? Date.parse(spaceForm) : Date.parse(s);
   if (!Number.isFinite(parsed) && !spaceForm && /^\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}/.test(s)) {
     parsed = Date.parse(s.replace(/\s+/, 'T'));
@@ -1079,8 +1127,16 @@ function formatAtomContent(tag, restore = (text) => text) {
   // `html`, `text/html` and the XHTML media type carry markup; `tag.text` is already
   // entity-decoded, which is exactly the HTML the author meant.
   if (type === 'html' || type === 'text/html' || type === 'application/xhtml+xml') return text;
-  // `text` is the spec default, and `text/plain` (and any other text/*) is text by definition.
-  return `<p>${escapePlainText(text)}</p>`;
+  // `text` is the spec default (RFC 4287 §4.1.3.3), and `text/plain` (and any other text/*) is
+  // text by definition.
+  //
+  // An empty body returns `''`, not `"<p></p>"`. The caller's fallback is
+  // `formatAtomContent(...) || (contentSrc ? link : '')`, and `"<p></p>"` is a *non-empty*
+  // string — truthy — so the fallback never ran. That made the most common spelling of an
+  // out-of-line body the one that lost it: RFC 4287 §4.1.3.2 keeps `<content src="…"/>` empty
+  // and §4.1.3.3 makes `type` default to `text`, so `<content src="…"/>` with no `type` (and the
+  // explicit `type="text"` spelling) rendered as an empty article, while `type="html"` worked.
+  return text ? `<p>${escapePlainText(text)}</p>` : '';
 }
 
 /**
@@ -1190,8 +1246,23 @@ function pickAlternateLink(links) {
   return links.find((link) => !relsOf(link).some((rel) => NON_ARTICLE_RELS.has(rel))) || null;
 }
 
-function parseAtom(xml, feedUrl, maxItems, idBase) {
-  const { masked, restore } = maskCdata(stripXmlComments(xml));
+/**
+ * @param {string} xml the document, already namespace-stripped; **masked** when the caller
+ *   inherited a mask
+ * @param {string} feedUrl
+ * @param {number} maxItems
+ * @param {string} idBase
+ * @param {(text: string) => string} [inheritedRestore] the restorer that belongs to `xml` when
+ *   `xml` is already CDATA-masked (see `stripNamespacePrefix`)
+ */
+function parseAtom(xml, feedUrl, maxItems, idBase, inheritedRestore) {
+  // 遮罩是**成对**的：谁遮的，谁负责还原。带前缀的 Atom 由 `stripNamespacePrefix` 先遮罩再改写
+  // 标签名，那份遮罩必须一路带到这里，否则还原发生在改写之后、重新遮罩之前，CDATA 标记已经没了
+  // ——`parseAtom` 再遮一次等于什么都没遮，正文里 `</entry>`、`<link>`、`<title>` 全部被当成
+  // 真标记（见 `stripNamespacePrefix`）。没有继承遮罩时行为逐字节不变。
+  const { masked, restore } = inheritedRestore
+    ? { masked: xml, restore: inheritedRestore }
+    : maskCdata(stripXmlComments(xml));
   const firstEntryIdx = masked.search(/<entry(?=[\s/>])/i);
   // Kept *masked* while tags are read: a `<link>`/`<title>` inside a CDATA subtitle is text,
   // and restoring the region first made it overwrite the feed's own fields (see `maskCdata`).
@@ -1561,23 +1632,42 @@ function findRootElement(text) {
  * 1.0 does not need this — its channel and item elements are already unprefixed, and its `dc:`
  * prefixes are separate namespaces that must keep their prefixes to stay distinct from the
  * unprefixed equivalents.
+ *
+ * **Returns the mask, not the restored text.** This function has to mask CDATA sections anyway
+ * (a post *about* markup must survive the rewrite), and the rewrite is only a rename of tag
+ * names — so the mask is still valid for the document it returns. Restoring here and re-masking
+ * inside `parseAtom` is what broke the mask: the restored text no longer contains
+ * `<![CDATA[` / `]]>`, so the second mask had nothing to hide and every boundary/`<link>`/`<title>`
+ * inside a CDATA body became real markup again. A post about `</entry>` was truncated at that
+ * literal, a CDATA `<link rel="alternate">` hijacked the entry's own link (and with it the item
+ * id, which points at the hijacked host), and a CDATA `&amp;lt;b&amp;gt;` was entity-decoded a
+ * second time into `<b>`.
+ *
+ * The comment strip happens *here*, before the mask, so this path sees exactly the text
+ * `parseAtom`'s own `maskCdata(stripXmlComments(xml))` would have produced. The other order (mask
+ * first) would leave comments in the masked text for `parseAtom` to scan.
+ *
+ * @param {string} xml document
+ * @param {string} prefix the root element's prefix, or '' when there is none
+ * @returns {{masked: string, restore: (text: string) => string}|null} the renamed document and
+ *   the restorer that belongs to it, or null when no rewrite was needed
  */
 function stripNamespacePrefix(xml, prefix) {
-  if (!prefix) return xml;
+  if (!prefix) return null;
   // CDATA sections are masked first, so a post *about* markup survives.
   //
   // The rewrite used to run on the raw document, so `content_html` reading
   // `A post about <atom:entry> tags` was rewritten to `A post about <entry> tags` — the reader
   // silently edited the author's text (and the same happened inside any attribute value). Masking
   // keeps CDATA verbatim while the tags around it are still normalised.
-  const { masked, restore } = maskCdata(xml);
+  const { masked, restore } = maskCdata(stripXmlComments(xml));
   // `escapeTagName`, not the raw prefix: an NCName may contain `.` (and `-`), and this string
   // comes verbatim from the root element's name. `<a.b:feed>` compiled to `/<(\/?)a.b:/`, whose
   // `.` matches *any* character, so the rewrite also stripped `<axb:title>` and `<axb:link>` — a
   // foreign namespace's elements became the feed's own title and every entry's link, which
   // re-pointed the whole subscription (and, through the link, every article id).
   const open = new RegExp(`<(/?)${escapeTagName(prefix)}:`, 'gi');
-  return restore(masked.replace(open, '<$1'));
+  return { masked: masked.replace(open, '<$1'), restore };
 }
 
 /**
@@ -1606,7 +1696,10 @@ export function parseFeed(rawText, feedUrl = '', maxItems = MAX_ITEMS_PER_FEED, 
   }
   const { format, prefix } = detectFeedFormat(trimmed);
   if (format === 'atom') {
-    return parseAtom(stripNamespacePrefix(trimmed, prefix), feedUrl, limit, idBase);
+    const stripped = stripNamespacePrefix(trimmed, prefix);
+    return stripped
+      ? parseAtom(stripped.masked, feedUrl, limit, idBase, stripped.restore)
+      : parseAtom(trimmed, feedUrl, limit, idBase);
   }
   if (format === 'rss') return parseRss(trimmed, feedUrl, limit, idBase);
   throw new Error('Unsupported feed format (expected RSS, Atom, or JSON Feed)');

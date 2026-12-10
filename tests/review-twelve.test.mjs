@@ -222,19 +222,29 @@ console.log('review-twelve: parser block strips, typed feed titles, date determi
   const newYork = runIn('America/New_York');
   const kiritimati = runIn('Pacific/Kiritimati');
   assert.equal(utc[0], Date.UTC(2024, 2, 4, 10, 0, 0), 'the space form is read as UTC');
-  // Only the three zone-declaring forms are asserted across zones; index 3 is a no-zone `T` form
-  // and is deliberately local time (see below).
+  // All four forms are asserted across zones, index 3 included.
+  //
+  // Index 3 used to be excluded, with the comment "a no-zone `T` form stays local time". That was
+  // pinning the defect, not the fix: `2024-03-04T10:00:00` declares no zone either, so it names
+  // no instant any more than the space form does — and the repair that normalises the space form
+  // only matched `[ \t]+` as the separator, so the `T` spelling (the one RFC 3339 prescribes)
+  // went straight to `Date.parse`, which reads a zone-less ISO date-time as *local* time. Same
+  // feed, same instant, ±14 h apart depending on where the reader runs: 10:00Z in UTC, 02:00Z in
+  // Asia/Shanghai, 15:00Z in America/New_York. The original intent of this assertion was "the
+  // fix must not brute-force every date to UTC" — that is still checked, by the three
+  // zone-declaring forms below keeping their own instants.
+  //
+  // "No zone designator ⇒ read as UTC" is the only deterministic reading, for exactly the reason
+  // given for the space form above: the value carries no offset, so it does not identify an
+  // instant; picking the reader's local zone makes the stored timestamp — and therefore the item
+  // id, the sort order and retention — depend on where the reader happens to run.
   for (const [label, values] of [['Asia/Shanghai', shanghai], ['America/New_York', newYork], ['Pacific/Kiritimati', kiritimati]]) {
-    assert.deepEqual(values.slice(0, 3), utc.slice(0, 3), `${label} reads the same instant`);
+    assert.deepEqual(values, utc, `${label} reads the same instant for every form`);
   }
   // An explicit offset already names an instant and must keep it.
   assert.equal(utc[1], Date.UTC(2024, 2, 4, 2, 0, 0), 'an explicit +0800 offset is honoured');
   assert.equal(utc[2], Date.UTC(2024, 2, 4, 10, 0, 0), 'and so is a trailing Z');
-  // A no-zone `T` form is local time by specification and is deliberately left alone; the point
-  // of the assertion is that it stays *different* between zones, so the fix did not simply
-  // rewrite every date to UTC.
-  assert.notEqual(newYork[3], shanghai[3], 'a no-zone T form stays local time');
-  assert.equal(utc[3], Date.UTC(2024, 2, 4, 10, 0, 0), 'which in UTC happens to read as 10:00Z');
+  assert.equal(utc[3], Date.UTC(2024, 2, 4, 10, 0, 0), 'a no-zone T form is read as UTC too, not as local time');
 }
 
 console.log('review-twelve: OPML folders, host:port addresses');
@@ -706,6 +716,14 @@ console.log('review-twelve: UI — named controls, focus hand-off, released memo
 // un-starring in 我的收藏 (or keeping a filtered article) detached the node the user had just
 // activated and focus fell to `<body>` — the next Tab restarted at the top of the page, where
 // Enter lands on 全部刷新.
+//
+// Round 15 added a second landing spot — `#searchInput`, for the case where the operation empties
+// the list and there is no first card left to take the focus — and hoisted the lookup both
+// branches now need into one `listFallbackFocus()` helper. The assertion used to demand the
+// *inline* `els.articleList.querySelector('.article-card[data-article-id]')?.focus?.(…)` spelling,
+// so the refactor failed it even though the behaviour is unchanged and strictly wider. It now
+// asserts the two things that actually matter: the card branch delegates to the shared fallback,
+// and that fallback still reaches for the first surviving card.
 {
   const src = read('src/reader.js');
   const cardBranch = src.slice(
@@ -715,8 +733,23 @@ console.log('review-twelve: UI — named controls, focus hand-off, released memo
   assert.ok(cardBranch.length > 0, 'premise: the card focus branch exists');
   assert.match(
     cardBranch,
-    /else \{\s*\/\/[\s\S]*?els\.articleList\.querySelector\('\.article-card\[data-article-id\]'\)\s*\?\.focus\?\.\(\{ preventScroll: true \}\)/,
+    /else \{[\s\S]*?listFallbackFocus\(\)/,
+    'a card that removed itself hands focus on through the shared fallback'
+  );
+  const helper = src.slice(
+    src.indexOf('const listFallbackFocus'),
+    src.indexOf('const listFallbackFocus') + 400
+  );
+  assert.ok(helper.length > 0, 'premise: the shared fallback exists');
+  assert.match(
+    helper,
+    /els\.articleList\.querySelector\('\.article-card\[data-article-id\]'\)\s*\|\|\s*els\.searchInput/,
     'a card that removed itself hands focus to the first surviving card'
+  );
+  assert.match(
+    helper,
+    /\?\.focus\?\.\(\{ preventScroll: true \}\)/,
+    'and the fallback focuses without scrolling, so the list does not jump'
   );
 }
 

@@ -56,24 +56,46 @@ export function decodeResponseBytes(bytes, contentType = '') {
   // the ASCII half, and `parseFeed` reported "不支持的格式" for a valid feed. The other prefixes
   // cleared the bar by luck: `<?xml version="1.0"?>…` and `<rss><channel>…` measure 32 and 30.
   //
-  // A count relative to the window's own length is fragile in the same way, so the test is now
-  // parity against parity — the one comparison that does not depend on how much ASCII the prefix
-  // happens to contain. In UTF-16LE the odd count dominates and the even count is 0; in UTF-16BE
-  // the reverse; in ASCII, UTF-8, GBK or Shift_JIS neither parity dominates (a NUL there is a
-  // stray byte, at most a couple of them). Requiring 4:1 *and* at least 4 occurrences is what
-  // keeps a body with one or two embedded NULs from being re-read as UTF-16: measured 1 odd / 0
-  // even for a single stray NUL, which fails both halves of the test.
+  // Parity against parity was the next attempt, and it is wrong in the same direction: it assumes
+  // the even count is 0 in UTF-16LE. It is not. Every BMP character `U+xx00` stores its zero *low*
+  // byte at an even index, and those characters are ordinary Chinese: 一 U+4E00, 需 U+9700,
+  // 退 U+9000, 最 U+6700. A measured 92-character Chinese sentence contained 9 of them (9.8%), so
+  // the ratio fell to 72:18 = 4.0:1 and `odd > even * 4` was false. The same sentence at twice the
+  // length measured 3.28:1 and failed too, while a shorter copy (6.56:1) passed — the same feed
+  // decoded or did not depending only on how much prose it carried. No count-based threshold can
+  // be right here, because the ratio is a property of the *text*, not of the encoding.
+  //
+  // So the byte statistics are no longer the decision. They only decide *whether to try*: a NUL in
+  // the window is the one thing UTF-16 always has and ASCII-compatible encodings essentially never
+  // do (GBK, Big5, Shift_JIS and UTF-8 cannot produce 0x00 from a non-NUL character). The verdict
+  // is then the encoding's own answer: a byte order is UTF-16 only if it decodes these bytes
+  // *cleanly* (`fatal` — no lone surrogate, no odd length) into text that actually contains a
+  // markup start (`<` for RSS/Atom, `{` for JSON Feed). That is a structural test, not a
+  // statistical one, so it cannot be tipped by how much CJK a document happens to hold.
+  //
+  // The `<` requirement is also what keeps stray-NUL bodies out. A UTF-8/ASCII body with one
+  // embedded NUL usually *does* decode "cleanly" as UTF-16 — its ASCII bytes pair up into
+  // plausible BMP characters — but those pairs are CJK-range code points, never `<` (0x003C needs
+  // a 0x3C byte followed by a 0x00 byte). Measured on `<rss><channel><title>A</title>…` with byte
+  // 10 zeroed: UTF-16LE yields `眀攀氀㸀…`, no `<`, so the body stays on the normal path.
+  //
+  // Both orders are tried in full rather than on the 512-byte window: a window can cut a surrogate
+  // pair in half, and the resulting lone high surrogate would make the `fatal` decode throw and
+  // hide a genuine UTF-16 body. The extra cost is paid only when a NUL is present, which is the
+  // rare case this branch exists for.
   const nulProbe = bytes.subarray(0, Math.min(bytes.byteLength, 512));
   if (nulProbe.includes(0)) {
-    let oddNul = 0;
-    let evenNul = 0;
-    for (let i = 0; i < nulProbe.length; i += 1) {
-      if (nulProbe[i] !== 0) continue;
-      if (i % 2 === 1) oddNul += 1;
-      else evenNul += 1;
+    for (const order of ['utf-16le', 'utf-16be']) {
+      let text;
+      try {
+        text = new TextDecoder(order, { fatal: true }).decode(bytes);
+      } catch (_) {
+        continue; // Not a valid code-unit stream in this order.
+      }
+      // `{` is not required to be first: a JSON Feed body may carry a leading BOM-derived
+      // character or whitespace, and the decode already proved the byte order.
+      if (text.includes('<') || text.includes('{')) return decodeOr(bytes, order);
     }
-    if (oddNul >= 4 && oddNul > evenNul * 4) return decodeOr(bytes, 'utf-16le');
-    if (evenNul >= 4 && evenNul > oddNul * 4) return decodeOr(bytes, 'utf-16be');
   }
 
   let charset = '';
@@ -141,8 +163,31 @@ export function decodeResponseBytes(bytes, contentType = '') {
   // 16/1 cut inside a character). Comparing the two counts — not a threshold on either — is what
   // keeps both sides working: `valid >= invalid` means the bytes are UTF-8 and only the stragglers
   // are broken.
+  //
+  // The count alone is not enough, though, and this is the part that stayed broken: a GBK pair
+  // whose lead byte falls in 0xC2–0xDF and whose trail byte falls in 0x80–0xBF *is* a valid
+  // two-byte UTF-8 sequence. 1 920 of GBK's 23 940 two-byte characters (8.0%) are in that region,
+  // and they are not obscure ones — 一 为 之 说 也 时 要 去 十 然 小 同 么 学 前 只 没 实 are all
+  // there. A short GBK title built from them measures `valid >= invalid` and was handed back as
+  // mojibake with *zero* replacement characters, so no later heuristic could notice: measured
+  // "小学同学" → "Сѧͬѧ" and "一同前去学校" → "һͬǰȥѧУ", both with `parseFeed` succeeding.
+  //
+  // What separates the two is not a ratio but a *structure*: the valid sequences of a real UTF-8
+  // body that carries CJK are three-byte sequences (CJK starts at U+0800, and U+4E00–U+9FFF needs
+  // three bytes). A GBK pair can only ever satisfy a *two*-byte sequence, because it has exactly
+  // one trail byte; reaching three bytes would need the next GBK character's lead byte to be a
+  // continuation byte, which does not happen in runs. So `multibyteCjk > 0` is the positive
+  // evidence that these bytes are genuinely UTF-8 CJK. Without it the body is ambiguous — a GBK
+  // title made of the 8% lucky characters and a *damaged UTF-8 Latin* body look the same at this
+  // level — and it falls through to the contest below, which can tell them apart.
+  //
+  // That fall-through is why the contest's tie-break is fixed in the same change: `gbBad * 2 >=
+  // lenientBad` refused GB18030 whenever lenient UTF-8 had no replacement character at all
+  // (`0 * 2 >= 0` is true), which is exactly the ambiguous case being routed into it. Requiring
+  // `gbBad > lenientBad` to give up keeps the original intent — do not trade one replacement
+  // character for zero but garbage — without excluding the clean-but-wrong reading.
   const damage = utf8ByteProfile(bytes);
-  if (damage.valid >= damage.invalid) return lenient;
+  if (damage.valid >= damage.invalid && damage.multibyteCjk > 0) return lenient;
 
   let gbText;
   try {
@@ -182,7 +227,17 @@ export function decodeResponseBytes(bytes, contentType = '') {
   //
   // So a GB18030 reading is refused when its CJK characters are *glued* into Latin words: a
   // genuine Chinese body has its CJK in runs, not one character spliced between ASCII letters.
-  if (gbBad * 2 >= lenientBad) return lenient;
+  //
+  // The comparison is `>` rather than `>=` because the `>=` form also rejected GB18030 when
+  // `lenientBad` was 0 — and a body reaching this line with no replacement characters under
+  // lenient UTF-8 is exactly the ambiguous one the profile above routes here (a GBK title built
+  // from the 8% of characters that pair into valid UTF-8). `0 * 2 >= 0` is true, so GB18030 was
+  // excluded before `gluedCjkRatio` ever ran; that function is the one that can actually tell
+  // "Сѧͬѧ" (GBK read as UTF-8, CJK-free, so the GB18030 reading is the right one) from
+  // "Pr閟ident" (Latin-1 text GB18030 happened to pair, CJK glued into a word). A GB18030 reading
+  // that is strictly *dirtier* than lenient UTF-8 still loses, which is the case the old
+  // comparison was written for.
+  if (gbBad > lenientBad) return lenient;
   return gluedCjkRatio(gbText) >= 0.5 ? lenient : gbText;
 }
 
@@ -243,12 +298,20 @@ function countReplacementChars(text) {
  * ASCII bytes (and NUL) are neither valid nor invalid here: they mean the same thing in every
  * encoding this module considers.
  *
+ * `multibyteCjk` counts the valid sequences that are three bytes or longer. That is the
+ * positive evidence for "these bytes really are UTF-8 CJK": CJK lives at U+0800 and above, which
+ * only a three-byte sequence can encode, while a two-byte sequence stops at U+07FF. A GBK pair
+ * has exactly one trail byte, so it can satisfy a two-byte sequence but not a three-byte one —
+ * which is what lets the caller separate a GBK title made of the 8% of characters that pair
+ * into valid UTF-8 from a damaged UTF-8 body.
+ *
  * @param {Uint8Array} bytes
- * @returns {{valid: number, invalid: number}} multi-byte sequence counts
+ * @returns {{valid: number, invalid: number, multibyteCjk: number}} sequence counts
  */
 function utf8ByteProfile(bytes) {
   let valid = 0;
   let invalid = 0;
+  let multibyteCjk = 0;
   const length = bytes.byteLength;
   let i = 0;
   while (i < length) {
@@ -289,13 +352,14 @@ function utf8ByteProfile(bytes) {
     }
     if (complete) {
       valid += 1;
+      if (need >= 2) multibyteCjk += 1;
       i += need + 1;
     } else {
       invalid += 1;
       i += 1;
     }
   }
-  return { valid, invalid };
+  return { valid, invalid, multibyteCjk };
 }
 
 /**

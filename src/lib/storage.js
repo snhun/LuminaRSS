@@ -214,22 +214,32 @@ function mergeGraves(graves, rows, { lowPriority = false } = {}) {
 /**
  * Forget a feed's tombstones. Re-subscribing to a feed the user once cleaned up should show
  * the full current list, not the leftovers of an earlier decision.
+ *
+ * @param {string} feedId
+ * @param {{keep?: boolean}} [options] `keep: true` returns the rows this call *removed* instead of
+ *   the cleared map, so a caller whose follow-up write can still fail can put them back.
+ *   `DELETE_FEED` clears before writing the removal (an MV3 eviction between the two writes must
+ *   not leave a feed that is gone while its tombstones stay), and if that removal then rejects the
+ *   store still has the feed — so the tombstones have to come back or the next refresh re-ingests
+ *   everything the user cleaned up. Only that restore needs the removed rows; every other caller
+ *   reads the result as "what the store holds now", which is what the default keeps returning.
+ * @returns {Promise<object>} the cleared map (default), or the removed rows with `keep: true`
  */
-export function forgetFeedGraves(feedId) {
+export function forgetFeedGraves(feedId, { keep = false } = {}) {
   if (!isNonEmptyString(feedId)) return Promise.resolve({});
   return enqueueStorageWrite(async () => {
     const data = await extApi.storage.local.get('articleGraves');
     const graves = sanitizeArticleGraves(data.articleGraves);
-    let changed = false;
+    const removed = {};
     for (const [id, owner] of Object.entries(graves)) {
       if (owner === feedId) {
+        removed[id] = owner;
         delete graves[id];
-        changed = true;
       }
     }
-    if (!changed) return graves;
+    if (Object.keys(removed).length === 0) return keep ? removed : graves;
     await extApi.storage.local.set({ articleGraves: graves });
-    return graves;
+    return keep ? removed : graves;
   });
 }
 
@@ -1580,8 +1590,15 @@ export async function trimBodyStorage(articles) {
   const measured = await measureStore();
   let used = measured.bytes;
   let presentKeys = measured.keys ? new Set(measured.keys) : null;
-  if (!presentKeys) presentKeys = await getKeysCheaply();
+  // The key listing is bought only once the pass is going to run.
+  //
+  // `getKeysCheaply()` used to sit above this early return, so a store comfortably under target —
+  // the steady state of every install that is not over budget — paid a key listing per refresh
+  // for a pass that then returned 0 without touching a row. The listing is only read inside the
+  // loop below, and the loop cannot start when the store is already at or under target, so
+  // moving it past the return changes no decision and no deletion.
   if (!Number.isFinite(used) || used <= 0 || used <= target) return 0;
+  if (!presentKeys) presentKeys = await getKeysCheaply();
   // One probe tells us whether the API is real: an exact reading is stable and cheap to re-ask,
   // an estimate means we measured the whole store once and must not do it again per pass.
   let exact = false;
@@ -1727,7 +1744,16 @@ export function maintainStorage(articles = null) {
       // Handed back so the caller's badge recompute does not read the store a third time just
       // to find the rules: `updateUnreadBadge` used to re-read *everything* whenever either
       // argument was missing, which is exactly what passing `articles` was meant to avoid.
-      rules = (await extApi.storage.local.get('filterRules')).filterRules;
+      //
+      // `[]` when the key is absent, not `undefined`. `sanitizeFilterRules(undefined)` is already
+      // `[]` — "no stored rules" and "an empty rule table" compile to the same thing — but the raw
+      // `get()` reports the two differently, and the caller forwards whatever it gets. An
+      // `undefined` there made `updateUnreadBadge`'s `if (!articles || !filterRules)` fire and pay
+      // a second whole-store read of the article array for rules that are provably empty: measured
+      // on a freshly installed store (the `filterRules` key does not exist until the first save),
+      // an idle refresh did 4 whole-store reads and 5 `get()`s instead of 3 and 4.
+      const storedRules = (await extApi.storage.local.get('filterRules')).filterRules;
+      rules = sanitizeFilterRules(storedRules);
     } catch (_) {
       // Housekeeping must never break the caller.
     }

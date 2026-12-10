@@ -239,10 +239,26 @@ const read = (rel) => fs.readFileSync(path.join(ROOT, rel), 'utf8');
 // fell to `<body>`, and the next Tab landed on 全部刷新 in the sidebar — Enter there refreshed
 // every feed. Same for deleting a filter rule: the row goes, and a keydown on `<body>` never
 // reaches the dialog's Tab trap, so the next Tab walked out behind the backdrop.
+//
+// The window is the whole `renderArticleList` tail, not `+ 900` from one branch. Round 15 added a
+// second fallback (`#searchInput`, for the case where the operation *empties* the list and there is
+// no first card to land on) and had to hoist the card lookup into a shared `listFallbackFocus()`
+// helper, because the same expression was needed in two branches. The old slice started at
+// `} else if (focusedAction) {` and read 900 characters, so the helper — which now *defines* the
+// `.article-card[data-article-id]` lookup the assertion looks for — sat 1019 characters before the
+// slice began and the assertion failed on a correct handler. Same failure mode as the two fixed
+// windows in `tests/review-ten.test.mjs`: a character budget measures the comment volume above the
+// line it cares about, and a later round can only ever move that line out of range.
 {
   const src = read('src/reader.js');
-  const list = src.slice(src.indexOf('} else if (focusedAction) {'), src.indexOf('} else if (focusedAction) {') + 900);
+  const listStart = src.indexOf('els.articleList.replaceChildren(frag);');
+  assert.ok(listStart > 0, 'premise: the list rebuild is still there');
+  const listEnd = src.indexOf('\nfunction ', listStart);
+  const list = src.slice(listStart, listEnd > 0 ? listEnd : src.length);
+  assert.match(list, /listFallbackFocus/, 'the fallback is one shared helper, not two copies');
   assert.match(list, /\.article-card\[data-article-id\]/, 'focus falls back to the first card');
+  assert.match(list, /els\.searchInput/,
+    'and to the search box when the operation emptied the list, so there is no first card to take');
   const rule = src.slice(src.indexOf('function restoreRuleFocus'), src.indexOf('function restoreRuleFocus') + 900);
   assert.match(rule, /filter-rule-item\[data-rule-id\]/, 'a deleted rule row hands focus to a neighbour');
   assert.match(rule, /els\.filterPatternInput/, 'or to the form');
@@ -281,8 +297,22 @@ const read = (rel) => fs.readFileSync(path.join(ROOT, rel), 'utf8');
   const src = read('src/reader.js');
   const echo = src.slice(src.indexOf('const flagOnly = Boolean(changes.articleFlags)'), src.indexOf('const flagOnly = Boolean(changes.articleFlags)') + 2600);
   assert.ok(!/builtinHitsCache = null/.test(echo), 'a flag echo no longer drops the hit cache');
-  const exempt = src.slice(src.indexOf('async function setFilterExempt'), src.indexOf('async function setFilterExempt') + 700);
+  // The whole function, not `+ 700` from its first line. Round 15 gave `setFilterExempt` the
+  // rollback it was the only flag write to lack, which made the function 2386 characters long and
+  // pushed the success-path `builtinHitsCache = null` past a window that had been sized for a
+  // nine-line function. Third instance of the same shape this round (`review-ten` ×2, `review-twelve`
+  // ×1): a character budget measures the comment volume above the line it wants, and any later
+  // round can only move that line out of range. Ending at the function's own closing brace cannot.
+  const exemptStart = src.indexOf('async function setFilterExempt');
+  assert.ok(exemptStart > 0, 'premise: setFilterExempt exists');
+  const exemptEnd = src.indexOf('\n}\n', exemptStart);
+  const exempt = src.slice(exemptStart, exemptEnd > 0 ? exemptEnd + 3 : src.length);
   assert.match(exempt, /builtinHitsCache = null/, 'the one flag that can change it still does');
+  assert.equal(
+    (exempt.match(/builtinHitsCache = null/g) || []).length,
+    2,
+    'once on the success path and once on the rollback, because `filterExempt` decides the hit count in both'
+  );
 }
 
 /* ================= 15. leaving a search releases the haystack it built ============== */

@@ -54,6 +54,31 @@ function customTitleAttr(feed) {
 }
 
 /**
+ * The attribute that records the salt this store derives item ids from.
+ *
+ * `xmlUrl` is the feed's *current* address (`url`), which follows redirects; `idBase` is the
+ * address the subscription was created with, and `buildItemId()` hashes `${idBase}::${key}`. So
+ * an export that carries only `xmlUrl` loses the salt: re-importing our own file re-keyed every
+ * article of a feed that had ever redirected, which is exactly the "the whole subscription is
+ * stored again under new ids" shape this store tombstones against — and since unsubscribing keeps
+ * pinned (starred) rows, the starred copy of an article survived beside a fresh unread duplicate
+ * of itself.
+ *
+ * Written only when the two differ. A feed that never redirected has `idBase === url`, and
+ * `parseOpml` treats a missing attribute as "no declared salt", so leaving it out there keeps the
+ * export byte-for-byte as compact as it was and keeps every file we ever wrote unchanged.
+ *
+ * Deliberately *not* `normalizeFeedUrl`d: the value is an identity, not an address. Any further
+ * canonicalisation would change the salt and re-key the articles the attribute exists to protect.
+ */
+function idBaseAttr(feed) {
+  const idBase = feed && typeof feed.idBase === 'string' ? feed.idBase.trim() : '';
+  const url = feed && typeof feed.url === 'string' ? feed.url.trim() : '';
+  if (!idBase || idBase === url) return '';
+  return ` luminaIdBase="${escapeXml(idBase)}"`;
+}
+
+/**
  * Parse an OPML document.
  *
  * @param {string} xmlText
@@ -139,6 +164,21 @@ export function parseOpml(xmlText, defaultFolder = '') {
     const legacyUrl = LEGACY_FEED_TYPES.has(outlineType) ? attrs.url : '';
     const xmlUrl = normalizeFeedInputUrl(attrs.xmlurl || legacyUrl);
     const title = (attrs.title || attrs.text || '').trim();
+    // Did this outline *declare* itself a subscription, whatever became of the address?
+    //
+    // `xmlUrl` being empty has three different causes, and the old code treated all three the same
+    // way — as "this is a folder": a genuine folder (no address at all), an outline that declared
+    // an address we refuse (`ftp:`, `javascript:`, one carrying credentials), and a `type="link"`
+    // bookmark whose `url=` is deliberately not a subscription. The last two said "I am an entry"
+    // and were pushed onto `folderStack` anyway, so **every later sibling feed inherited a folder
+    // named after them** — measured: `<outline type="rss" text="Broken" xmlUrl="ftp://x/">` followed
+    // by a good feed put that feed in a folder called "Broken". The feed itself was dropped
+    // silently (which is right); the folder it invented was not.
+    //
+    // A `type="link"` / `"include"` outline keeps its folder meaning: its `url` is a web page or
+    // another OPML file, and an OPML 1.0 bookmark list is exactly what a folder is for.
+    const declaresFeed = Boolean(attrs.xmlurl)
+      || (Boolean(legacyUrl) && LEGACY_FEED_TYPES.has(outlineType));
 
     if (xmlUrl) {
       // One file often lists the same feed twice with and without a trailing slash; treating
@@ -161,6 +201,20 @@ export function parseOpml(xmlText, defaultFolder = '') {
           // `htmlUrl="javascript:alert(1)"` used to be stored as the feed's site and re-pointed
           // every relative link and image of that feed.
           siteUrl: httpSiteUrl(attrs.htmlurl),
+          // The salt this store derives item ids from, when the file declares one (see
+          // `idBaseAttr`). `httpSiteUrl`, not `normalizeFeedInputUrl`: an id salt must round-trip
+          // byte for byte, and repairing or canonicalising it would re-key every article the
+          // attribute exists to protect. A file from another reader has no such attribute, so
+          // `attrs.luminaidbase` is `undefined`, this is `''`, and the importer falls back to
+          // `xmlUrl` exactly as it did before.
+          idBase: httpSiteUrl(attrs.luminaidbase),
+          // The address **as the file wrote it**, before `normalizeFeedInputUrl()` repaired a
+          // missing scheme. `importFeedList` refuses to import an address it had to repair
+          // (`not-a-url` must not become a subscription that can never be fetched), and it can
+          // only tell the two apart from the raw string — which is gone by the time the parser
+          // returns. Without this, every scheme-less junk row in a file arrived at the importer
+          // already shaped like `https://not-a-url/` and the gate passed it.
+          declaredUrl: String(attrs.xmlurl || legacyUrl || '').trim(),
           folder: folderStack[folderStack.length - 1] || defaultFolder,
         });
       }
@@ -177,6 +231,11 @@ export function parseOpml(xmlText, defaultFolder = '') {
       // 但「不入栈」不等于「不需要配对」：显式闭合的订阅源 outline 有一个自己的 `</outline>`，
       // 必须记下来由它自己消费，否则那个标签会去弹文件夹。只对非自闭合的记——自闭合的 outline
       // 没有闭合标签，记了就永远扣不回去。`false` 表示这一层是订阅源，闭合时不碰 `folderStack`。
+      if (!isSelfClosing) nesting.push(false);
+    } else if (declaresFeed) {
+      // Declared a feed, but the address is unusable: dropped, like every other value this parser
+      // cannot honour — and *not* turned into a folder. The `nesting` entry is still pushed so its
+      // own `</outline>` has something to claim and does not pop an outer folder.
       if (!isSelfClosing) nesting.push(false);
     } else if (!isSelfClosing) {
       folderStack.push(title || defaultFolder);
@@ -210,14 +269,14 @@ export function generateOpml(feeds, title = 'Lumina RSS Subscriptions') {
       lines.push(`    <outline text="${escapeXml(folder)}" title="${escapeXml(folder)}">`);
       for (const f of list) {
         lines.push(
-          `      <outline type="rss" text="${escapeXml(f.title)}" title="${escapeXml(f.title)}" xmlUrl="${escapeXml(f.url)}" htmlUrl="${escapeXml(httpSiteUrl(f.siteUrl))}"${customTitleAttr(f)} />`
+          `      <outline type="rss" text="${escapeXml(f.title)}" title="${escapeXml(f.title)}" xmlUrl="${escapeXml(f.url)}" htmlUrl="${escapeXml(httpSiteUrl(f.siteUrl))}"${customTitleAttr(f)}${idBaseAttr(f)} />`
         );
       }
       lines.push('    </outline>');
     } else {
       for (const f of list) {
         lines.push(
-          `    <outline type="rss" text="${escapeXml(f.title)}" title="${escapeXml(f.title)}" xmlUrl="${escapeXml(f.url)}" htmlUrl="${escapeXml(httpSiteUrl(f.siteUrl))}"${customTitleAttr(f)} />`
+          `    <outline type="rss" text="${escapeXml(f.title)}" title="${escapeXml(f.title)}" xmlUrl="${escapeXml(f.url)}" htmlUrl="${escapeXml(httpSiteUrl(f.siteUrl))}"${customTitleAttr(f)}${idBaseAttr(f)} />`
         );
       }
     }

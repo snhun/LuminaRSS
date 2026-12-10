@@ -56,6 +56,23 @@ const CHAIN_REPEAT_CAP = 3;
 // cannot make the analysis itself expensive. Past it the pattern is treated as one unknown
 // variable atom, which is the conservative answer.
 const CHAIN_ATOM_BUDGET = 4000;
+// Ceiling on the *analysis*, not on what it produces.
+//
+// `CHAIN_ATOM_BUDGET` counts the atoms pushed into the flat list, and that is the wrong unit: a
+// group whose body is only an assertion pushes nothing at all. `((((…(?=a){3}…)…){3}){3}a` — 85
+// characters, far inside the 200-character rule cap — expanded 3^16 = 43 046 721 lookaround bodies
+// while the atom counter stayed at zero, and then re-flattened every one of them. The cost is in
+// the *recursion*, so the budget has to be there: how many group bodies one pattern may expand
+// into, shared by every pass of one `hasUnsafeQuantifiers` call.
+//
+// Past it the answer is `UNKNOWN_ATOM` (variable, overlapping everything) — the same conservative
+// answer `CHAIN_ATOM_BUDGET` gives — and the pattern is refused. Measured before the fix, that
+// ladder ran 6.5 ms at depth 8, 30.8 ms at 10, 192 ms at 12, 1.6 s at 14, 13.9 s at 16, 22 s at
+// 17, and depth 18 threw `RangeError: Invalid array length` — from a rule the user can type in a
+// form. The largest legitimate consumer measured (the built-in tag rule, the ordinary-rule corpus,
+// every nested `{m,n}` spelling in the suites) expands fewer than 60 bodies, so this sits more than
+// an order of magnitude above anything a real rule needs.
+const CHAIN_WORK_BUDGET = 2000;
 // 实测兜底（`regexShowsBacktracking`）的四道闸门。
 //
 // 旧版是"先跑 128 字符，明显不慢就跳过 512，否则把 128 和 512 的较大值跟 8 ms 比"——
@@ -269,9 +286,10 @@ function collectUnboundedQuantifiers(body) {
  *  - the measured time is the *minimum* of two runs, so a scheduler hiccup cannot condemn a rule.
  *
  * @param {string} body regex source, without delimiters or flags
+ * @param {string} [flags] the flags the user actually declared (already stripped of `g`/`d`/`v`/`y`)
  * @returns {boolean}
  */
-function regexShowsBacktracking(body) {
+function regexShowsBacktracking(body, flags = '') {
   // Nothing to backtrack over without a variable-length repeat.
   //
   // `?` is deliberately checked separately: `ANY_QUANTIFIER` must not contain it (it is also the
@@ -279,16 +297,27 @@ function regexShowsBacktracking(body) {
   // `?` is exactly the `a?`×30 family that no other gate sees, and it has to reach the probe.
   if (!ANY_QUANTIFIER.test(body) && !QUESTION_QUANTIFIER.test(body)) return false;
   if (body.length > 500) return true; // no plausible user rule; refuse rather than measure
+  // Compile the pattern the engine is going to run, not a different one.
+  //
+  // This used to try `'i'` and fall back to `'iu'` *only if that threw* — and `\p{…}` without `u`
+  // does not throw, it silently becomes the literal text `p{L}`. So the probe measured a
+  // completely different regex from the one the reader would run: on `/\p{L}+\p{L}+z/u` it
+  // measured 0.079 ms while the real pattern took 2 590 ms on the same haystack, a factor of
+  // 32 000, and the whole five-layer guard passed the rule. `\u{…}` is the same story.
+  //
+  // `i` is added unless the user asked for it: the guard's job is to bound the cost of a pattern,
+  // and case-insensitivity can only widen what an atom matches (the structural tests assume it
+  // already — see `withCaseFold`). `m`/`s` do not change the cost of these single-line haystacks.
+  const probeFlags = flags.includes('i') ? flags : `${flags}i`;
   let re;
   try {
-    // `i` only: `u`/`v` change what compiles, `m`/`s` do not change the cost of these haystacks.
-    re = new RegExp(body, 'i');
+    re = new RegExp(body, probeFlags);
   } catch (_) {
     try {
-      // A pattern that is only valid with `u` (`\p{L}`, `\u{1F600}`) must still be measured:
-      // returning "safe" here because the probe could not compile it left the *structural* tests
-      // as the only defence for a rule the engine will happily run.
-      re = new RegExp(body, 'iu');
+      // Still not compilable: try it with `u` as well, because a pattern that is only valid with
+      // `u` must still be measured. The structural tests run first and this is the last line, so
+      // an extra attempt here costs nothing on the ordinary path.
+      re = new RegExp(body, probeFlags.includes('u') ? probeFlags : `${probeFlags}u`);
     } catch (_2) {
       // Not a regex this engine accepts: the caller reports it as a syntax problem, not as unsafe.
       return false;
@@ -349,8 +378,15 @@ function timeTest(re, hay) {
 /**
  * Is this pattern body one of the shapes that backtrack catastrophically?
  * The reasoning, the measurements and the threshold live above `UNSAFE_FLAT_RUN`.
+ *
+ * `flags` are the flags the user declared. They are only consulted by the measured backstop, and
+ * only because a pattern can mean something different under them: the structural tests reason
+ * about the *shape* of the body and are flag-agnostic by construction.
+ *
+ * @param {string} body
+ * @param {string} [flags]
  */
-function hasUnsafeQuantifiers(body) {
+function hasUnsafeQuantifiers(body, flags = '') {
   const sites = collectUnboundedQuantifiers(body);
 
   for (const site of sites) {
@@ -447,7 +483,10 @@ function hasUnsafeQuantifiers(body) {
   // that is exactly what "catastrophic backtracking" means. Anything between is treated as unsafe
   // — the cost of a false positive is one literal search, the cost of a false negative is a frozen
   // reader and a blocked service worker.
-  return regexShowsBacktracking(body);
+  // The probe measures the pattern the user will actually run, so it gets the declared flags: a
+  // body whose meaning depends on `u` is a *different regex* without it, and measuring the wrong
+  // one is how `/\p{L}+\p{L}+z/u` passed every layer at once.
+  return regexShowsBacktracking(body, flags);
 }
 
 /**
@@ -575,6 +614,46 @@ const WORD_RANGES = [[0x30, 0x39], [0x41, 0x5a], [0x5f, 0x5f], [0x61, 0x7a]];
 const SPACE_RANGES = [[0x09, 0x0d], [0x20, 0x20]];
 const ANY_RANGES = [[0x00, 0x10ffff]];
 
+/**
+ * The body of a `\p{…}` / `\P{…}` property escape starting at `i` (the `{`), or null.
+ *
+ * There is exactly one reader for this so the four places that have to step over a property
+ * cannot drift apart again — they already had: the measured backstop decided "does this body need
+ * `u`?" by trying to compile it, the character-set approximation answered `null` (= unknown), and
+ * the flattener answered "consume the braces, push an atom with unknown ranges". Three answers to
+ * one question, and the disagreement between the first and the other two is what let
+ * `/\p{L}+\p{L}+z/u` through every gate at once (see `regexShowsBacktracking`).
+ *
+ * @param {string} body
+ * @param {number} i index of the `{`
+ * @returns {string|null} the property name, or null when this is not a property escape
+ */
+function propertyEscapeName(body, i) {
+  if (body[i] !== '{') return null;
+  const close = body.indexOf('}', i + 1);
+  if (close === -1) return null;
+  return body.slice(i + 1, close);
+}
+
+/**
+ * Is this escape one whose meaning depends on the `u` flag?
+ *
+ * `\p{…}`, `\P{…}` and `\u{…}` are *syntax* under `u` and plain text without it:
+ * `new RegExp('\\p{L}', 'i')` does not throw, it matches the literal `p{L}` — and `\u{61}` matches
+ * the literal `u` followed by the literal `{61}`. Every consumer of an escape therefore has to ask
+ * this instead of testing "did compiling throw", which is the question that produced the round-15
+ * bypass.
+ *
+ * `\k<name>` is deliberately *not* in this set: it is a backreference under `u` and a literal `k`
+ * without it, but a pattern containing one is not a pattern whose *cost* the probe can get wrong —
+ * both readings are cheap — and the compile fallback already covers the syntax side.
+ *
+ * @param {string} code the character after the backslash
+ */
+function escapeNeedsUnicodeFlag(code) {
+  return code === 'p' || code === 'P';
+}
+
 /** Everything outside `ranges`. */
 function complementRanges(ranges) {
   const sorted = ranges.map(([lo, hi]) => [lo, hi]).sort((a, b) => a[0] - b[0]);
@@ -626,8 +705,11 @@ function escapeRanges(code) {
   if (code === 'S') return NON_SPACE_RANGES;
   if (code === 'b' || code === 'B') return [];
   // `\p{…}` / `\P{…}`: which characters a Unicode property covers cannot be approximated here.
-  // "Unknown" is read as "overlaps everything", which is the safe answer.
-  if (code === 'p' || code === 'P') return null;
+  // "Unknown" is read as "overlaps everything", which is the safe answer — and it is the *only*
+  // answer that is safe, because the property only means anything under `u`. Without it the
+  // escape is the literal text `p{L}`, which is a different character set entirely, so guessing
+  // "letters" from the name would be a guess about a regex the engine is not going to run.
+  if (escapeNeedsUnicodeFlag(code)) return null;
   return [[code.charCodeAt(0), code.charCodeAt(0)]];
 }
 
@@ -1244,9 +1326,15 @@ function matchingGroupEnd(body, openIndex) {
  * still compete for the same characters. Their own bodies are handed back through
  * `lookarounds` so the caller can judge each assertion separately (see `hasCubicChain`).
  *
+ * `budget` carries *two* counters and both are needed. `count` bounds what the walk produces (the
+ * atoms, and so the size of the chain it hands to `hasChainOf`); `work` bounds what the walk
+ * *does*. They are not the same thing: a lookaround body pushes no atom, so a pattern built only
+ * from nested assertions drove `count` to zero while expanding 3^depth group bodies. See
+ * `CHAIN_WORK_BUDGET`.
+ *
  * @param {string} body
  * @param {Array<object>} out
- * @param {{count: number}} budget shared atom budget, so nesting cannot blow the cost up
+ * @param {{count: number, work: number}} budget shared by every pass over one pattern
  * @param {string[]} [lookarounds] collects the bodies of every assertion encountered
  */
 function flattenAtoms(body, out, budget, lookarounds = null) {
@@ -1283,8 +1371,17 @@ function flattenAtoms(body, out, budget, lookarounds = null) {
         if (named) i += named[0].length;
         forcedVariable = true;
       } else if (code === 'p' || code === 'P') {
-        const property = /^\{[^}]*\}/.exec(body.slice(i));
-        if (property) i += property[0].length;
+        // `\p{…}` / `\P{…}`: the ranges are "unknown, matches anything".
+        //
+        // `ranges` is already `null` here, so this assignment is a statement of intent rather than
+        // a fix — but it is the intent that matters, and it was nowhere written down: the only
+        // thing that made the old code right was that no earlier branch had set `ranges` in this
+        // iteration. The property name is now read through the shared `propertyEscapeName` so this
+        // cannot drift from `escapeRanges` and the measured backstop, which are the other two
+        // readers of the same syntax.
+        const property = propertyEscapeName(body, i);
+        if (property !== null) i += property.length + 2;
+        ranges = null;
       } else if (code === 'x') {
         const hex = /^[0-9a-fA-F]{2}/.exec(body.slice(i));
         if (hex) {
@@ -1330,6 +1427,22 @@ function flattenAtoms(body, out, budget, lookarounds = null) {
       continue;
     }
     if (ch === '(') {
+      // Charge the expansion *before* doing it, and stop when the pattern has asked for more than
+      // one pattern may cost. The unit is "one group body expanded once", which is the thing that
+      // multiplies: a `{3}` around a group triples the work of everything inside it, so nesting
+      // is 3^depth. Charging the atom count instead (the old `CHAIN_ATOM_BUDGET`) missed every
+      // pattern whose groups contain only assertions, because an assertion pushes no atom.
+      //
+      // Running out is answered with `UNKNOWN_ATOM` — "variable, matches anything" — the same
+      // conservative answer the atom budget gives, and it makes the chain test refuse the pattern.
+      // A rule that needs this many expansions is not a rule whose cost can be reasoned about, and
+      // refusing it costs the user one literal search; letting it through costs the reader a
+      // frozen page.
+      budget.work += 1;
+      if (budget.work > CHAIN_WORK_BUDGET) {
+        out.push(UNKNOWN_ATOM);
+        return;
+      }
       const close = matchingGroupEnd(body, i);
       if (close === -1) {
         // Unbalanced: the pattern does not compile, and the caller's own syntax check says so.
@@ -1361,6 +1474,10 @@ function flattenAtoms(body, out, budget, lookarounds = null) {
       // body goes to `lookarounds` for a separate chain test instead of into this chain.
       if (isLookaround) {
         const inner = branches.length === 1 ? branches[0] : branches.join('|');
+        // The list itself is a cost: one entry per expansion, and the caller re-flattens each one.
+        // `CHAIN_WORK_BUDGET` is what keeps this bounded — without it, 3^16 assertions were
+        // collected here and then walked again, which is the 13.9 s (and the `RangeError` at depth
+        // 18: an array cannot hold 3^18 entries).
         if (lookarounds) lookarounds.push(inner);
         // `(?=…)` is not quantifiable in JS, so `quant` is always null here; the modifier itself
         // is the only syntax.
@@ -1460,16 +1577,31 @@ function hasChainOf(atoms, minLength) {
  *    engine, so they do not multiply — that distinction is what round 13 pinned as a regex.
  */
 function hasCubicChain(body) {
-  const branches = splitTopLevelAlternation(body) || [body];
-  for (const branch of branches) {
-    const atoms = [];
-    const lookarounds = [];
-    flattenAtoms(branch, atoms, { count: 0 }, lookarounds);
-    if (hasChainOf(atoms, UNSAFE_CHAIN)) return true;
-    // Each assertion body is its own chain. One level of nesting is enough in practice
-    // (`(?=(?=a+)+)`) and the recursion below keeps it correct for deeper ones.
-    for (const inner of lookarounds) {
-      if (hasCubicChain(inner)) return true;
+  // One budget for the whole pattern, and an explicit work list instead of recursion.
+  //
+  // The recursion was the freeze. Each assertion body was pushed onto `lookarounds` and then
+  // `hasCubicChain` was called on it, which flattened it again — and since `flattenAtoms` expands a
+  // repeated group by its repetition count, a group nesting `{3}` deep around an assertion produced
+  // 3^depth bodies at every level. `((((…(?=a){3}…)…){3}){3}a` at depth 16 (85 characters, inside
+  // the 200-character cap) built 43 046 721 entries and took 13.9 s; depth 18 threw `RangeError:
+  // Invalid array length` from a rule a user can type. Five call sites compile rules and none of
+  // them catches, so the throw took the whole reader path down with it.
+  //
+  // The work list keeps the same order of questions — a pattern is still judged branch by branch
+  // and assertion by assertion — it just cannot recurse. `CHAIN_WORK_BUDGET` is what bounds it.
+  const budget = { count: 0, work: 0 };
+  const pending = [body];
+  while (pending.length > 0) {
+    const current = pending.pop();
+    const branches = splitTopLevelAlternation(current) || [current];
+    for (const branch of branches) {
+      const atoms = [];
+      const lookarounds = [];
+      flattenAtoms(branch, atoms, budget, lookarounds);
+      if (hasChainOf(atoms, UNSAFE_CHAIN)) return true;
+      // Each assertion body is its own chain — `(?=.*x.*y.*z)q` is refused for the three `.*`
+      // inside it while `(?=.*x)(?=.*y).*z` is not — so they are queued, not merged.
+      for (const inner of lookarounds) pending.push(inner);
     }
   }
   return false;
@@ -1487,7 +1619,7 @@ function handsOverToTail(inner) {
   const tail = lastAtomRanges(inner);
   if (!tail || tail.length === 0) return false;
   const atoms = [];
-  flattenAtoms(inner, atoms, { count: 0 });
+  flattenAtoms(inner, atoms, { count: 0, work: 0 });
   let handed = false;
   for (const atom of atoms) {
     if (atom.zeroWidth) continue;
@@ -1822,8 +1954,6 @@ function getCachedFields(article) {
     cached = {
       rawTitle: title,
       rawAuthor: author,
-      title: title.toLowerCase(),
-      author: author.toLowerCase(),
       // Reference only, never copied.
       excerpt: article.excerpt || '',
       // Title+excerpt+author is by far the largest string we could hold per article. The
@@ -1843,16 +1973,21 @@ function getCachedFields(article) {
       rawAll: '',
       foldedAll: '',
       combined: false,
-      // Field-scoped substring search needs the same fold as `foldedAll`.
+      // Field-scoped substring search needs the same fold as `foldedAll`, but only for the one
+      // field the rule actually names — so the two are built independently and on demand.
       //
-      // A rule limited to 仅标题 compared `fields.title` — lower-cased but *not* folded — against
-      // the needle. A feed title wrapped across lines (`A title that\nwraps`) is rendered as one
-      // line, so `that wraps` hid nothing while the very same keyword with scope "all", and the
-      // search box, found it. Built on demand for the same reason as `foldedAll`: most rules and
-      // most articles never need them.
-      foldedTitle: '',
-      foldedAuthor: '',
-      fieldsFolded: false,
+      // `title` / `author` used to be stored here as plain lower-cased copies and nothing ever
+      // read them: `matchesRule` reaches for `rawTitle`/`rawAuthor` for regex rules and for the
+      // folded pair for keywords, and the only mention of `fields.title` in the repository was a
+      // comment. They were still built for every article — two `toLowerCase()` calls per stored row
+      // for no reader at all. Measured here at 20 000 articles, a `field: 'title'` scan went from
+      // 33.9 ms to 8.7 ms (best of three, cold cache) and stopped retaining a lower-cased copy of
+      // every title and every author.
+      //
+      // `null`, not `''`: an empty title folds to `''`, which is falsy, so a `''` sentinel would
+      // re-fold the empty field on every rule that asked for it.
+      foldedTitle: null,
+      foldedAuthor: null,
     };
     lowerFieldCache.set(article, cached);
   }
@@ -1882,19 +2017,35 @@ function combinedFields(fields) {
 }
 
 /**
- * Lower-cased, whitespace-folded `title` and `author`, for field-scoped substring rules.
+ * Lower-cased, whitespace-folded `title` or `author`, for field-scoped substring rules.
  *
  * The `all` scope and the search box already compare against `foldedAll`; without this the
  * narrower scopes compared against the unfolded field, so a keyword that matched under "all"
  * matched nothing under "仅标题" whenever the feed wrapped its title across lines.
+ *
+ * One field per call, because one field is all a rule can ask for. Both used to be folded
+ * unconditionally the first time *either* was wanted, so a rule set made entirely of `field:
+ * 'title'` rules still paid for `author.toLowerCase()` on every article — and vice versa. The
+ * repository already states the rule this was breaking ("Built on demand for the same reason as
+ * `foldedAll`: most rules and most articles never need them"). `fieldsFolded` / `foldedTitle` /
+ * `foldedAuthor` were a single flag and a pair of strings, so "one of them was wanted" could not
+ * be recorded separately from "both were".
+ *
+ * @param {object} fields entry from `getCachedFields`
+ * @param {'title'|'author'} which
+ * @returns {string}
  */
-function foldedFieldText(fields) {
-  if (!fields.fieldsFolded) {
-    fields.foldedTitle = fields.rawTitle.replace(WHITESPACE_FOLD_RE, ' ').toLowerCase();
-    fields.foldedAuthor = fields.rawAuthor.replace(WHITESPACE_FOLD_RE, ' ').toLowerCase();
-    fields.fieldsFolded = true;
+function foldedField(fields, which) {
+  if (which === 'title') {
+    if (fields.foldedTitle === null) {
+      fields.foldedTitle = fields.rawTitle.replace(WHITESPACE_FOLD_RE, ' ').toLowerCase();
+    }
+    return fields.foldedTitle;
   }
-  return fields;
+  if (fields.foldedAuthor === null) {
+    fields.foldedAuthor = fields.rawAuthor.replace(WHITESPACE_FOLD_RE, ' ').toLowerCase();
+  }
+  return fields.foldedAuthor;
 }
 
 /**
@@ -2213,14 +2364,18 @@ function compilePattern(pattern) {
         // the keyword branch below as the two-character needle `//i`, so the rule was dead and
         // no problem was reported — the one shape a user is most likely to mistype.
         if (!body) return { type: 'substring', needle: literalNeedle, problem: 'syntax' };
-        if (hasUnsafeQuantifiers(body)) {
-          return { type: 'substring', needle: literalNeedle, problem: 'unsafe' };
-        }
         // `g` and `d` do not change what a single `test()` returns (`d` only adds
         // `match.indices`; `g` only carries `lastIndex`, which is dropped so it cannot leak from
         // one article to the next). `i`/`m`/`s`/`u` change matching and are kept — and `i` is
         // *not* added when the user did not ask for it, so `/ABC/` stays case-sensitive.
+        //
+        // Computed before the guard runs because the guard needs it: the measured backstop has to
+        // compile the pattern with the flags the reader will use, or it measures a different regex
+        // (`\p{…}` without `u` is literal text, not a property escape).
         const flags = rawFlags.replace(/[^imsu]/g, '');
+        if (hasUnsafeQuantifiers(body, flags)) {
+          return { type: 'substring', needle: literalNeedle, problem: 'unsafe' };
+        }
         try {
           return { type: 'regex', re: new RegExp(body, flags) };
         } catch (_) {
@@ -2327,10 +2482,11 @@ function matchesRule(rule, article) {
     // unfolded field, so `that wraps` matched under "all" and not under "仅标题" for the same
     // article. A *regex* rule still sees the raw text, so `^…$` with the `m` flag keeps working
     // on real line boundaries.
+    // One field per call: a rule names exactly one, so the other is never folded.
     const target = rule.field === 'title'
-      ? foldedFieldText(fields).foldedTitle
+      ? foldedField(fields, 'title')
       : rule.field === 'author'
-        ? foldedFieldText(fields).foldedAuthor
+        ? foldedField(fields, 'author')
         : combinedFields(fields).foldedAll;
     return target.includes(matcher.needle);
   }

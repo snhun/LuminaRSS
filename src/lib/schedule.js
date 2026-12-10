@@ -43,7 +43,26 @@ export function cooldownMsFor(intervalMinutes) {
 
 /** Stalest first, so a run cut short by the time budget still rotates fairly. */
 export function stalestFirst(feeds) {
-  return [...feeds].sort((a, b) => (a.lastFetched || 0) - (b.lastFetched || 0));
+  // A stamp in the future is not evidence of a recent fetch, it is a stamp we cannot interpret:
+  // `lastFetched` is written with `Date.now()`, so a clock that was set forward and corrected
+  // (NTP, a manual change, a dual-boot timezone accident) leaves one behind. Ranking it by its
+  // raw value parks that feed at the *tail* of every queue — the run's time budget stops before
+  // it, so a feed that keeps trying to refresh looks permanently stale to the rotation.
+  //
+  // Treated as 0 ("never fetched") rather than clamped to `now`, so this agrees with
+  // `selectFeedsForRefresh`, which retries a feed whose stamp is in the future: a feed the
+  // schedule has decided to retry must not simultaneously be ranked as the freshest one. Either
+  // value is safe — 0 only reorders feeds whose stamp is unusable, and the next write replaces it
+  // with a trustworthy one — but they must not disagree.
+  //
+  // `now` is read once per call, not per comparison, so a long list is not sorted against a
+  // moving clock (that would make the comparator inconsistent and the order arbitrary).
+  const now = Date.now();
+  const stamp = (feed) => {
+    const value = Number(feed?.lastFetched) || 0;
+    return value > now ? 0 : value;
+  };
+  return [...feeds].sort((a, b) => stamp(a) - stamp(b));
 }
 
 /**
@@ -77,7 +96,16 @@ export function selectFeedsForRefresh(
     // It must not override the user: pressing "refresh all" on a feed that failed five times
     // used to fetch nothing at all and answer `{ ok: true, newCount: 0 }`, so the button looked
     // broken and clicking it again never helped. A single-feed ↻ is exempt for the same reason.
-    if (!userInitiated && failures >= FAIL_COOLDOWN_THRESHOLD && now - lastFetched < cooldownMs) {
+    //
+    // `elapsed >= 0` is not redundant: `lastFetched` is stamped with `Date.now()`, so a clock that
+    // was set forward and then corrected leaves it in the future, `now - lastFetched` goes
+    // negative, and the comparison below was true for ever — a feed that had long served its
+    // cooldown stayed "cooling" until the skew was smaller than the cooldown itself (bounded, but
+    // up to hours of a feed that visibly never updates). A stamp we cannot interpret is not
+    // evidence that the feed was tried recently, so it is retried: the next attempt writes a
+    // trustworthy stamp, and one extra request is cheaper than a subscription that looks dead.
+    const elapsed = now - lastFetched;
+    if (!userInitiated && failures >= FAIL_COOLDOWN_THRESHOLD && elapsed >= 0 && elapsed < cooldownMs) {
       cooling += 1;
       continue;
     }

@@ -91,6 +91,10 @@ const NOTIFICATION_ID = 'lumina_new_articles';
 
 let mutationQueue = Promise.resolve();
 let activeFullRefresh = null;
+// Whether the run in `activeFullRefresh` is a scheduled one, i.e. whether it announces its own new
+// articles. A caller that rides along needs this to know whether it owes the notification instead
+// (see the `activeFullRefresh` branches in `refreshFeeds`).
+let activeFullRefreshIsBackground = false;
 
 function enqueueStateMutation(fn) {
   const job = mutationQueue.then(fn, fn);
@@ -434,13 +438,30 @@ async function addFeedOnce({ url, title, folder }) {
       if (discovered.length === 0) throw parseErr;
 
       let lastErr = parseErr;
+      // How many advertised candidates were refused because they can never be fetched. Tracked
+      // separately from `lastErr` so one bad `<link>` cannot become the error the user sees.
+      let unfetchable = 0;
       for (const candidate of discovered.slice(0, MAX_DISCOVER_CANDIDATES)) {
+        // The discovered address goes through the *same* gate as a typed one.
+        //
+        // `normalizeFeedUrl()` only canonicalises: it kept the credentials of an advertised
+        // `https://alice:hunter2@cdn.example/feed.xml`, `fetchFeedRaw()` then threw Fetch's own
+        // `TypeError: Request cannot be constructed from a URL that includes credentials: …`, and
+        // `describeFeedError()` has no mapping for it — so the raw English text, password
+        // included, was rendered in the UI. The typed path had already been refused as
+        // `INVALID_URL` for exactly the same string, so the two paths disagreed about one address.
+        // Reusing the typed path's normaliser is what keeps them from drifting apart again.
+        const candidateUrl = normalizeFeedInputUrl(candidate.url);
+        if (!candidateUrl || !/^https?:\/\//i.test(candidateUrl)) {
+          unfetchable += 1;
+          continue;
+        }
         try {
-          const candRes = await fetchFeedRaw(candidate.url);
-          const candUrl = canonicalUrlOf(candRes, candidate.url);
+          const candRes = await fetchFeedRaw(candidateUrl);
+          const candUrl = canonicalUrlOf(candRes, candidateUrl);
           // Same rule as above, and in the same order: the address that will be stored as
           // `idBase` is fixed *before* the parse, so the salt and the stored identity agree.
-          cleanUrl = normalizeFeedUrl(candidate.url);
+          cleanUrl = candidateUrl;
           parsed = parseFeed(candRes.text, candUrl, undefined, cleanUrl);
           res = candRes;
           lastErr = null;
@@ -449,7 +470,15 @@ async function addFeedOnce({ url, title, folder }) {
           lastErr = err;
         }
       }
-      if (lastErr) throw lastErr;
+      if (lastErr) {
+        // Every advertised candidate was refused *before* any request: that is not "this page
+        // advertises a broken feed", it is "none of these addresses is fetchable", and the answer
+        // a caller gets must be the one the typed path gives for the same address.
+        if (unfetchable > 0 && unfetchable === discovered.slice(0, MAX_DISCOVER_CANDIDATES).length) {
+          throw new Error('INVALID_URL');
+        }
+        throw lastErr;
+      }
     }
 
     return await enqueueStateMutation(async () => {
@@ -1264,11 +1293,18 @@ async function refreshFeedsJob(targetFeedId = null, isBackground = false, option
   //     settled at ~290 MB per round (3 183 MB over 10 rounds). A row the *per-save* budget
   //     refused is deliberately not in that set — there is room for it, and one full parse
   //     converges (README: "正文被单次写入预算拒收后，必须能再回来").
-  //  2. **A pinned row that sits outside the body window.** `compactParsedItems()` keeps the body
-  //     of the newest `bodyLimit` items only, while a pinned row is never evicted by retention —
-  //     so an auto-starred item that has since been pushed past the window can never get its body
-  //     back, however many times the feed is downloaded. Measured: one feed, 657 KB re-downloaded
-  //     every round with `newCount` stuck at 0 and three consecutive runs byte-identical.
+  //  2. **A retained row that sits outside the body window.** `compactParsedItems()` keeps the
+  //     body of the newest `bodyLimit` *parsed* items only, while retention keeps pinned rows plus
+  //     the newest `maxPerFeed` of the rest — and pinned rows do not compete for that second
+  //     budget, so they hold the front of the window and push non-pinned rows past it. Neither
+  //     kind can ever get its body back, however many times the feed is downloaded.
+  //
+  //     The exclusion used to cover only pinned rows, which left the non-pinned half of the same
+  //     shape in place: with the factory default `maxArticlesPerFeed = 50`, one feed of 200 items
+  //     with the newest 12 starred kept 62 rows, the 12 pushed past the window stayed bodyless,
+  //     `hasBodyless` stayed true for ever — and the feed was re-downloaded in full (432 KB) on
+  //     every single round with `newCount` stuck at 0. It is the same permanent loop, one row kind
+  //     over, so the criterion is on the *rank*, not on how the row got retained.
   //
   //     The rank test is per feed and newest-first, the same order `compactParsedItems()` sorts by.
   //     Ranking the *stored* rows is a lower bound on the item's rank in the parsed list (anything
@@ -1279,7 +1315,7 @@ async function refreshFeedsJob(targetFeedId = null, isBackground = false, option
   //     sort preserves input order, and the stored array's order is not the feed's).
   const rankNeeded = new Set();
   for (const a of initialState.articles) {
-    if (!a.bodyKey && a.excerpt && !wasBodyEvicted(a.id) && isPinnedArticle(a)) rankNeeded.add(a.feedId);
+    if (!a.bodyKey && a.excerpt && !wasBodyEvicted(a.id)) rankNeeded.add(a.feedId);
   }
   const rankInFeed = new Map();
   if (rankNeeded.size > 0) {
@@ -1307,7 +1343,10 @@ async function refreshFeedsJob(targetFeedId = null, isBackground = false, option
     articleCountByFeed.set(a.feedId, (articleCountByFeed.get(a.feedId) || 0) + 1);
     if (a.bodyKey || !a.excerpt) continue;
     if (wasBodyEvicted(a.id)) continue;
-    if (isPinnedArticle(a) && (rankInFeed.get(a.id) ?? 0) >= bodyLimit) continue;
+    // Outside the body window: no download can ever give this row its body, so it must not
+    // demand one. Not gated on `isPinnedArticle` — see the comment above on why the non-pinned
+    // half of the same shape was the actual permanent loop.
+    if ((rankInFeed.get(a.id) ?? 0) >= bodyLimit) continue;
     bodylessByFeed.set(a.feedId, (bodylessByFeed.get(a.feedId) || 0) + 1);
   }
 
@@ -1511,8 +1550,16 @@ function refreshFeeds(targetFeedId = null, isBackground = false, options = {}) {
     }
   } else if (!targetFeedId && activeFullRefresh) {
     if (!isBackground) return activeFullRefresh;
-    // A scheduled run that lands on an in-flight manual run still owes its notification;
+    // A scheduled run that lands on an in-flight *manual* run still owes its notification;
     // without this it silently inherited `isBackground: false` and never announced anything.
+    //
+    // A scheduled run that lands on another *scheduled* run owes nothing: that run announces its
+    // own `visibleNewCount` at the end of `refreshFeedsJob`, and re-notifying here fired the same
+    // banner a second time for the same articles (a stable notification id only replaces a banner
+    // that is still on screen — it does not merge two `create()` calls, so both arrived: measured
+    // on two overlapping alarm ticks, "本次刷新共获取到 2 篇新文章" appeared twice). Whether the run
+    // we ride on announces for itself is exactly what `activeFullRefreshIsBackground` records.
+    if (activeFullRefreshIsBackground) return activeFullRefresh;
     return activeFullRefresh.then((result) => {
       const pending = notifyNewArticles(result?.visibleNewCount, result?.notifyEnabled);
       return pending.then(() => result);
@@ -1521,8 +1568,10 @@ function refreshFeeds(targetFeedId = null, isBackground = false, options = {}) {
 
   const job = runRefreshFeeds(targetFeedId, isBackground, { force });
   if (!targetFeedId) {
+    activeFullRefreshIsBackground = isBackground;
     activeFullRefresh = job.finally(() => {
       activeFullRefresh = null;
+      activeFullRefreshIsBackground = false;
     });
     return activeFullRefresh;
   }
@@ -1639,11 +1688,28 @@ async function importFeedList(entries) {
 
       const newFeedId = uniqueFeedId(cleanUrl, state.feeds);
       addedFeedIds.push(newFeedId);
+      // The item-id salt our own export records, when the file carries one.
+      //
+      // `cleanUrl` is the address the file declares, which is the *post-redirect* one for any
+      // feed that ever moved — and `buildItemId()` hashes `${idBase}::${key}`, so salting with it
+      // re-keyed every article of such a feed on re-import. Unsubscribing keeps the pinned
+      // (starred) rows, so the visible result was a starred copy of an article sitting beside a
+      // fresh unread duplicate of itself, plus a badge that counted both. Our own `generateOpml`
+      // writes the original salt back as `luminaIdBase`, and `parseOpml` hands it over as
+      // `entry.idBase`.
+      //
+      // Gated with `httpSiteUrl` rather than `normalizeFeedInputUrl`: this value is an identity,
+      // not an address, and it must round-trip character for character — the repair and
+      // canonicalisation `normalizeFeedInputUrl` performs (`feed:` prefixes, a missing scheme) are
+      // precisely what would change the salt. A file from another reader carries no such
+      // attribute, `parseOpml` reports `''`, and the salt stays `cleanUrl` — byte for byte the
+      // behaviour every existing import has.
+      const declaredIdBase = typeof entry.idBase === 'string' ? httpSiteUrl(entry.idBase) : '';
       state.feeds.push({
         id: newFeedId,
         url: cleanUrl,
         // Salt for item ids; pinned now so a later redirect cannot re-key the articles.
-        idBase: cleanUrl,
+        idBase: declaredIdBase || cleanUrl,
         title: clampFeedText(textOrEmpty(entry.title) || cleanUrl, MAX_FEED_TITLE_CHARS),
         // A title the file explicitly marked as *the feed's own* stays unpinned, so a
         // round trip through our own OPML export cannot freeze every subscription's name.
@@ -1885,20 +1951,48 @@ function deleteFeed(feedId) {
     // nothing ever cleared them (the second delete+re-add was the only way out).
     // Unconditional: the early return above already answered "not found", so reaching this line
     // means the row was really there and its tombstones have to go with it.
-    await forgetFeedGraves(feedId);
+    //
+    // `keep: true` asks for the rows it removed, because the save below can still fail and this
+    // is the only place that knows what was there. This single call is the *first* clear; a
+    // second call after the save used to follow it, and adding the restore beside that pair
+    // instead of replacing it left the first call eating the tombstones before the `keep` call
+    // could report them — the restore then had nothing to put back.
+    const clearedGraves = await forgetFeedGraves(feedId, { keep: true });
     if (nextRules.length !== state.filterRules.length) {
       await saveFilterRules(nextRules);
     }
     if (settingsChanged) {
       await saveSettings({ builtinRuleEdits: builtinEditPatch });
     }
-    await saveFeedsAndArticles(nextFeeds, nextArticles, null, true, nextRules);
+    // The second clear has to run whether the save succeeded or not, and the failure path has to
+    // *put the tombstones back*.
+    //
+    // `finally` alone would not be enough: a rejected `saveFeedsAndArticles` (quota exhausted past
+    // every recovery stage, an IO error, the worker being torn down) used to throw straight past
+    // the trailing call, so the *first* clear had already removed the tombstones while the feed and
+    // its articles were still stored — the exact half-closed window the double write exists to
+    // close, mirrored. The next alarm tick then re-ingested everything the user had cleaned up as
+    // brand-new unread articles and announced them: measured with the delete's write failing, the
+    // library went 0 rows → 3 unread rows, the badge to 3, and one "本次刷新共获取到 3 篇新文章"
+    // notification.
+    //
+    // So the failure path restores what the first clear removed. That is what makes the two
+    // outcomes consistent instead of trading one half-closed window for the other: on success the
+    // feed is gone and its tombstones with it (re-subscribing must start from a clean slate, or the
+    // user gets an almost empty feed); on failure the feed, its articles *and* the tombstones are
+    // all still there — the state before the click, with nothing re-ingested and nothing announced.
+    try {
+      await saveFeedsAndArticles(nextFeeds, nextArticles, null, true, nextRules);
+    } catch (err) {
+      // Best effort: if the restore itself fails the store is back to the shape this fix exists to
+      // avoid, but the caller still gets the real error rather than a masking one.
+      const restored = Object.entries(clearedGraves).map(([id, owner]) => ({ id, feedId: owner }));
+      if (restored.length > 0) await addArticleGraves(restored).catch(() => {});
+      throw err;
+    }
     // Run again, now that the feed is really gone. `forgetFeedGraves` is idempotent and cheap
     // (it writes only when something matched), and the window between the two calls is exactly
-    // the one the comment above documents: an MV3 eviction or a save that fails every stage
-    // leaves the feed and its articles stored while the tombstones protecting earlier cleanups
-    // are already gone — so the next refresh re-ingests those articles as brand-new unread items
-    // and announces them. Doing it on both sides of the write closes the mirror of that window.
+    // the one the comment above documents.
     await forgetFeedGraves(feedId);
     return { deleted: true };
   });

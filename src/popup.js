@@ -7,6 +7,7 @@ import {
   sendMessage,
   openReaderPage,
   detectActiveTabFeeds,
+  isExtensionAlive,
 } from './lib/browser-api.js';
 import {
   getStorageState,
@@ -29,6 +30,7 @@ import {
   feedLimitMessage,
   refreshSummary,
   languageSwitchLabel,
+  languageSwitchAccessibleName,
   formatRelativeTime,
 } from './lib/i18n.js';
 
@@ -78,6 +80,17 @@ const confirmedSubscribed = new Set();
  * back `ALREADY_EXISTS` right after the first one had toasted "已成功订阅".
  */
 const subscribingKeys = new Set();
+/**
+ * Where the keyboard focus was in the detected list when its subscribe button was pressed.
+ *
+ * Captured at click time because the browser blurs a control the instant it is disabled, and the
+ * row the user pressed is disabled for the whole request. By the time `renderAll()` rebuilds the
+ * list, `document.activeElement` is already `<body>`, so the identity has to be taken earlier to
+ * survive the rebuild (see the fallback chain in `renderAllUnsafe`).
+ *
+ * @type {{key: string, index: number}|null}
+ */
+let pendingDetectedFocus = null;
 let quickAddInFlight = false;
 
 /**
@@ -108,25 +121,44 @@ function collectSubscribedKeys(feeds) {
 }
 
 /**
- * Paint a detected-feed button in one of its idle states.
+ * Paint a detected-feed button in one of its three states.
  *
- * `subscribing` is transitional and owned by the click handler. Both idle states are re-derived
- * from the store on every repaint, so this is the single place the label/disabled/emphasis
- * combination is decided — the failure paths used to restore only `disabled` and left the
- * button looking like a secondary action instead of the primary one.
+ * Both idle states are re-derived from the store on every repaint, so this is the single place
+ * the label/disabled/emphasis combination is decided — the failure paths used to restore only
+ * `disabled` and left the button looking like a secondary action instead of the primary one.
+ *
+ * `subscribing` belongs here for the same reason, and its absence was the same defect one step
+ * further along: the repaint branch set only `disabled`/`textContent`/`aria-label` and never a
+ * class, so one state had two appearances — `btn btn-primary btn-sm` when the click painted it
+ * in place, `className=""` (a bare browser-default button) once an unrelated storage echo
+ * rebuilt the row. Anything that decides how this button looks has to live in one function, or
+ * the next state added will be forgotten in exactly one of the two paths.
+ *
+ * @param {HTMLElement} btn the button to paint
+ * @param {{title?: string}} df the detected feed it subscribes to
+ * @param {{subscribed?: boolean, subscribing?: boolean}} state which state to paint
  */
-function paintDetectedButton(btn, subscribed, feedTitle = '') {
-  btn.disabled = subscribed;
-  btn.className = subscribed ? 'btn btn-sm' : 'btn btn-primary btn-sm';
-  btn.textContent = subscribed ? t('subscribed') : t('subscribe');
+function paintDetectedButton(btn, df = {}, { subscribed = false, subscribing = false } = {}) {
   // The feed's name lives in a *sibling* div, which contributes nothing to a button's
   // accessible name: with up to eight detected feeds the panel exposed eight buttons all called
   // "订阅" (or "已订阅", disabled), so a screen-reader user could not tell which feed each one
-  // subscribed to. The row's own text is never associated with the control.
-  const label = feedTitle
-    ? `${subscribed ? t('subscribed') : t('subscribe')}: ${feedTitle}`
-    : (subscribed ? t('subscribed') : t('subscribe'));
-  btn.setAttribute('aria-label', label);
+  // subscribed to. The row's own text is never associated with the control. The in-flight state
+  // needs it for the same reason — a disabled button still announces a live Subscribe action
+  // unless the name says 正在订阅 — so every state composes its name here.
+  if (subscribing) {
+    btn.disabled = true;
+    // The primary emphasis stays: the click did not fail, it is still running, and demoting the
+    // control mid-request would read as a refusal.
+    btn.className = 'btn btn-primary btn-sm';
+    btn.textContent = t('subscribing');
+    btn.setAttribute('aria-label', `${t('subscribing')}: ${df.title}`);
+    return;
+  }
+  const label = subscribed ? t('subscribed') : t('subscribe');
+  btn.disabled = subscribed;
+  btn.className = subscribed ? 'btn btn-sm' : 'btn btn-primary btn-sm';
+  btn.textContent = label;
+  btn.setAttribute('aria-label', df.title ? `${label}: ${df.title}` : label);
 }
 
 /**
@@ -217,6 +249,34 @@ function noteLoadFailure(err) {
   renderAll();
 }
 
+/**
+ * Apply the stored language and theme without reading the whole store.
+ *
+ * The popup's first paint depends on two settings, and they used to be applied only on the
+ * *successful* read path. A read that fails therefore painted the error state in `DEFAULT_LANG`
+ * — an English user's "Could not load your subscriptions" arrived in Chinese, with `<html lang>`
+ * saying zh-CN and the stored theme not applied either. The language a person chose is not part
+ * of the data that failed to load; it lives in one key, and `getSettings()` reads exactly that
+ * one key, so the error state can still honour it.
+ *
+ * Never throws: a store that cannot answer at all keeps the shipped defaults, which is the only
+ * thing left to fall back on.
+ *
+ * @returns {Promise<object|null>} the settings that were applied, or null
+ */
+async function applyStoredAppearance() {
+  let settings;
+  try {
+    settings = await getSettings();
+  } catch (_) {
+    return null;
+  }
+  setLanguage(settings.lang);
+  applyTheme(settings.theme);
+  state.settings = { ...state.settings, ...settings };
+  return settings;
+}
+
 function updateThemeButton() {
   const mode = state.settings.theme || 'system';
   setIcon(els.themeToggleBtn, themeIconName(mode));
@@ -242,11 +302,23 @@ function renderAllUnsafe() {
   // English popup kept a Chinese tab title (the reader already syncs its own).
   document.title = t('appName');
   els.langToggleBtn.textContent = languageSwitchLabel();
+  // Named right next to the label it has to contain. `applyI18nToDOM` also names it (it is the
+  // one title-carrying control whose visible text comes from the current language, not from its
+  // tooltip key), but that pass only runs when the language *changes*; the two must never be set
+  // in different places or a repaint could leave the name describing the previous language.
+  els.langToggleBtn.setAttribute('aria-label', languageSwitchAccessibleName());
   updateThemeButton();
 
   // Captured before any list is rebuilt; see restoreRowFocus().
   const focusedArticleRow = focusedRowInfo(els.articleList, 'data-article-id');
-  const focusedDetectedRow = focusedRowInfo(els.detectedList, 'data-detected-index');
+  // A subscribe that is still in flight owns the detected list's focus position: the button it
+  // was pressed on is disabled, so it no longer holds the focus and the live `activeElement` is
+  // already `<body>`. The identity taken at click time is the only record of where the user was.
+  const focusedDetectedRow = pendingDetectedFocus
+    || focusedRowInfo(els.detectedList, 'data-detected-index');
+  // Consumed by this rebuild: the list it referred to no longer exists, and a later unrelated
+  // repaint must not keep chasing a row from an older layout.
+  pendingDetectedFocus = null;
 
   const feedMap = new Map(state.feeds.map((f) => [f.id, f]));
   const { unreadCount, top: topUnread } = collectUnread(
@@ -291,19 +363,26 @@ function renderAllUnsafe() {
       const btn = document.createElement('button');
       btn.dataset.detectedIndex = String(idx);
       const dedupeKey = feedDedupeKey(df.url);
-      if (dedupeKey && subscribingKeys.has(dedupeKey)) {
-        btn.disabled = true;
-        btn.textContent = t('subscribing');
-        btn.setAttribute('aria-label', `${t('subscribing')}: ${df.title}`);
-      } else {
-        paintDetectedButton(btn, Boolean(dedupeKey) && subscribedKeys.has(dedupeKey), df.title);
-      }
+      paintDetectedButton(btn, df, {
+        subscribed: Boolean(dedupeKey) && subscribedKeys.has(dedupeKey),
+        subscribing: Boolean(dedupeKey) && subscribingKeys.has(dedupeKey),
+      });
 
       row.append(info, btn);
       frag.appendChild(row);
     });
     els.detectedList.replaceChildren(frag);
-    restoreRowFocus(els.detectedList, 'data-detected-index', focusedDetectedRow?.key || '');
+    // Same fallback chain as the article list below. The row that held the focus is exactly the
+    // one that becomes disabled on success (`restoreRowFocus` skips disabled rows, a browser will
+    // not focus one), so "did the focus land?" is always false here on the successful path and
+    // the next Tab restarted at the top of the popup — the defect README lists as fixed for every
+    // other control that disappears when activated.
+    if (!restoreRowFocus(els.detectedList, 'data-detected-index', focusedDetectedRow?.key || '')
+      && focusedDetectedRow) {
+      if (!focusNeighbourRow(els.detectedList, 'data-detected-index', focusedDetectedRow.index)) {
+        els.openReaderBtn.focus?.({ preventScroll: true });
+      }
+    }
   } else if (detectionRan) {
     // The page was inspected and advertises nothing: say so, instead of leaving the user
     // wondering whether the feature exists at all.
@@ -366,7 +445,13 @@ function renderAllUnsafe() {
       // Named, not just concatenated: without this the accessible name was "未读一A 订阅源1 分钟前"
       // — title, feed and timestamp run together with nothing saying which part is which. The
       // reader fixed exactly this for its cards (`articleCardLabel`); the popup never did.
-      const feedName = feedMap.get(art.feedId)?.title || '';
+      //
+      // `unknownFeed` is not decoration: `deleteFeed()` deliberately keeps starred / filter-exempt
+      // rows, so an unread article can point at a feed that no longer exists. `|| ''` rendered an
+      // empty metadata cell and dropped the segment from the accessible name, while the reader
+      // says 已取消订阅 for the same row. One strategy, two implementations, one of them blank.
+      // Computed once and reused below: the two lookups were also two `formatRelativeTime()` calls.
+      const feedName = feedMap.get(art.feedId)?.title || t('unknownFeed');
       const relTime = formatRelativeTime(art.publishedAt);
       item.setAttribute('aria-label', [art.title, feedName, relTime].filter(Boolean).join(' · '));
 
@@ -378,9 +463,9 @@ function renderAllUnsafe() {
       meta.className = 'article-meta';
       const feedSpan = document.createElement('span');
       feedSpan.className = 'article-feed';
-      feedSpan.textContent = feedMap.get(art.feedId)?.title || '';
+      feedSpan.textContent = feedName;
       const timeSpan = document.createElement('span');
-      timeSpan.textContent = formatRelativeTime(art.publishedAt);
+      timeSpan.textContent = relTime;
       meta.append(feedSpan, timeSpan);
 
       item.append(title, meta);
@@ -418,10 +503,16 @@ function reloadState() {
         // them forever would refuse to re-subscribe a feed the user deleted in the reader).
         confirmedSubscribed.clear();
         loadFailure = null;
+        // A successful read is newer evidence than any preference write still in flight, so a
+        // refusal that arrives afterwards must not roll the interface back over it.
+        notePreferenceApplied();
         renderAll();
       } while (reloadDirty);
     } catch (err) {
       console.error('[Lumina RSS]', err);
+      // The error state is copy, and copy is in a language: apply the user's before painting it,
+      // or the one screen that exists to explain a problem is written in the wrong one.
+      await applyStoredAppearance();
       noteLoadFailure(err);
     }
   };
@@ -437,21 +528,36 @@ els.detectedList.addEventListener('click', async (e) => {
   if (!btn || btn.disabled) return;
   const df = detectedFeeds[Number(btn.dataset.detectedIndex)];
   if (!df) return;
-  btn.disabled = true;
-  btn.textContent = t('subscribing');
-  // The visible label is only half the name: `aria-label` wins the accessible-name computation,
-  // and `paintDetectedButton()` set it to the idle "订阅: <feed>" — so an in-flight, disabled
-  // button still announced a live Subscribe action. Both writes go through the same shape here.
-  btn.setAttribute('aria-label', `${t('subscribing')}: ${df.title}`);
+  // Where the focus was, recorded *before* the button is disabled.
+  //
+  // A browser blurs a control the moment it becomes disabled, so by the time the reply arrives
+  // and `renderAll()` rebuilds the list, `document.activeElement` is already `<body>` and
+  // `focusedRowInfo()` has nothing to restore. The keyboard position that has to survive is the
+  // one the user was at when they pressed the button, which is only knowable here.
+  pendingDetectedFocus = focusedRowInfo(els.detectedList, 'data-detected-index');
+  // The same painter the repaint uses, so the in-flight state cannot have one appearance here
+  // (painted in place) and another after an unrelated rebuild. The visible label is only half the
+  // name: `aria-label` wins the accessible-name computation, so a button left on the idle
+  // "订阅: <feed>" would announce a live Subscribe action while disabled.
+  paintDetectedButton(btn, df, { subscribing: true });
   const subscribingKey = feedDedupeKey(df.url);
   if (subscribingKey) subscribingKeys.add(subscribingKey);
-  const res = await sendMessage({
-    type: 'ADD_FEED',
-    // No title on purpose: the detected title is the *page's* (often "Example Blog — Home")
-    // or the feed URL itself, and the background treats any supplied title as a custom name
-    // that the feed's own title may never replace. The quick-add path below does the same.
-    payload: { url: df.url, title: '', folder: '' },
-  });
+  let res;
+  try {
+    res = await sendMessage({
+      type: 'ADD_FEED',
+      // No title on purpose: the detected title is the *page's* (often "Example Blog — Home")
+      // or the feed URL itself, and the background treats any supplied title as a custom name
+      // that the feed's own title may never replace. The quick-add path below does the same.
+      payload: { url: df.url, title: '', folder: '' },
+    });
+  } catch (err) {
+    // `sendMessage()` does not throw; a throw here is a bug, not a reply. Clearing the pending
+    // focus on this path too keeps the identity scoped to one request instead of surviving into
+    // an unrelated repaint and moving the focus away from wherever the user went since.
+    pendingDetectedFocus = null;
+    throw err;
+  }
   // Both outcomes that mean "the store holds it" converge the row to 已订阅 *before* the reload:
   // the repaint only happens if the read succeeds, and a failed read used to leave the button
   // stuck on 正在订阅 (disabled, and clicking it could never do anything again). For
@@ -473,7 +579,7 @@ els.detectedList.addEventListener('click', async (e) => {
     if (res.ok) showToast(t('feedAddedSuccess', { title: res.feed?.title || df.url }));
     else showToast(t('feedAlreadyExists'));
     const target = liveBtn();
-    if (target) paintDetectedButton(target, true, df.title);
+    if (target) paintDetectedButton(target, df, { subscribed: true });
     const key = feedDedupeKey(df.url);
     // Until a read proves otherwise, remember the confirmation: any repaint that cannot re-read
     // the store (the flags fast path below) must keep this row subscribed.
@@ -484,7 +590,7 @@ els.detectedList.addEventListener('click', async (e) => {
   // Every failure path restores the button to its clickable 订阅 state, or the user would be
   // left with a disabled control that never retries.
   const failedBtn = liveBtn();
-  if (failedBtn) paintDetectedButton(failedBtn, false, df.title);
+  if (failedBtn) paintDetectedButton(failedBtn, df);
   const limitMessage = feedLimitMessage(res?.error, MAX_FEEDS);
   if (limitMessage) {
     showToast(limitMessage);
@@ -524,46 +630,139 @@ els.openReaderBtn.addEventListener('click', async () => {
 });
 
 /**
- * Write a preference the UI has already applied, and report a refusal.
+ * Write a preference the UI has already applied, and report why it was refused.
  *
  * The reader routes its theme/language switches through a helper that toasts on `!res.ok`; the
  * popup awaited the same reply and ignored it, so a refused write looked like a successful
  * switch until the next open silently reverted the setting.
+ *
+ * The *reason* is kept, not just the verdict. After the extension is updated or reloaded every
+ * `runtime.sendMessage` from an already-open popup rejects with `Extension context invalidated.`;
+ * "操作失败，请稍后重试" then invites a retry that can never succeed. The reader answers the same
+ * rejection with `isExtensionAlive() ? genericError : contextInvalidated`, and that rule is
+ * honoured here — plus the transport itself, because the two can disagree: `sendMessage()` turns
+ * the rejection into `{ ok: false, error }` and the API object can still answer `runtime.id` for
+ * a moment, so the text is the only evidence left. Either signal means "do not invite a retry".
+ *
+ * @returns {Promise<{ ok: boolean, errorKey: string }>} `errorKey` is '' on success
  */
 async function persistPreference(patch) {
-  return sendMessage({ type: 'UPDATE_SETTINGS', settings: patch });
+  const res = await sendMessage({ type: 'UPDATE_SETTINGS', settings: patch });
+  if (res?.ok) return { ok: true, errorKey: '' };
+  const contextGone = !isExtensionAlive()
+    || describeFeedError(res?.error) === t('contextInvalidated');
+  return { ok: false, errorKey: contextGone ? 'contextInvalidated' : 'genericError' };
 }
 
-els.themeToggleBtn.addEventListener('click', async () => {
+/**
+ * Which preference fields currently have a write in flight.
+ *
+ * `UPDATE_SETTINGS` has to reach a worker that may still be waking, so the window between the
+ * optimistic repaint and the reply is tens to hundreds of milliseconds — long enough to click
+ * twice. Each click used to capture its own `previous` and roll back to it unconditionally, so
+ * when one write was refused and a later one succeeded the popup ended up permanently opposite
+ * to storage: the interface showed the first click's `previous` while storage held the second
+ * click's value, and the toast reported a failure for a write that had worked.
+ *
+ * Keyed by field, not one flag for both buttons: the theme and the language are independent
+ * settings, and a single flag let a language write suppress the theme button for its whole
+ * round trip — including the click that would have told the user the theme write failed.
+ */
+const preferenceInFlight = new Set();
+let preferenceSeq = 0;
+
+/**
+ * Record that an authoritative settings read has just been painted.
+ *
+ * A read is newer evidence than any request that was already in flight when it started, so a
+ * refusal that lands afterwards must not roll the interface back to a value storage has since
+ * replaced (see `commitPreference`). This is the half a disable guard cannot cover: it only stops
+ * *this* popup's user, while another tab changing the same setting arrives as a storage event.
+ */
+function notePreferenceApplied() {
+  preferenceSeq += 1;
+}
+
+/**
+ * Run one optimistic preference write with rollback-on-refusal.
+ *
+ * @param {string} field            the settings key this writes (`theme` / `lang`)
+ * @param {() => void} apply        paint the new value (the optimistic half)
+ * @param {() => void} revert       put the previous value back (only while still the newest)
+ * @param {object} patch            the settings patch to persist
+ * @param {string} [successToast]   already-shown confirmation of the optimistic half
+ */
+async function commitPreference({ field, apply, revert, patch, successToast }) {
+  if (preferenceInFlight.has(field)) return;
+  preferenceInFlight.add(field);
+  const button = field === 'theme' ? els.themeToggleBtn : els.langToggleBtn;
+  // Disabled for the whole round trip: without it a second click paints the next value on top of
+  // a request that is still running, and the two replies then disagree about which is current.
+  button.disabled = true;
+  const requestSeq = ++preferenceSeq;
+  apply();
+  if (successToast) showToast(successToast);
+  try {
+    const result = await persistPreference(patch);
+    if (result.ok) return;
+    // Only the newest value may be rolled back. A refusal for a request that has since been
+    // overtaken (a second click, or a settings echo from another tab) describes a state nobody is
+    // looking at any more; rolling back to its own `previous` would replace the newer value.
+    if (requestSeq !== preferenceSeq) return;
+    revert();
+    // Rendered after `revert()`, not inside `persistPreference()`: the language toggle's revert
+    // puts the previous language back, so a message translated while the optimistic language was
+    // still active would be shown in a language the popup no longer uses.
+    showToast(t(result.errorKey));
+  } finally {
+    // Always cleared, never behind the sequence check: leaving the button disabled because an
+    // unrelated read bumped the counter would brick it for the rest of the popup's life.
+    preferenceInFlight.delete(field);
+    button.disabled = false;
+  }
+}
+
+els.themeToggleBtn.addEventListener('click', () => {
   const previous = state.settings.theme;
   const next = nextTheme(previous);
-  state.settings.theme = next;
-  applyTheme(next);
-  updateThemeButton();
-  showToast(t('themeSwitched', { mode: t(getThemeI18nKey(next)) }));
-  const res = await persistPreference({ theme: next });
-  if (res?.ok) return;
-  // The toast above already claimed the switch happened: put the old theme back before saying
-  // that it failed, or the popup keeps painting a theme storage never accepted.
-  state.settings.theme = previous;
-  applyTheme(previous);
-  updateThemeButton();
-  showToast(t('genericError'));
+  commitPreference({
+    field: 'theme',
+    patch: { theme: next },
+    apply: () => {
+      state.settings.theme = next;
+      applyTheme(next);
+      updateThemeButton();
+    },
+    revert: () => {
+      // The toast above already claimed the switch happened: put the old theme back before
+      // saying that it failed, or the popup keeps painting a theme storage never accepted.
+      state.settings.theme = previous;
+      applyTheme(previous);
+      updateThemeButton();
+    },
+    successToast: t('themeSwitched', { mode: t(getThemeI18nKey(next)) }),
+  });
 });
 
-els.langToggleBtn.addEventListener('click', async () => {
+els.langToggleBtn.addEventListener('click', () => {
   const previousLang = getLanguage();
-  const nextLang = getLanguage() === 'zh_CN' ? 'en' : 'zh_CN';
-  setLanguage(nextLang);
-  state.settings.lang = nextLang;
-  renderAll();
-  const res = await persistPreference({ lang: nextLang });
-  if (res?.ok) return;
-  // Same treatment as the theme: revert the copy and the toggle label, then say it failed.
-  setLanguage(previousLang);
-  state.settings.lang = previousLang;
-  renderAll();
-  showToast(t('genericError'));
+  const nextLang = previousLang === 'zh_CN' ? 'en' : 'zh_CN';
+  commitPreference({
+    field: 'lang',
+    patch: { lang: nextLang },
+    apply: () => {
+      setLanguage(nextLang);
+      state.settings.lang = nextLang;
+      renderAll();
+    },
+    // Same treatment as the theme: revert the copy and the toggle label, then say it failed.
+    revert: () => {
+      setLanguage(previousLang);
+      state.settings.lang = previousLang;
+      renderAll();
+    },
+    successToast: '',
+  });
 });
 
 els.refreshBtn.addEventListener('click', async () => {
@@ -647,9 +846,16 @@ async function reloadSettingsOnly() {
     state.settings = await getSettings();
     setLanguage(state.settings.lang);
     applyTheme(state.settings.theme);
+    notePreferenceApplied();
     renderAll();
   } catch (err) {
     console.error('[Lumina RSS]', err);
+    // Same reason as the full reload's catch: this branch repaints too (through
+    // `noteLoadFailure`), so it has to know the language before it does. Without this a settings
+    // read that failed after a language switch painted the old language over the new one — the
+    // in-memory `getLanguage()` had already moved, so the stale `state.settings` was not the only
+    // copy that disagreed.
+    await applyStoredAppearance();
     noteLoadFailure(err);
   }
 }

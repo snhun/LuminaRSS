@@ -58,23 +58,80 @@ export async function sendMessage(payload) {
  * @param {Array<{url?: string}>} [feeds] the subscriptions about to be fetched
  */
 export async function hasFeedAccess(feeds = []) {
-  const contains = extApi.permissions?.contains;
-  if (typeof contains !== 'function') return true;
+  // The namespace, not a method lifted off it: both engines bind these APIs, and a detached call
+  // throws ("Illegal invocation") — the rule `storage.js` records for `storage.local`, because
+  // Firefox injects the API through a proxy that rejects it. Reading the property can itself throw
+  // on a page whose extension context is gone, which is the same "no API to ask" case.
+  let permissions;
   try {
-    if (await contains({ origins: ['<all_urls>'] })) return true;
+    permissions = extApi.permissions;
   } catch (_) {
     return true;
   }
-  for (const feed of Array.isArray(feeds) ? feeds : []) {
+  if (typeof permissions?.contains !== 'function') return true;
+
+  const list = Array.isArray(feeds) ? feeds : [];
+
+  // The feeds whose host can be asked about at all. Anything else is a row the refresh will not
+  // fetch (a non-http(s) scheme) or one it cannot parse, so it neither holds a grant nor needs one.
+  const askable = [];
+  for (const feed of list) {
     try {
       const url = new URL(String(feed?.url || ''));
-      if (url.protocol !== 'http:' && url.protocol !== 'https:') continue;
-      if (await contains({ origins: [`${url.origin}/*`] })) return true;
+      if (url.protocol === 'http:' || url.protocol === 'https:') askable.push(url);
     } catch (_) {
-      // Not an address we can ask about, or an engine that refused the query: try the next one.
+      // A malformed row is a data problem, not an engine that refused to answer: skip it and let
+      // the other feeds decide, rather than reading it as "no access".
     }
   }
-  return false;
+
+  // Nothing needs granting — no subscriptions at all, or none the refresh would fetch. The loop
+  // below has nothing to ask about, and answering `false` made the caller report `NO_HOST_ACCESS`:
+  // a fresh install, or one whose last feed was just removed, was told to re-grant a permission it
+  // never needed, for a refresh that has nothing to fetch.
+  if (askable.length === 0) return true;
+
+  // Whether any question was answered at all.
+  //
+  // A throw means "this engine could not answer", which is neither a grant nor a refusal. The old
+  // code had the two catches disagree: a throw on the all-URLs query returned `true` (= "access
+  // held"), while a throw on a per-feed query was skipped — and because the first one returned
+  // early, the whole per-feed fallback was unreachable whenever the binding rejected the detached
+  // call, which is what a bound API does. So a revoked grant was reported as a grant, the refresh
+  // gate passed, every feed then failed with "Failed to fetch", and the reader described a
+  // permission problem as a network outage — the exact confusion this function exists to remove.
+  //
+  // Now: an answered `true` is a grant; if every question that got an answer was answered `false`
+  // the answer is `false`; only an install where *no* question could be answered (a broken or
+  // older binding) falls through to `true`, so a check that cannot run never blocks a refresh it
+  // cannot vet.
+  let answered = false;
+
+  try {
+    if (await permissions.contains({ origins: ['<all_urls>'] })) return true;
+    answered = true;
+  } catch (_) {
+    // The engine did not answer, so nothing was learned from this call. The per-feed questions
+    // below are still worth asking: a binding can refuse one query and answer another.
+  }
+
+  for (const url of askable) {
+    try {
+      // The pattern's host part is `protocol` + `hostname`, not `url.origin`: a match pattern's
+      // host may not carry a port (MDN, Match patterns), and a granted host permission is stored
+      // without one (`http://host/*` covers every port). Building it from `origin` therefore made
+      // the question unanswerable for every self-hosted reader on `:8080`/`:3000`/`:1200` —
+      // Chromium rejects the pattern outright, Gecko parses it and matches no URL — so the
+      // narrowed-access fallback silently failed for exactly the users it was added for.
+      // `URL.hostname` keeps an IPv6 literal's brackets, which is also what a pattern needs.
+      if (await permissions.contains({ origins: [`${url.protocol}//${url.hostname}/*`] })) return true;
+      answered = true;
+    } catch (_) {
+      // This engine refused the query: nothing was learned about this feed, but the next one may
+      // still be answerable, so keep going instead of returning on the first refusal.
+    }
+  }
+  return !answered;
 }
 
 /**

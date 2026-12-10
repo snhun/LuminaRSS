@@ -155,6 +155,11 @@ export const MESSAGES = {
     settings: '设置',
     settingsTitle: '阅读器设置',
     switchLanguage: '切换界面语言',
+    // 语言按钮**有可见文字**（`EN` / `中文`），所以它的可访问名不能只是「切换界面语言」：
+    // WCAG 2.5.3 要求可访问名包含可见标签，否则语音控制用户说「EN」点不到这个按钮；
+    // 同时可见标签本身就是「按下去会切到哪种语言」，丢掉它就等于让屏幕阅读器用户不知道
+    // 这个按钮会切到哪。`{label}` 由 `languageSwitchLabel()` 提供，两种语言都用同一个占位符。
+    switchLanguageNamed: '切换界面语言：{label}',
     themeSystem: '跟随浏览器/系统',
     themeLight: '浅色模式',
     themeDark: '深色模式',
@@ -231,6 +236,12 @@ export const MESSAGES = {
     contextInvalidated: '扩展已更新，请刷新此页面',
     clearReadOld: '清理已读旧文章',
     clearReadDone: '已清理 {count} 篇已读未收藏文章',
+    // 这是一次不可逆的批量删除（被清掉的文章会写墓碑，下一轮刷新不再抓回），所以它和取消订阅
+    // 一样要先确认，并且把「这一下会删多少篇」写在问题里——点之前最需要知道的就是这个数字。
+    // `{n}` 而不是 `{count}`：它和 `confirmDeleteFeed` 的 `{title}` 一样是「问题里的那个量」，
+    // 而 `clearReadDone` 的 `{count}` 是事后报告；两个不同的占位符名让一句文案里的两者不会混用。
+    confirmClearRead: '确定要清理 {n} 篇已读未收藏文章吗？清理后这些文章不会在下次刷新时重新抓回，且无法撤销。',
+    clearReadNone: '没有可清理的已读文章',
     storageUsage: '{articles} 篇文章 · {feeds} 个订阅源 · 本地占用 {size}',
     readFlushFailed: '部分「已读」状态没能保存，刷新页面后可能恢复为未读',
     loadFailed: '订阅数据加载失败，请重试',
@@ -385,6 +396,7 @@ export const MESSAGES = {
     settings: 'Settings',
     settingsTitle: 'Reader Settings',
     switchLanguage: 'Switch language',
+    switchLanguageNamed: 'Switch language: {label}',
     themeSystem: 'Auto (Browser / System)',
     themeLight: 'Light',
     themeDark: 'Dark',
@@ -461,6 +473,8 @@ export const MESSAGES = {
     contextInvalidated: 'The extension was updated — please refresh this page',
     clearReadOld: 'Clean up read articles',
     clearReadDone: 'Removed {count} read unstarred article(s)',
+    confirmClearRead: 'Clean up {n} read unstarred article(s)? They will not be fetched again on the next refresh, and this cannot be undone.',
+    clearReadNone: 'Nothing to clean up — no read unstarred articles',
     storageUsage: '{articles} articles · {feeds} feeds · {size} stored locally',
     readFlushFailed: 'Some read marks could not be saved and may come back as unread',
     loadFailed: 'Could not load your subscriptions — please try again',
@@ -472,8 +486,14 @@ let currentLang = DEFAULT_LANG;
 
 export function setLanguage(lang) {
   currentLang = SUPPORTED_LANGS.includes(lang) ? lang : DEFAULT_LANG;
-  if (typeof document !== 'undefined') {
-    document.documentElement.lang = currentLang === 'zh_CN' ? 'zh-CN' : 'en';
+  if (typeof document !== 'undefined' && document.documentElement) {
+    const tag = currentLang === 'zh_CN' ? 'zh-CN' : 'en';
+    // Both spellings on purpose. `lang` is the property a browser reflects to the attribute, but
+    // the attribute is what a screen reader and the DOM shim actually read — and a popup that
+    // announces `zh-CN` over English copy is the whole defect this guards. Setting the property
+    // alone left the attribute at its shipped value wherever the reflection was not implemented.
+    document.documentElement.lang = tag;
+    document.documentElement.setAttribute?.('lang', tag);
   }
   return currentLang;
 }
@@ -485,6 +505,19 @@ export function getLanguage() {
 /** Label for the language toggle: shows the language you would switch *to*. */
 export function languageSwitchLabel() {
   return currentLang === 'zh_CN' ? 'EN' : '中文';
+}
+
+/**
+ * Accessible name for the language toggle, built from the *visible* label.
+ *
+ * The toggle is a text button, so its name has to contain the text a person reads off it (WCAG
+ * 2.5.3): a voice-control user says "EN" and expects that button to activate. It also has to say
+ * what the click *does*, which the visible label alone does not — "EN" is the target language, not
+ * an action. Hence "切换界面语言：EN". Shared by the popup and the reader so the two pages cannot
+ * drift; both call it wherever they repaint the label.
+ */
+export function languageSwitchAccessibleName() {
+  return t('switchLanguageNamed', { label: languageSwitchLabel() });
 }
 
 export function t(key, vars = {}) {
@@ -663,6 +696,20 @@ export function importResultMessage(result) {
   return duplicates > 0 ? t('opmlImportAllDuplicates', { count: duplicates }) : t('opmlImportEmpty');
 }
 
+/**
+ * Tags whose accessible name a browser computes from their own text content, so an `aria-label`
+ * on them *overrides* something the user can read. A `<select>`/`<input>` is the opposite: its
+ * textContent is its data (all options concatenated), never a label, so the tooltip is the name.
+ * A container such as the feed menu (`role="menu"`) is excluded too: its textContent is a list of
+ * other controls' labels, and using it as a name would produce a sentence, not a name.
+ */
+const NAMED_FROM_OWN_TEXT = new Set(['BUTTON', 'A']);
+
+/** Fold a label for containment comparison: counts and spacing are not part of the wording. */
+function foldLabel(text) {
+  return String(text || '').replace(/[\d\s]+/g, '').toLowerCase();
+}
+
 export function applyI18nToDOM(root = document) {
   if (!root) return;
   root.querySelectorAll('[data-i18n]').forEach((el) => {
@@ -672,10 +719,38 @@ export function applyI18nToDOM(root = document) {
     el.setAttribute('placeholder', t(el.getAttribute('data-i18n-placeholder')));
   });
   root.querySelectorAll('[data-i18n-title]').forEach((el) => {
-    const label = t(el.getAttribute('data-i18n-title'));
+    const key = el.getAttribute('data-i18n-title');
+    const label = t(key);
     el.setAttribute('title', label);
-    // Mirror to aria-label so icon-only buttons keep an accessible name.
-    el.setAttribute('aria-label', label);
+    // The language toggle is the one title-carrying control whose visible text is *derived from
+    // the current language* rather than from the tooltip key, so the generic rules below cannot
+    // name it: at this point the element still shows the previous language's label. Naming it
+    // from `languageSwitchLabel()` keeps both pages correct without either having to remember
+    // (the reader repaints the text right after this pass; the popup does the same).
+    if (key === 'switchLanguage') {
+      el.setAttribute('aria-label', languageSwitchAccessibleName());
+      return;
+    }
+    // `aria-label` does not *add* to the accessible name, it *replaces* it — so mirroring the
+    // tooltip unconditionally is only right for a control with nothing else to be called. The
+    // language toggle visibly says "EN" / "中文" and was announced as "切换界面语言" /
+    // "Switch language": WCAG 2.5.3 (Label in Name) fails, so a voice-control user who says the
+    // word on the button cannot reach it, and the one thing the label says — which language the
+    // click switches to — was gone.
+    const visible = NAMED_FROM_OWN_TEXT.has(el.tagName)
+      ? String(el.textContent || '').replace(/\s+/g, ' ').trim()
+      : '';
+    if (!visible) {
+      el.setAttribute('aria-label', label);
+      return;
+    }
+    // The visible text stays in the name. When the tooltip already carries it (`添加订阅`, the
+    // sidebar's `被过滤` + its count), the tooltip alone is the name, exactly as before; when it
+    // does not, the visible text leads and the description follows ("Aa: 正文字号") — the button
+    // keeps a name a person can say *and* the name a person can understand.
+    el.setAttribute('aria-label', foldLabel(label).includes(foldLabel(visible))
+      ? label
+      : `${visible}: ${label}`);
   });
 }
 

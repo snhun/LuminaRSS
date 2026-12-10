@@ -85,6 +85,29 @@ const CODE_RAW_TEXT_TAGS = new Set(['script', 'style', 'noscript']);
 const UNRENDERED_CONTENT_TAGS = new Set(['template']);
 
 /**
+ * Elements whose rendering puts a break (or a block boundary) between words.
+ *
+ * `stripHtml`/`makeExcerpt` flatten markup to text, and flattening needs to know where a browser
+ * would have shown whitespace. A block element — `<p>`, `<li>`, `<div>`, a table cell, a heading,
+ * `<br>` — starts or ends a line, so the words on either side must stay separate or "one<br>two"
+ * reads as "onetwo". An *inline* element (`<b>`, `<em>`, `<span>`, `<sub>`, `<sup>`, `<a>`,
+ * `<ruby>`, `<wbr>`) produces no whitespace at all, so inserting one there invents a word boundary
+ * the reader never sees — see the `plainText` branch in `transformTags`.
+ *
+ * Membership is deliberately broad on the block side: a tag that is really inline but listed here
+ * only costs an extra space in an excerpt, while the reverse would glue two words together. The
+ * inline list is the one that has to be exact, and it is the set of tags that actually appear
+ * *inside* words in feed HTML.
+ */
+const BLOCK_LEVEL_TAGS = new Set([
+  'address', 'article', 'aside', 'blockquote', 'br', 'caption', 'center', 'col', 'colgroup',
+  'dd', 'details', 'dialog', 'dir', 'div', 'dl', 'dt', 'fieldset', 'figcaption', 'figure',
+  'footer', 'form', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'header', 'hgroup', 'hr', 'li',
+  'main', 'menu', 'nav', 'ol', 'p', 'pre', 'section', 'summary', 'table', 'tbody', 'td',
+  'tfoot', 'th', 'thead', 'tr', 'ul',
+]);
+
+/**
  * Attributes that can execute script, pull remote styles, or hijack navigation.
  * Shared with the reader's DOM scrubber (which additionally drops every `on*` handler).
  */
@@ -283,6 +306,14 @@ function stripCommentsLinear(text) {
  * sanitised like any other markup and the tag that made it raw text is gone.
  */
 const RAW_TEXT_END_RES = new Map();
+/**
+ * Longest attribute run a raw-text end tag may carry before the scan stops considering it.
+ *
+ * The scan has to be bounded to stay linear (see `findRawTextEnd`), and this is the bound. It is
+ * generous for the shape it must still recognise — `</script data-x="1">` is 20 characters — and
+ * an end tag whose attribute run is longer than this is not something a real feed ships.
+ */
+const RAW_TEXT_END_ATTR_MAX = 256;
 
 /**
  * Per-document memo of "no closing tag for <name> exists at or after this position".
@@ -310,7 +341,21 @@ function findRawTextEnd(html, name, from, memo) {
     // too, and requiring whitespace made a *closed* script look unclosed — CODE_RAW_TEXT_TAGS
     // then dropped the entire rest of the article (`<p>a</p><script>x</script/><p>later</p>`
     // rendered as "a" only), while the `<xmp>` variant leaked `x</xmp/>` into the body.
-    re = new RegExp(`</${name}(?:[\\s/][^>]*)?>`, 'gi');
+    //
+    // The attribute run is *bounded*, and that bound is a linearity requirement rather than a
+    // nicety. `[^>]*` scans to the end of the document looking for a `>` that an unterminated
+    // `</script ` does not have, and the regex engine restarts that scan at every subsequent
+    // `</script ` — so an unclosed raw-text element followed by N of them cost O(N²). Measured on
+    // `'<script>' + '</script '.repeat(n)`: 18 KB took 10 ms, 72 KB 159 ms, 288 KB 2.6 s, which
+    // extrapolates to 850 s at the 5 MB feed ceiling. It is reachable: `makeExcerpt`'s 20 000-char
+    // window cannot cut this shape (there is no `>` after the start tag for `excerptWindow` to
+    // align on, so it returns ''), and its "the window held no visible text" fallback then hands
+    // the whole body to `stripHtml`. The worker path calls `makeExcerpt` on *uncapped* parser
+    // output, so nothing else bounded it either.
+    //
+    // 256 characters is far more than a real end tag's attributes need (`</script data-x="1">`),
+    // and it is what makes the scan linear: each candidate now fails in constant time.
+    re = new RegExp(`</${name}(?:[\\s/][^>]{0,${RAW_TEXT_END_ATTR_MAX}})?>`, 'gi');
     RAW_TEXT_END_RES.set(name, re);
   }
   re.lastIndex = from;
@@ -686,6 +731,24 @@ function transformTags(html, baseUrl, plainText) {
   const parts = [];
   // Per-document memo so an unclosed raw-text/unrendered tag cannot rescan the tail every time.
   const memo = createScanMemo();
+  // Per-name stack of "this start tag was dropped as unreadable", so the end tag that closes it can
+  // be dropped too instead of being emitted on its own.
+  //
+  // A *stack*, not a count, because a kept same-name tag can sit inside a dropped one and its end
+  // tag comes first. `<div a= b="c">text<div>ok</div>` drops the first `<div>`, keeps the second,
+  // and must keep the `</div>` that closes the *second* — a bare "one dropped `<div>` is
+  // outstanding, so eat the next `</div>`" rule ate it and emitted `<div>ok` instead. Pushing a
+  // flag for every start tag and popping on every end tag keeps the two in step, so only the end
+  // tag that really pairs with a dropped start disappears.
+  //
+  // Nothing here can swallow article prose: the decision is per end tag, the walk still visits
+  // every content position, and a name that never had a dropped start never pushes a flag.
+  const openStarts = new Map();
+  const pushStart = (tagName, dropped) => {
+    const stack = openStarts.get(tagName);
+    if (stack) stack.push(dropped);
+    else openStarts.set(tagName, [dropped]);
+  };
   let cursor = 0;
   let tag = findTag(html, 0);
   while (tag) {
@@ -733,15 +796,39 @@ function transformTags(html, baseUrl, plainText) {
     }
 
     if (plainText) {
-      // Every kept tag becomes one space, so "one<br>two" reads as "one two" instead of
-      // "onetwo". An end tag is a separator too.
-      parts.push(' ');
+      // Only *block-level* tags become a word separator, because only they produce whitespace
+      // when a browser renders them.
+      //
+      // Turning every kept tag into a space made "one<br>two" read as "one two" (correct) but also
+      // split words that an inline tag merely decorated: `<p>Un<b>believ</b>able</p>` became
+      // "Un believ able", `<p>H<sub>2</sub>O</p>` became "H 2 O", `1<sup>st</sup>` became
+      // "1 st", and `<strong>` inside Chinese prose inserted a space the browser never showed.
+      // The excerpt is not decoration: the reader renders it as the card body, and the filter
+      // builds its search haystack from it (`${title}\n${excerpt}\n${author}`), so a user typing
+      // the word they can see on screen got no results. Inline elements must contribute nothing.
+      //
+      // A void block element (`<br>`, `<hr>`) still separates, and an end tag separates only when
+      // it closes a block: `</p>` ends a paragraph, `</b>` ends a bold run inside one.
+      parts.push(BLOCK_LEVEL_TAGS.has(name) ? ' ' : '');
     } else if (tag.suspect || tag.gluedName) {
       // dropped: a browser reads this tag's attributes differently from the scan. Checked
       // *before* the "no attributes" shortcut below: a suspect tag can end up with an empty
       // attribute run (`<div a<b>` ends at the `<`), and the shortcut used to copy it out
       // verbatim, defeating the whole point of flagging it.
+      //
+      // The paired end tag goes with it. Dropping only the start left `</div>` in the output with
+      // nothing to close, so a body of `<div a= b="c">TEXT</div>` was stored as `TEXT</div>`.
+      // The content between the tags is not touched — the walk continues from the start tag as
+      // before, and only the end tag at the matched position is consumed.
+      if (tag.kind === 'start' && !tag.selfClose) pushStart(name, true);
     } else if (tag.kind === 'end') {
+      const stack = openStarts.get(name);
+      if (stack && stack.pop() === true) {
+        // This end tag closes a start tag that was dropped, so it goes too.
+        cursor = tag.end;
+        tag = findTag(html, cursor);
+        continue;
+      }
       // Re-emitted from the parsed name, never from the source slice.
       //
       // A browser discards whatever follows the name in an end tag, so `</div >` and `</div>`
@@ -751,11 +838,23 @@ function transformTags(html, baseUrl, plainText) {
       // reaches here at all (it is `drop`, see `findTag`).
       parts.push(`</${tag.name}>`);
     } else if (!tag.attrs || !tag.attrs.trim()) {
+      // A self-closing tag opens nothing, so it must not push: a later `</div>` would pop this
+      // entry instead of the one it actually closes, and the dropped/kept decision would land on
+      // the wrong pair. `<div/>text</div>` used to come out as `<div/>text` — the `</div>` was
+      // eaten by a start tag that never had an end tag.
+      if (!tag.selfClose) pushStart(name, false);
       // A tag with no attributes at all cannot carry anything dangerous, and most tags in an
       // article body are of that kind (`<p>`, `<li>`), so it is copied verbatim instead of going
       // through the attribute passes. The self-closing slash rides along.
       parts.push(html.slice(tag.start, tag.end));
     } else {
+      // Same rule as the two branches above, and it was missing here: a kept start tag *with*
+      // attributes never pushed, so every `</name>` after one popped a flag belonging to an
+      // earlier tag. `<div a= b="c"><div class="k">i</div>` pushed `true` for the dropped outer
+      // `<div>`, nothing for the kept inner one, and the single `</div>` popped `true` and was
+      // eaten — leaving `<div>i`, an unclosed element that HEAD (which dropped only the start tag)
+      // did not produce.
+      if (!tag.selfClose) pushStart(name, false);
       parts.push(`<${tag.name}${sanitizeTagAttributes(tag.name, tag.attrs, baseUrl)}${tag.selfClose}>`);
     }
 
