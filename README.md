@@ -43,12 +43,20 @@ Chromium 需 110+：更早的版本不会因扩展 API 调用而续命 service w
   `.*x.*x.*xz`（512 个 `x` 要 14.5 秒）、`(?:.+,){3}z`（512 个逗号 2.3 秒）、连写三十个 `a?`
   （永不返回）此前都是能跑的正则。`a.*b.*c`、`\s*#?\s*\d+`、`(\d+\.){3}\d+` 这类只有两个、
   或中间隔着「两边的重复都吃不到」的字符的写法不受影响。
-  最后还有一道**实测兜底**：结构规则毕竟都是近似，所以最终会真的把这条正则跑在一段 128/512 字符的
-  短样本上（末尾带一个不可能匹配的哨兵，逼它走完所有回溯路径）；只要已经显出超线性代价就降级。
+  分组的量词同样算进摊平：`(?:a)?` 写十六次就是十六个可变原子（多一对括号不该改变结论），
+  而**前瞻不再切断链**——链在同一个断言内部仍被拒（`(?=.*x.*y.*z)q`），跨断言共享同一批字符
+  仍被拒（`a*(?=a)a*(?=a)a*(?=a)z`，它曾让守卫自己卡 10.7 秒），两个独立断言各持一个 `.*`
+  仍是正则（`(?=.*x)(?=.*y).*z`）。
+  最后还有一道**实测兜底**：结构规则毕竟都是近似，所以最终会真的把这条正则跑在 8 / 16 / 32 / 64 /
+  128 字符逐级加长的短样本上（末尾带一个不可能匹配的哨兵，逼它走完所有回溯路径）；任一级超单次
+  上限、超出上一级的涨幅倍数、或累计超 40 ms，就降级。逐级加长而不是直接跑 512，是因为**兜底
+  本身不能卡死**——旧版只在跑完之后比较阈值，`a*(?=a)` 三个就能让它在自己的验证里停 10 秒。
   实测 30 条常见规则（`/sponsored/`、`/\d{4}-\d{2}-\d{2}/`、`/\bword\b/`、邮箱与文件后缀等）
   最慢 0.03 ms，而真正的炸弹是 0.4 ms 到 780 ms，两者差一个数量级以上，不会误伤。
   而 `(a+b){2}`、`(\d+\.){3}\d+` 这类切不开的写法，以及 `(foo|bar)+` 这种分支首字符不重叠、
   引擎不必猜是哪一支吃掉输入的写法，仍是正则（一律降级会让它们变成永不命中的死规则）。
+  有界范围重复 `{m,n}` 也不误伤：`(\d+\.){1,3}`、`(\w+\s+){2,4}` 这类版本号与词组写法照旧是
+  正则（它们此前被当成嵌套量词炸弹降级成永不命中的死规则），而无界或 `max ≥ 4` 的外层仍然一律拒绝。
   大小写由你写的标志决定：`/ABC/` 只匹配大写，`/abc/i` 才忽略大小写（旧版一律强制 `i`）。
   `v`/`y` 标志会被拒绝而不是悄悄丢掉——去掉它们会改变语义；`g`/`d` 可以安全忽略。
   关键词按**折叠空白后**的文本比较，和搜索框、列表渲染完全一致：标题里换行或连续空格，
@@ -143,14 +151,27 @@ It is built for subscribing: no account, no server, no recommendation feed — e
   (2.3 s on 512 commas) and thirty `a?` in a row (never returns) all compiled as regexes before.
   `a.*b.*c`, `\s*#?\s*\d+` and `(\d+\.){3}\d+` are unaffected: two repeats, or a gap neither
   repeat can consume.
+  A group's own quantifier counts too — `(?:a)?` written sixteen times is sixteen variable atoms,
+  and one extra pair of parentheses must not change the verdict — and a **lookaround no longer cuts
+  the chain**: a chain inside one assertion is still refused (`(?=.*x.*y.*z)q`), one that shares the
+  same characters *across* assertions is still refused (`a*(?=a)a*(?=a)a*(?=a)z`, which used to
+  freeze the guard itself for 10.7 s), while two separate assertions holding one `.*` each stay a
+  regex (`(?=.*x)(?=.*y).*z`).
   A final **measured backstop** covers whatever the structural rules approximate: the pattern is
-  run briefly against short hostile samples ending in a character it cannot match (which forces
-  every backtracking path to be explored), and downgraded if it already shows super-linear cost.
+  run against hostile samples of 8, 16, 32, 64 and 128 characters, each ending in a character it
+  cannot match (which forces every backtracking path to be explored), and downgraded as soon as one
+  step exceeds the per-run ceiling, grows faster than the step before, or the total passes 40 ms.
+  Stepping up rather than jumping to 512 is what keeps the backstop from hanging itself: the old
+  version only compared a threshold *after* the run, and three `a*(?=a)` were enough to stall it
+  inside its own validation for ten seconds.
   Thirty ordinary rules (ad blockers, date/number matchers, `\bword\b`, e-mail and file-extension
   shapes) measure at most 0.03 ms; real bombs measure 0.4–780 ms.
   Disjoint alternation under a repeat (`(foo|bar)+`)
   stays a regex, because the engine does not have to guess which branch consumed the input;
   downgrading it would have turned a working rule into one that matches nothing.
+  Bounded range repeats are not mistaken for bombs either: `(\d+\.){1,3}` and `(\w+\s+){2,4}`
+  (version numbers, word groups) stay regexes — they used to be downgraded into rules that can
+  never match — while an unbounded outer repeat, or one of four or more, is still refused outright.
   Keywords compare against **whitespace-folded** text, exactly like the search box and the rendered
   list, so a title wrapped across lines matches what you see on screen.
   Case sensitivity is yours to choose: `/ABC/` matches upper case only, `/abc/i` ignores case (older
@@ -213,7 +234,7 @@ npm test                          # 单元测试 + 语法/清单/构建校验
 node scripts/build.mjs            # 产出 dist/ 下的 Chromium 与 Firefox 包（版本见下文）
 ```
 
-`npm test` 逐个子进程跑 29 个套件，任何一个失败即中断并退出非零。
+`npm test` 逐个子进程跑 36 个套件，任何一个失败即中断并退出非零。
 `tests/*.test.mjs` 里每个文件都必须被 `package.json` 的 `test` 脚本执行到——这条本身有测试兜底，
 新增套件忘了登记会直接失败，而不是悄悄变成死代码。测试构建全部落在系统临时
 目录（`buildAll(version, outDir)`），**不会动你本地的 `dist/`**。
@@ -609,6 +630,68 @@ node scripts/build.mjs            # 产出 dist/ 下的 Chromium 与 Firefox 包
   （200 MB 的库实测 0.4–0.8 秒、瞬时堆 200–400 MB）。彻底省掉它需要一份持久化的正文键索引——
   故意没做：索引一旦偏低，代价是永远收不回的孤儿正文，而存储自身的可修复性比旧版本上的一次
   清扫更重要。
+- **那条"之后检查的键窗口"取消了**。它原本取最新 4000 个键，理由是"正文按最新优先写，所以
+  孤儿在最新窗口里"——但制造孤儿的路径是保留淘汰与年龄清理，它们删的是**最老**的行，那些行的
+  `body:<id>` 键写在最老一端，窗口恰好把要删的全排除在外：实测 6000 个正文键、保留最新 4000 行
+  之后，2000 个孤儿（10 MB）一次 `remove()` 都没发生，30 轮里线性涨到 30 000 个、150 MB，逼得
+  预算回收只能删**活**正文来凑数。转储本来就必须付，键列表已经在内存里，截断只是把付过的钱
+  再扔一次，所以现在取全量列表——I/O 次数不变。
+- **预算回收删掉的正文不再算"缺正文"**。`bodylessByFeed` 的判据是"有摘要却没有 `bodyKey`"，
+  而预算回收正好会把行变成这个形状，于是"缺正文 → 跳过条件请求头整份重下 → 库再次超预算 →
+  预算回收再删"自己喂自己：一个刚过 160 MB 目标的库每轮重下 20–30 MB、永不收敛。被**单次写入
+  预算**拒收的正文不算（那里有空间，一次完整解析就能收敛，这条不变量仍然成立），只有预算回收
+  记下的 id 才排除。代价是这个记录只在 worker 内存里，worker 重启后那一轮会退回旧行为一次。
+- **前瞻不再切断链式判定，而是"消费路径跳过、断言体各自递归"**。把前瞻当成硬屏障时，
+  `a*(?=a)a*(?=a)a*(?=a)z` 在链式判定里被切成互不相连的段，落到实测兜底——而兜底是真的去跑
+  正则，于是**守卫自己**卡 10.7 秒（编译阶段，发生在每一处规则重载上）。反过来"前瞻一律当
+  零宽"也不行：`(?=.*x)(?=.*y).*z` 这种两个独立断言会被误杀成永不命中的死规则。现在消费路径
+  完全不经过前瞻，断言体各自递归判链，于是链在**一个**断言内部仍被拒、跨断言共享字符流仍被拒、
+  两个独立断言各持一个 `.*` 仍是正则。
+- **实测兜底现在有真正的上界**。以前 `REGEX_PROBE_BUDGET_MS` 只是事后比较的阈值，`timeTest`
+  是裸的 `re.test()`、无法中断，所以"结构全放行 + 测量爆炸"的写法能让守卫卡死自己。现在按
+  8 / 16 / 32 / 64 / 128 字符逐级加长，任一级超单次上限、超出上一级的涨幅倍数、或累计超
+  40 ms 都判为不安全。天花板定在 128 而不是 512：128 已经露出 `a*(?=a)a*(?=a)z` 的 0.365 ms，
+  而 256 会误伤 `a.*b.*c`（0.013 → 0.048 ms，涨幅 3.7 倍）——那是明确保留的形状。
+- **有界范围重复 `{m,n}` 不再被当成嵌套量词炸弹**。`collectUnboundedQuantifiers` 会把
+  `{1,3}` 这类宽有界花括号记成 site，于是 `(\d+\.){1,3}` 落进"组体含任意量词 → 一律拒绝"，
+  而语义等价的 `{3}` 放行——`v1.2.3` 这种常见版本号规则因此变成永不命中的死规则。现在有界外层
+  交给 `hasSplittableRepeat` 精确判定（它本来就在问"组体能不能分裂一段同字符流"），无界或
+  `max ≥ 4` 仍然一律拒绝。
+- **属性值的遮罩从"引号值"扩展到"任意值"**。名字级剥离（`on*` / `class` / `style` / 孤儿 `=`）
+  只在遮罩后的文本上跑，而旧遮罩只遮引号值，裸值原样进入那几条正则：
+  `href=https://ex.com/online-banking` 被当成有个 `on…` 处理器而改成 `href="https://ex.com"`。
+  更糟的是五条剥离正则缺名字边界断言，剥 `class` 时把 `classonclick="alert(1)"` 变成一个**真正
+  生效的 `onclick`**——那是正则层自己写进输出的处理器，DOM 层兜不住。现在所有值都是占位符，
+  剥离正则只看得到属性名；代价是 `title=part one` 仍按 HTML 语义读成 `title=part` 加一个布尔
+  属性 `one`（那是浏览器的读法，不是缺陷）。
+- **解析器的开标签正则要求属性组以非空白开头**。`\s+` 与属性组里的非引号分支都能吃空白，一串
+  n 个空白有 O(n) 种切分、每种都要试到标签末尾失败才回溯，于是单次匹配就是 O(n²)，而 `parseFeed`
+  在每个起始位置重来一遍：64 KB 空白实测 3.1 秒，5 MB 上限外推几十分钟卡死 worker。有界量词
+  `\s{1,16}` 能解决性能，但会改变超过 16 个空白时的捕获组（20 万随机串里 13 460 处差异），所以
+  改用 `(?!\s)` 让空白串只剩一种切分——50 万随机串（含 `\u00a0` / `\u2028` / `\f` / `\v`）捕获组
+  与 `parseAttributes` 输出差异为 0。
+- **导入 OPML 不为缺 scheme 的地址补 scheme**。`normalizeFeedInputUrl` 的补 scheme 是为用户
+  手输地址设计的（`example.com/feed`），而 OPML 解析器已经对 `xmlUrl=` / `url=` 归一化过了；
+  导入路径再补一次，会把 `not-a-url` 变成一个永远抓不到的订阅。判据落在**原始字符串**上：
+  必须以 `http(s)://` 或 `feed:` / `itpc:` / `pcast:` 开头，否则计入新增的 `invalidSkipped`
+  （不污染 `skippedDuplicates`，那句文案说的是"你的订阅已经都在列表里了"）。
+- **冷却期有 24 小时上限**。"三个周期"只对短间隔合理：30 分钟间隔给出 90 分钟正好止住打点，
+  而 `refreshInterval` 的合法上限是两周，三个周期就是 42 天——一个源连续失败 5 次后要消失一个
+  半月，而它可能只是那天站点挂了。上限取 24 小时：足够让死源每轮不再被重试，又不会把恢复的源
+  藏几周；30 分钟间隔的 90 分钟与手动模式的 90 分钟都不变。
+- **规则的命中数缓存键带一个"豁免指纹"**（豁免行数 + 顺序敏感的滚动哈希）。缓存以
+  `state.articles` 的对象标识为键，而 flags-only 回显是**就地**改同一个数组，于是另一个标签页
+  点「保留」不会让缓存失效，规则面板与侧栏徽标同屏矛盾。指纹而不是纯计数，是因为"同一批回显里
+  保留 B、取消保留 A"计数不变而每个数字都变；用指纹而不是清缓存，是因为读/星标回显每次都清会让
+  一个展开的规则面板每次切换都重走整库（20 000 行 11.7 ms）。
+- **结构签名里没有 `sectionSize`**。它唯一的消费者是 `#listCount` 的文本，而那段文本在签名比较
+  **之前**就已写入——所以"本栏多了一篇文章"与"哪些卡片存在"无关。搜索框里有 1000 张卡片时，
+  后台每刷新到一篇被当前查询排除在外的文章就重建整个窗口（约 1.1 万节点）：实测 5 次到达 5 次
+  重建，去掉后 0 次，而表头两版都正确。匹配的文章到达时仍然会重建。
+- **规则面板忙碌时不禁用持有焦点的那个控件**。浏览器给持有焦点的控件设 `disabled` 会立刻把它
+  blur 掉，`captureRuleFocus()` 随后读到 `<body>` 返回 null，而 Tab 陷阱绑在对话框上——焦点在
+  `<body>` 时 keydown 根本不派发过去，下一次 Tab 就走出对话框落到背景里的「全部刷新」。保留它
+  是安全的：所有行内处理器动手前都先查 `savingRules`，disable 在这里只是"别让人误以为还能点"。
 
 ## 许可证 / License
 

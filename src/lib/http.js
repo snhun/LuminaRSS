@@ -44,7 +44,26 @@ export function decodeResponseBytes(bytes, contentType = '') {
   // < 0x80) and the document decodes to "<\0?\0x\0m\0l\0…" — 126 NULs, so `parseFeed` throws
   // "Unsupported feed format" and a perfectly valid feed reads as unsupported. The same document
   // with `charset=utf-16le` in the header already worked, so only this gap was broken.
-  const nulProbe = bytes.subarray(0, Math.min(bytes.byteLength, 64));
+  //
+  // The probe is *relative*, and it looks at 512 bytes rather than 64.
+  //
+  // The old test was `oddNul > probe.length / 4` over the first 64 bytes, i.e. "more than 16 odd
+  // NULs". Every UTF-16 code unit contributes exactly one NUL at an odd index in UTF-16LE (the high
+  // byte of an ASCII *or* CJK character), so 64 bytes of UTF-16 hold at most 32 — but the count
+  // lands on 16 exactly as soon as the ASCII part of the opening is short enough, and 16 > 16 is
+  // false. Measured on `<rss><title>中文标题很长很长的标题内容在这里</title></rss>`: 16 odd NULs in
+  // the first 64 bytes (26 in the whole 84-byte string), so the probe missed, strict UTF-8 accepted
+  // the ASCII half, and `parseFeed` reported "不支持的格式" for a valid feed. The other prefixes
+  // cleared the bar by luck: `<?xml version="1.0"?>…` and `<rss><channel>…` measure 32 and 30.
+  //
+  // A count relative to the window's own length is fragile in the same way, so the test is now
+  // parity against parity — the one comparison that does not depend on how much ASCII the prefix
+  // happens to contain. In UTF-16LE the odd count dominates and the even count is 0; in UTF-16BE
+  // the reverse; in ASCII, UTF-8, GBK or Shift_JIS neither parity dominates (a NUL there is a
+  // stray byte, at most a couple of them). Requiring 4:1 *and* at least 4 occurrences is what
+  // keeps a body with one or two embedded NULs from being re-read as UTF-16: measured 1 odd / 0
+  // even for a single stray NUL, which fails both halves of the test.
+  const nulProbe = bytes.subarray(0, Math.min(bytes.byteLength, 512));
   if (nulProbe.includes(0)) {
     let oddNul = 0;
     let evenNul = 0;
@@ -53,9 +72,8 @@ export function decodeResponseBytes(bytes, contentType = '') {
       if (i % 2 === 1) oddNul += 1;
       else evenNul += 1;
     }
-    const half = nulProbe.length / 4;
-    if (oddNul > half) return decodeOr(bytes, 'utf-16le');
-    if (evenNul > half) return decodeOr(bytes, 'utf-16be');
+    if (oddNul >= 4 && oddNul > evenNul * 4) return decodeOr(bytes, 'utf-16le');
+    if (evenNul >= 4 && evenNul > oddNul * 4) return decodeOr(bytes, 'utf-16be');
   }
 
   let charset = '';

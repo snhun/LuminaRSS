@@ -56,17 +56,37 @@ const CHAIN_REPEAT_CAP = 3;
 // cannot make the analysis itself expensive. Past it the pattern is treated as one unknown
 // variable atom, which is the conservative answer.
 const CHAIN_ATOM_BUDGET = 4000;
-// Budget for the measured backstop (`regexShowsBacktracking`).
+// 实测兜底（`regexShowsBacktracking`）的四道闸门。
 //
-// Calibrated against two corpora on a 128-character haystack. Thirty ordinary user rules (ad
-// blockers, date/number matchers, `\bword\b`, e-mail and file-extension shapes) all measure at
-// most 0.03 ms. Ten known bombs measure at least 0.40 ms and up to 784 ms. 0.15 ms sits between
-// them, and the 8 ms ceiling above it means a machine four times slower than this one still
-// reaches the same verdict.
-const REGEX_PROBE_BUDGET_MS = 8;
-// Below this the 128-character pass is unambiguously fine and the 512 pass is skipped, so an
-// ordinary rule costs a handful of microseconds.
-const REGEX_PROBE_SMALL_MS = 0.15;
+// 旧版是"先跑 128 字符，明显不慢就跳过 512，否则把 128 和 512 的较大值跟 8 ms 比"——
+// 它只有**事后**阈值，没有任何**上界**：`re.test()` 不可中断，一旦某次调用要 10 秒，
+// 守卫自己就卡 10 秒。实测 `a*(?=a)` 三次（24 个字符）让 `compileFilterRules` 自己花了
+// 10 340 ms，k=4 超过 60 秒没返回；而编译发生在 reader / background / storage / popup
+// 每一处规则重载上，等于把"守卫"变成了新的卡死点。
+//
+// 现在改成**分级样本**：长度从 8 字符起逐级加长，任一级出现下面任一情况就立刻判不安全：
+//
+//  1. 单次 `test()` 达到 `PROBE_CEILING_MS`（8 ms）——512 字符标题上这就是几百毫秒；
+//  2. 某一级的最坏耗时比上一级涨了 `PROBE_GROWTH` 倍以上——长度涨得比这慢时，耗时涨得比它
+//     快就是超线性：翻倍 2 倍是线性，4 倍二次方、8 倍三次方、指数更高；
+//  3. 累计耗时超过 `PROBE_DEADLINE_MS`——把守卫自己的开销真正钉死。
+//
+// 为什么从 8 字符起步而不是 128：炸弹在小样本上就已经露头，而小样本便宜到可以多测几级。
+// 实测（预热后取两次最小值，最坏 haystack）：`(a+){10}z` 10 字符 0.007、12 字符 0.029、
+// 14 字符 0.116、16 字符 0.447（4.7 倍→判超线性，此时只花了 0.6 ms）；`a+a+a+a+b` 16 字符
+// 0.016、20 字符 0.046、24 字符 0.108（2.4 倍→拒）。全部在到达"贵"的长度之前被涨幅抓住。
+//
+// 天花板是 128 字符而不是 512：128 这一级已经把 `a*(?=a)a*(?=a)z` 的 0.365 ms 露出来了，
+// 而再往上就会误伤真正二次方的常规写法——`a.*b.*c` 在 128 是 0.013 ms、256 是 0.048 ms，
+// 涨幅 3.7 倍超过阈值，但它正是 README 明确保留的"两个通配符"形状。所以 0.03 ms 的噪声地板
+// 之上才看倍数，而 128 字符时常规规则（内置包、日期/版本/邮箱、`\bword\b`、`a.*b.*c`、
+// 六条常用前瞻）实测最大 0.016 ms，全在地板之下。
+const PROBE_CEILING_MS = 8;
+const PROBE_GROWTH = 2.5;
+const PROBE_NOISE_MS = 0.03;
+const PROBE_DEADLINE_MS = 40;
+// 长度逐级翻倍，倍数判定因此可以读成"翻倍后耗时涨了几倍"。
+const PROBE_RUNGS = Object.freeze([8, 16, 32, 64, 128]);
 // The trailing NUL cannot appear in a feed title, so a match always ultimately fails — which is
 // the only state in which a backtracker has to explore every split.
 const PROBE_SENTINEL = '\u0000S';
@@ -125,6 +145,15 @@ const UNSAFE_FLAT_PRODUCT = 2_500;
 const BOUNDED_BRACE = /^\{(\d+)(?:,(\d*))?\}/;
 // Any quantifier at all — used to decide whether a group's body can split a run.
 const ANY_QUANTIFIER = /[+*]|\{\d+(?:,\d*)?\}/;
+// A `?` quantifier, but *not* a group modifier (`?:`, `?=`, `?!`, `?<=`, `?<!`, `?<name>`).
+//
+// 它必须单独存在，**不能**并进 `ANY_QUANTIFIER`：那个正则还被 shape-1 用来问"组体里有没有
+// 量词"，把 `?` 加进去会让 `(?:true|false)+` 因为 `?:` 被当成量词而误杀（实测：从 regex
+// 变成 substring，一条常用规则直接失效）。所以只在实测兜底的闸门里单独判一次，让
+// "只用 `?` 拼出来的炸弹"至少能走到实测那一步。
+const QUESTION_QUANTIFIER = /\?(?![:=!<])/;
+// 外层重复到这个次数以上就一律拒绝（README 记录的"外层重复 ≥4 次且组内有任意量词"）。
+const BOUNDED_GROUP_SPLIT_MAX = 4;
 // Only the flags whose *shape* can be a regex tail; anything else means "this was not a /regex/".
 const VALID_REGEX_FLAGS = /^[dgimsuvy]*$/;
 
@@ -226,26 +255,29 @@ function collectUnboundedQuantifiers(body) {
  * Every structural test above is an approximation, and each review round found a shape the
  * approximations missed; the question "does this actually blow up?" cannot be approximated wrong.
  *
- * Deliberately cheap and bounded:
- *  - haystacks are 128 and 512 characters of a single repeated character, the shapes that make a
- *    backtracker re-explore (`a`, space, digit, `ab`, `#`);
- *  - the 128-character pass runs first and returns immediately when it is obviously fine, so an
- *    ordinary rule costs a handful of microseconds and never pays for the 512 pass;
- *  - the whole probe is skipped when the pattern has no variable-length repeat at all (there is
- *    nothing to backtrack over), and when it is too long to be a plausible user rule;
- *  - the measured time is the *minimum* of two runs, so a scheduler hiccup cannot condemn a rule.
+ * The one thing it must not do is become the freeze it exists to prevent. `re.test()` cannot be
+ * interrupted, so the *sizes* it is allowed to try are the budget: samples start at 16 characters
+ * and only double while the cost stays flat, and the whole probe gives up after
+ * `PROBE_DEADLINE_MS`. See the constants above for the measurements this ladder is calibrated on.
  *
- * The threshold is far above any legitimate pattern measured at these lengths (the built-in pack
- * and a corpus of ordinary rules all come in under 0.1 ms) and far below a real bomb (hundreds of
- * milliseconds to seconds). A false positive costs one literal search; a false negative freezes
- * the reader and blocks the service worker.
+ *  - haystacks are single-character runs (`a`, space, digit, `a…b…a`, `a…b…c…a`), the shapes that
+ *    make a backtracker re-explore;
+ *  - every haystack ends in a sentinel the pattern cannot match, which is the only state in which
+ *    a backtracker has to exhaust every split;
+ *  - the probe is skipped when the pattern has no variable-length repeat at all (nothing to
+ *    backtrack over) and when it is too long to be a plausible user rule;
+ *  - the measured time is the *minimum* of two runs, so a scheduler hiccup cannot condemn a rule.
  *
  * @param {string} body regex source, without delimiters or flags
  * @returns {boolean}
  */
 function regexShowsBacktracking(body) {
   // Nothing to backtrack over without a variable-length repeat.
-  if (!ANY_QUANTIFIER.test(body)) return false;
+  //
+  // `?` is deliberately checked separately: `ANY_QUANTIFIER` must not contain it (it is also the
+  // "does this group body quantify" test, where `?:` would false-positive), but a run of bare
+  // `?` is exactly the `a?`×30 family that no other gate sees, and it has to reach the probe.
+  if (!ANY_QUANTIFIER.test(body) && !QUESTION_QUANTIFIER.test(body)) return false;
   if (body.length > 500) return true; // no plausible user rule; refuse rather than measure
   let re;
   try {
@@ -263,36 +295,42 @@ function regexShowsBacktracking(body) {
     }
   }
   const run = (hay) => {
-    // Warm-up, then the minimum of three.
+    // Warm-up, then the minimum of two.
     //
     // The *first* call to `test()` on a freshly compiled regex pays for lazy compilation and for
-    // the JIT compiling the pattern — a few hundred microseconds that has nothing to do with
+    // the JIT compiling the pattern — a few hundred microseconds that have nothing to do with
     // backtracking, and which condemned ordinary bounded patterns such as `.{0,4}.{0,4}x` (0.8 ms
-    // at the 911-character cap, i.e. harmless). Warm-up plus a min-of-three measures the steady
+    // at the 911-character cap, i.e. harmless). Warm-up plus a min-of-two measures the steady
     // state, which is what a reader actually pays per article.
     timeTest(re, hay);
-    let best = Infinity;
-    for (let i = 0; i < 3; i += 1) best = Math.min(best, timeTest(re, hay));
-    return best;
+    return Math.min(timeTest(re, hay), timeTest(re, hay));
   };
-  // Every haystack gets a trailing sentinel the pattern cannot match.
-  //
-  // This is the whole trick. A backtracking bomb is only expensive when the match ultimately
-  // *fails*: the engine has to exhaust every split before giving up. Against a haystack that
-  // happens to match — or that lets the pattern stop early — it returns immediately.
-  // `(a+)?(a){2}a{3,}(?:a|a)` measures 0.01 ms on 128 `a`s, but the same pattern with a trailing
-  // `z` measures 0.39 ms at 128 and 16 ms at 512, because now every split has to be tried.
-  // Without the sentinel the probe was measuring nothing for exactly the shapes it exists for.
-  //
-  // The haystacks also *satisfy* the pattern's likely literals (`a`, then `a…b…a`, then
-  // `a…b…c…a`), so a pattern that needs those characters cannot bail out early. That is what
-  // separates a real bomb from `a.*b.*c`, which is quadratic in theory but measures 0.016 ms
-  // because `b` never appears in a haystack of `a`s and the engine fails immediately.
-  const small = Math.max(...PROBE_HAYSTACKS.map((make) => run(make(128))));
-  // Clearly fine: return without paying for the longer pass.
-  if (small < REGEX_PROBE_SMALL_MS) return false;
-  const large = Math.max(...PROBE_HAYSTACKS.map((make) => run(make(512))));
-  return Math.max(small, large) >= REGEX_PROBE_BUDGET_MS;
+  // One rung: the worst haystack at this length.
+  const rung = (n) => {
+    let worst = 0;
+    for (const make of PROBE_HAYSTACKS) worst = Math.max(worst, run(make(n)));
+    return worst;
+  };
+
+  // Each rung costs `5 haystacks × 3 runs`; the estimate is only used to stop early, so it is
+  // allowed to be rough.
+  const RUNS_PER_RUNG = PROBE_HAYSTACKS.length * 3;
+  let spent = 0;
+  let previous = 0;
+  for (let i = 0; i < PROBE_RUNGS.length; i += 1) {
+    if (spent > PROBE_DEADLINE_MS) return true;
+    const current = rung(PROBE_RUNGS[i]);
+    spent += current * RUNS_PER_RUNG;
+    // A rung that already costs milliseconds on a 128-character sample is a bomb: every ordinary
+    // rule measured here is under 0.02 ms, and the title cap is 512 characters, i.e. four times
+    // longer, so a linear pattern would still be microseconds.
+    if (current >= PROBE_CEILING_MS) return true;
+    // Super-linear growth between two rungs of *doubled* length. Ignored below the noise floor:
+    // at 0.02 ms a 1.6× reading is scheduler jitter, not a trend.
+    if (previous > PROBE_NOISE_MS && current > previous * PROBE_GROWTH) return true;
+    previous = current;
+  }
+  return false;
 }
 
 /** Time one `test()` call, in milliseconds. */
@@ -342,10 +380,26 @@ function hasUnsafeQuantifiers(body) {
       // with a disjoint first character.
       if (branches.some((branch) => ANY_QUANTIFIER.test(branch))) return true;
     }
-    // *Any* quantifier inside, not only an unbounded one: `(a{1,3})+` has no `+`/`*`/`{n,}` in
-    // its body, yet the bounded inner repeat can still split a run, and it cost 926 ms on a
-    // 30-character title.
-    if (ANY_QUANTIFIER.test(site.groupBody)) return true;
+    // *Any* quantifier inside an **unbounded** outer repeat, not only an unbounded inner one:
+    // `(a{1,3})+` has no `+`/`*`/`{n,}` in its body, yet the bounded inner repeat can still split
+    // a run, and it cost 926 ms on a 30-character title.
+    //
+    // A *bounded* outer repeat must not be refused by this crude test any more. It fired on
+    // "the group body contains some quantifier", which is not the same question as "the group can
+    // split one run of characters", and the difference is the whole `{m,n}` family of ordinary
+    // user rules: `\d+(\.\d+){1,3}`, `\bv(\d+\.){1,3}\d+`, `(\w+\s+){2,4}` were all downgraded to
+    // dead literal searches, while their fixed-count twins `{3}` / `{2}` / `{4}` — which are
+    // semantically equivalent at this size and measured at 0.08 ms on a 512-character title —
+    // stayed regexes. The version-string spelling `v1.2.3` is exactly the kind of rule a user
+    // writes, and a downgraded rule never matches anything.
+    //
+    // `collectUnboundedQuantifiers` only records `{m,n}` as a site when its maximum is wide
+    // (`WIDE_BOUNDED_MAX`), so a bounded site here means "a repeat that *could* split"; whether it
+    // actually does is `hasSplittableRepeat`'s question, and that test already answers it exactly
+    // for every one of these shapes (`(a+){2}` and `(a+){0,2}` are refused there, `(\d+\.){1,3}`
+    // and `(\w+\s+){2,4}` are not). Keeping the crude test as well only re-added the false
+    // positives the precise test had just avoided.
+    if (ANY_QUANTIFIER.test(site.groupBody) && isUnboundedSite(body, site)) return true;
   }
 
   // Shape 4: several variable-length repeats that can split one run between them, even when every
@@ -1109,17 +1163,12 @@ const ZERO_WIDTH_ATOM = Object.freeze({
   variable: false,
   nullable: true,
   zeroWidth: true,
-  barrier: false,
 });
-// Lookarounds are assertions: their atoms are evaluated, and can backtrack *among themselves*,
-// but they never combine with the atoms around them. A barrier keeps a chain from crossing one.
-const BARRIER_ATOM = Object.freeze({ ...ZERO_WIDTH_ATOM, barrier: true });
 const UNKNOWN_ATOM = Object.freeze({
   ranges: null,
   variable: true,
   nullable: true,
   zeroWidth: false,
-  barrier: false,
 });
 
 /**
@@ -1191,11 +1240,16 @@ function matchingGroupEnd(body, openIndex) {
  * its branches one after another, which can only make the answer more conservative. Anything
  * this walk cannot read becomes `UNKNOWN_ATOM` — variable, and overlapping everything.
  *
+ * Lookarounds are *transparent* here: they consume nothing, so the atoms on either side of one
+ * still compete for the same characters. Their own bodies are handed back through
+ * `lookarounds` so the caller can judge each assertion separately (see `hasCubicChain`).
+ *
  * @param {string} body
  * @param {Array<object>} out
  * @param {{count: number}} budget shared atom budget, so nesting cannot blow the cost up
+ * @param {string[]} [lookarounds] collects the bodies of every assertion encountered
  */
-function flattenAtoms(body, out, budget) {
+function flattenAtoms(body, out, budget, lookarounds = null) {
   let i = 0;
   const push = (ranges, quant, forcedVariable = false) => {
     budget.count += 1;
@@ -1204,7 +1258,6 @@ function flattenAtoms(body, out, budget) {
       variable: forcedVariable || Boolean(quant && quant.variable),
       nullable: forcedVariable || Boolean(quant && quant.nullable),
       zeroWidth: false,
-      barrier: false,
     });
   };
   while (i < body.length) {
@@ -1293,11 +1346,47 @@ function flattenAtoms(body, out, budget) {
       const branches = splitTopLevelAlternation(innerBody) || [innerBody];
       const max = quant ? quant.max : 1;
       const reps = max === 0 ? 0 : Math.min(Math.max(max, 1), CHAIN_REPEAT_CAP);
-      if (isLookaround) out.push(BARRIER_ATOM);
-      for (let r = 0; r < reps; r += 1) {
-        for (const branch of branches) flattenAtoms(branch, out, budget);
+      // A lookaround consumes nothing, so it must not cut the chain of the atoms around it.
+      //
+      // It used to be flattened between two `BARRIER_ATOM`s, which put the barrier exactly where
+      // the danger is: `a*(?=a)a*(?=a)a*(?=a)z` is three unbounded repeats over one run of `a`s —
+      // each assertion only requires that an `a` follows — and it cost 12.5 ms at 128 characters
+      // and 2 194 ms at 512. Worse, the guard's own measured backstop then had to *run* it:
+      // `compileFilterRules` took 10 340 ms on those 24 characters and k=4 did not return in 60 s.
+      // Compilation happens on every rule reload in the reader, the worker, the storage layer and
+      // the popup, so the guard itself had become the freeze.
+      //
+      // Its body still has to be judged, because three variable atoms inside *one* assertion do
+      // multiply with each other — that is the shape round 13 pinned as `(?=.*x.*y.*z)q`. So the
+      // body goes to `lookarounds` for a separate chain test instead of into this chain.
+      if (isLookaround) {
+        const inner = branches.length === 1 ? branches[0] : branches.join('|');
+        if (lookarounds) lookarounds.push(inner);
+        // `(?=…)` is not quantifiable in JS, so `quant` is always null here; the modifier itself
+        // is the only syntax.
+        continue;
       }
-      if (isLookaround) out.push(BARRIER_ATOM);
+      const mark = out.length;
+      for (let r = 0; r < reps; r += 1) {
+        for (const branch of branches) flattenAtoms(branch, out, budget, lookarounds);
+      }
+      // Propagate the group's own quantifier onto what the expansion produced.
+      //
+      // `readQuantifier` was called here and the result thrown away, so every quantified group was
+      // flattened as if it were required: `(?:a)?` became a *required* `a` atom with
+      // `variable: false`. Sixteen of them therefore looked like sixteen literals, the chain saw no
+      // variable atoms at all, and the measured backstop's gate (`ANY_QUANTIFIER`) has no `?` in it
+      // — so nothing ran. Measured on one 512-character title: 14 groups 144 ms, 16 groups 622 ms,
+      // 18 groups 2 558 ms, and `(?:a|aa)?`×16 96 935 ms. `a?`×16 without the parentheses is
+      // correctly refused; one pair of brackets was the whole bypass.
+      //
+      // The quantifier repeats the *whole* group, so it makes the group nullable (the whole thing
+      // can be skipped) and hands the "how much does this group consume" question to its last
+      // atom — which is exactly where a chain's split point lives.
+      if (quant && out.length > mark) {
+        if (quant.nullable) out[mark] = { ...out[mark], nullable: true };
+        if (quant.variable) out[out.length - 1] = { ...out[out.length - 1], variable: true };
+      }
       continue;
     }
     if (ch === '^' || ch === '$') {
@@ -1333,27 +1422,20 @@ function atomsLinked(atoms, i, j) {
 
 /** Is there a chain of `minLength` linked variable atoms in `atoms`? */
 function hasChainOf(atoms, minLength) {
-  const segments = [[]];
-  for (const atom of atoms) {
-    if (atom.barrier) segments.push([]);
-    else segments[segments.length - 1].push(atom);
+  const variable = [];
+  for (let i = 0; i < atoms.length; i += 1) {
+    if (atoms[i].variable) variable.push(i);
   }
-  for (const segment of segments) {
-    const variable = [];
-    for (let i = 0; i < segment.length; i += 1) {
-      if (segment[i].variable) variable.push(i);
+  const longest = new Map();
+  for (const i of variable) {
+    let best = 1;
+    for (const j of variable) {
+      if (j >= i) break;
+      if (!atomsLinked(atoms, j, i)) continue;
+      best = Math.max(best, (longest.get(j) || 1) + 1);
     }
-    const longest = new Map();
-    for (const i of variable) {
-      let best = 1;
-      for (const j of variable) {
-        if (j >= i) break;
-        if (!atomsLinked(segment, j, i)) continue;
-        best = Math.max(best, (longest.get(j) || 1) + 1);
-      }
-      if (best >= minLength) return true;
-      longest.set(i, best);
-    }
+    if (best >= minLength) return true;
+    longest.set(i, best);
   }
   return false;
 }
@@ -1366,13 +1448,29 @@ function hasChainOf(atoms, minLength) {
  * them compiling as a real regex, because each structural test above looks at a different
  * shape and none of them asks how many repeats can share one run. `a.*b.*c` (two), `(\d+\.){3}\d+`
  * and `\s*#?\s*\d+` are unaffected: their gaps require characters the runs cannot consume.
+ *
+ * A lookaround is judged in two places, and the split is what keeps both halves honest:
+ *
+ *  - the *consuming* path skips assertions entirely (`flattenAtoms`), so `a*(?=a)a*(?=a)a*(?=a)z`
+ *    flattens to `a* a* a* z` and is refused as the three-repeat chain it is. A lookaround is
+ *    zero-width: it says nothing about how many characters the `a*`s around it consume;
+ *  - each assertion's own body is flattened on its own, so `(?=.*x.*y.*z)q` is refused for the
+ *    three `.*` *inside* it, while `(?=.*x)(?=.*y).*z` is not: two separate assertions hold one
+ *    `.*` each, and the consuming path has only one. They are evaluated independently by the
+ *    engine, so they do not multiply — that distinction is what round 13 pinned as a regex.
  */
 function hasCubicChain(body) {
   const branches = splitTopLevelAlternation(body) || [body];
   for (const branch of branches) {
     const atoms = [];
-    flattenAtoms(branch, atoms, { count: 0 });
+    const lookarounds = [];
+    flattenAtoms(branch, atoms, { count: 0 }, lookarounds);
     if (hasChainOf(atoms, UNSAFE_CHAIN)) return true;
+    // Each assertion body is its own chain. One level of nesting is enough in practice
+    // (`(?=(?=a+)+)`) and the recursion below keeps it correct for deeper ones.
+    for (const inner of lookarounds) {
+      if (hasCubicChain(inner)) return true;
+    }
   }
   return false;
 }

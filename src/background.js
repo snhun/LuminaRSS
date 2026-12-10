@@ -55,6 +55,7 @@ import {
   normalizeFeedInputUrl,
   feedDedupeKey,
   httpSiteUrl,
+  wasBodyEvicted,
 } from './lib/storage.js';
 
 const ALARM_NAME = 'lumina_rss_refresh';
@@ -974,6 +975,20 @@ function mergeFeedResults(fetchResults, { final = true } = {}) {
               suffix += 1;
             }
             item.id = candidate;
+            // The tombstone check has to run again on the id we are actually about to store.
+            //
+            // Every removal path tombstones the id it *stored*, and for a colliding item that is
+            // the feed-suffixed one written here — not the parser id checked at the top of this
+            // loop. `addFeedOnce()` already has the two steps in this order; the merge had them
+            // reversed, so a cleaned-up collision came straight back: measured, one ordinary
+            // alarm tick after `CLEAR_READ_ARTICLES` re-ingested the article as unread, moved the
+            // badge from 2 to 3 and announced "本次刷新共获取到 1 篇新文章" — and the row it stored
+            // was a duplicate of a row the user had asked to be rid of. Nothing else can catch it:
+            // the top-of-loop check ran against an id no tombstone can carry, and the id is only
+            // rewritten here.
+            if (isGraveArticle(item.id, graves)) {
+              continue;
+            }
           }
           idOwners.set(item.id, feed.id);
           newIds.add(item.id);
@@ -1224,6 +1239,7 @@ async function refreshFeedsJob(targetFeedId = null, isBackground = false, option
     return { newCount: 0, errors: [], skipped: 0, cooling, fetchedIds: [] };
   }
 
+  const bodyLimit = Number(initialState.settings.maxArticlesPerFeed) || DEFAULT_MAX_ARTICLES_PER_FEED;
   const articleCountByFeed = new Map();
   // Rows that claim no cached body. See `hasBodyless` in `fetchFeedBatch`.
   //
@@ -1233,15 +1249,70 @@ async function refreshFeedsJob(targetFeedId = null, isBackground = false, option
   // left `hasBodyless` true for ever and that feed was re-downloaded and re-parsed in full on
   // every run, while its stored ETag was never sent. A row with an excerpt and no `bodyKey` is
   // the real case: a body the per-save budget refused, which the next full parse can supply.
+  //
+  // Two more shapes look identical to that "the per-save budget refused it" row and are *not*
+  // missing a body a re-download could supply. Counting either one keeps `hasBodyless` true for
+  // ever and turns the conditional-request fast path off for that feed permanently:
+  //
+  //  1. **A body the global budget pass evicted** (`wasBodyEvicted`). `trimBodyStorage()` deletes
+  //     bodies — and clears `bodyKey` — once the store passes 160 MB, i.e. only while it is over
+  //     budget. Re-downloading such a row puts the store back over target, so the very next trim
+  //     evicts the same body again: "missing body → full download → budget evicts → missing body"
+  //     fed itself. Measured on 100 feeds × 50 rows × 12 000 CJK characters (≈180 MB, just past
+  //     the target): 15 of 100 feeds re-downloaded in full on round 30, 27 MB per round, with
+  //     `bodyless` oscillating between 400 and 900 and never reaching zero; an extreme library
+  //     settled at ~290 MB per round (3 183 MB over 10 rounds). A row the *per-save* budget
+  //     refused is deliberately not in that set — there is room for it, and one full parse
+  //     converges (README: "正文被单次写入预算拒收后，必须能再回来").
+  //  2. **A pinned row that sits outside the body window.** `compactParsedItems()` keeps the body
+  //     of the newest `bodyLimit` items only, while a pinned row is never evicted by retention —
+  //     so an auto-starred item that has since been pushed past the window can never get its body
+  //     back, however many times the feed is downloaded. Measured: one feed, 657 KB re-downloaded
+  //     every round with `newCount` stuck at 0 and three consecutive runs byte-identical.
+  //
+  //     The rank test is per feed and newest-first, the same order `compactParsedItems()` sorts by.
+  //     Ranking the *stored* rows is a lower bound on the item's rank in the parsed list (anything
+  //     newer that retention dropped ranks above it), so "stored rank ≥ bodyLimit" implies "parsed
+  //     rank ≥ bodyLimit" — the exclusion can never hide a body that a download would have kept.
+  //     The rank is the count of *strictly newer* rows rather than an array index, so two rows
+  //     sharing a timestamp cannot be ordered differently here than in the parsed list (a stable
+  //     sort preserves input order, and the stored array's order is not the feed's).
+  const rankNeeded = new Set();
+  for (const a of initialState.articles) {
+    if (!a.bodyKey && a.excerpt && !wasBodyEvicted(a.id) && isPinnedArticle(a)) rankNeeded.add(a.feedId);
+  }
+  const rankInFeed = new Map();
+  if (rankNeeded.size > 0) {
+    const byFeed = new Map();
+    for (const a of initialState.articles) {
+      if (!rankNeeded.has(a.feedId)) continue;
+      let list = byFeed.get(a.feedId);
+      if (!list) {
+        list = [];
+        byFeed.set(a.feedId, list);
+      }
+      list.push(a);
+    }
+    for (const list of byFeed.values()) {
+      list.sort((x, y) => (y.publishedAt || 0) - (x.publishedAt || 0));
+      let groupStart = 0;
+      for (let i = 0; i < list.length; i += 1) {
+        if (i > 0 && (list[i].publishedAt || 0) !== (list[i - 1].publishedAt || 0)) groupStart = i;
+        rankInFeed.set(list[i].id, groupStart);
+      }
+    }
+  }
   const bodylessByFeed = new Map();
   for (const a of initialState.articles) {
     articleCountByFeed.set(a.feedId, (articleCountByFeed.get(a.feedId) || 0) + 1);
-    if (!a.bodyKey && a.excerpt) bodylessByFeed.set(a.feedId, (bodylessByFeed.get(a.feedId) || 0) + 1);
+    if (a.bodyKey || !a.excerpt) continue;
+    if (wasBodyEvicted(a.id)) continue;
+    if (isPinnedArticle(a) && (rankInFeed.get(a.id) ?? 0) >= bodyLimit) continue;
+    bodylessByFeed.set(a.feedId, (bodylessByFeed.get(a.feedId) || 0) + 1);
   }
 
   const errors = [];
   const deadline = Date.now() + MAX_REFRESH_MS;
-  const bodyLimit = Number(initialState.settings.maxArticlesPerFeed) || DEFAULT_MAX_ARTICLES_PER_FEED;
   // `force` skips the conditional-request headers for an explicit single-feed refresh: the
   // caller wants fresh metadata (a cleared custom title, say), and a `304 Not Modified`
   // answers with no feed body at all.
@@ -1251,7 +1322,24 @@ async function refreshFeedsJob(targetFeedId = null, isBackground = false, option
   let processed = 0;
   let totalNew = 0;
   let notifyCount = 0;
-  let deferredMaintenance = false;
+  // Whether the batch this run *ended* on paid for the housekeeping itself.
+  //
+  // The previous bookkeeping was sticky in the wrong direction: every non-final batch set a
+  // `deferredMaintenance` flag and nothing ever cleared it, so a run that committed two batches
+  // paid for the orphan sweep and the budget pass three times over — the flag demanded a trailing
+  // pass even though the final batch's own save had just done exactly that work. Measured on a
+  // 100-feed store: one batch = 2 whole-store sweeps, two batches = 5 (the orphan sweep and the
+  // budget pass each ran twice for the same rows).
+  //
+  // Only the last merged batch decides. A non-final batch skipping maintenance is *expected*, not
+  // a debt: it wrote with `deferMaintenance` on purpose, and every merge rebuilds the full article
+  // array, so the batch after it covers the same rows. The debt exists for exactly one situation —
+  // the run ended on a batch that did not pay:
+  //  - the time budget cut the run short, so the last batch processed was not `final` and wrote
+  //    deferred;
+  //  - the last batch was `final` but only rewrote feed rows (a steady-state all-304 refresh sets
+  //    `lastFetched`, which is a feeds-only save and runs no sweep) or wrote nothing at all.
+  let maintenancePaid = false;
   // Per-feed split of the run's counts, so a single-feed caller that rides along can be answered
   // with its own feed's numbers instead of the whole library's.
   const newByFeed = new Map();
@@ -1278,7 +1366,6 @@ async function refreshFeedsJob(targetFeedId = null, isBackground = false, option
     cursor = nextIndex;
     processed += results.size;
     const final = cursor >= targetFeeds.length;
-    if (!final) deferredMaintenance = true;
     const merged = await mergeFeedResults(results, { final });
     totalNew += merged.totalNew;
     notifyCount += merged.visibleNewCount;
@@ -1288,14 +1375,16 @@ async function refreshFeedsJob(targetFeedId = null, isBackground = false, option
     for (const [feedId, n] of merged.visibleNewByFeed || []) {
       visibleNewByFeed.set(feedId, (visibleNewByFeed.get(feedId) || 0) + n);
     }
-    // A final batch that skipped maintenance leaves the same debt a non-final one does.
-    if (!merged.maintained) deferredMaintenance = true;
+    // Assigned, never accumulated: whatever the last batch did is the answer for the run.
+    maintenancePaid = merged.maintained;
   }
 
-  // Any batch that was not the last one wrote with `deferMaintenance`, including the only
-  // batch of a run that the time budget cut short: the badge (and the deferred orphan sweep)
-  // has to be recomputed here or it would keep a stale count.
-  if (deferredMaintenance) {
+  // One trailing pass, and only when the batch this run ended on did not pay for it.
+  //
+  // This is the "the run ended on a batch that wrote deferred" case, which includes a run the
+  // time budget cut short (its last batch was not `final`). The badge (and the deferred orphan
+  // sweep) has to be recomputed here or it keeps a stale count.
+  if (!maintenancePaid) {
     try {
       // `maintainStorage()` re-reads the article list inside its own queued job: passing a
       // snapshot taken here let a concurrent mutation (a per-feed refresh, an add, an import)
@@ -1463,6 +1552,14 @@ async function importFeedList(entries) {
     // "this file had nothing in it" apart from "you already have all of these" — the reply used
     // to be `added: 0` for both, and re-importing your own OPML was reported as an empty file.
     let skippedDuplicates = 0;
+    // Entries whose address cannot be fetched at all (credentials, a non-http scheme, an
+    // unusable host). Reported as a separate count rather than folded into `skippedDuplicates`:
+    // the UI's sentence for duplicates is "你的订阅已经都在列表里了", which would be a lie for an
+    // address that was never stored, and `importResultMessage` renders `skippedDuplicates` only
+    // when `added` is 0 — an import that added nine feeds and dropped one credentialed one would
+    // say nothing at all. Kept out of `limitSkipped` too: that count is tied to the "truncated
+    // at the cap" sentence.
+    let invalidSkipped = 0;
     // Ids of the subscriptions this import created, so they can be fetched individually.
     const addedFeedIds = [];
 
@@ -1481,8 +1578,50 @@ async function importFeedList(entries) {
       // produces strings, so this is defence in depth, but the cost when a caller gets it wrong
       // is the whole import.
       if (typeof entry.url !== 'string') continue;
-      const cleanUrl = normalizeFeedUrl(entry.url);
-      if (!cleanUrl || !/^https?:\/\//i.test(cleanUrl)) continue;
+      // `normalizeFeedInputUrl`, not `normalizeFeedUrl`.
+      //
+      // `normalizeFeedUrl` only canonicalises; `normalizeFeedInputUrl` runs the address through
+      // `requireFetchableHttpUrl`, which is the gate `addFeedOnce()` uses. The difference is not
+      // cosmetic — it is the difference between `ADD_FEED` and `IMPORT_FEEDS` answering the same
+      // way about the same string. `https://alice:hunter2@feed.example/rss` passes every scheme
+      // check but Fetch refuses to build a Request from a URL carrying credentials, so the
+      // subscription was stored and persisted, then failed on every fetch with a `TypeError`
+      // whose message *contains the password*; that message became `lastError` and
+      // `describeFeedError()` has no mapping for it, so the raw text — password and all — was
+      // rendered on the subscription's row. The same address typed into the add box correctly
+      // returned `INVALID_URL`. Rejecting it here turns a silent, leaking, unfetchable row into
+      // the ordinary "skipped" answer.
+      //
+      // The prefix handling that comes with it is *not* what this path wants, though, so the
+      // "did the caller declare a scheme" test is made against the raw string first (below).
+      const raw = entry.url.trim();
+      const declared = /^(?:https?:\/\/|feed:|itpc:|pcast:)/i.test(raw);
+      const cleanUrl = normalizeFeedInputUrl(raw);
+      // Only a *declared* address may be imported — never one this function repaired into shape.
+      //
+      // `normalizeFeedInputUrl()` repairs a missing scheme (`example.com/feed` → `https://…`),
+      // which is right for the add box, where the user is typing. An import is not that: its
+      // input is an OPML file's `xmlUrl=` / `url=` attribute, and `parseOpml()` has *already* run
+      // exactly this normalisation — it only ever emits absolute http(s) URLs (see the
+      // `/^https?:\/\//` test around its `results.push`). Repairing again here can only turn
+      // something the parser deliberately dropped into a subscription that can never be fetched.
+      // Measured: `not-a-url` used to be rejected (`new URL` threw, the original string came
+      // back, the scheme gate refused it); with the repair it became `https://not-a-url`, passed
+      // the gate, and was imported as a third subscription — `tests/background.test.mjs` asserts
+      // `added === 2` for a file with two real feeds, one duplicate and that one junk row.
+      //
+      // Rejecting it here rather than teaching `normalizeFeedInputUrl` two modes keeps the repair
+      // where it belongs: a caller that *knows* its input is user-typed uses the add path, and a
+      // caller that knows its input is a document uses this one. `feed:`/`itpc:`/`pcast:` still
+      // count as declared because podcast directories export those spellings, and the OPML parser
+      // rewrites them for the same reason.
+      if (!declared || !cleanUrl || !/^https?:\/\//i.test(cleanUrl)) {
+        // A credentialed address, a `feed:` prefix that still yielded nothing, a non-http scheme
+        // (`ftp:`), or something that is not a URL at all: this entry can never become a
+        // subscription.
+        invalidSkipped += 1;
+        continue;
+      }
       // One key per address: `/rss` and `/rss/` are the same subscription here as they already
       // are in the OPML parser, so a file that lists both imports once.
       const dedupeKey = feedDedupeKey(cleanUrl);
@@ -1529,7 +1668,7 @@ async function importFeedList(entries) {
     if (count > 0) {
       await saveFeedsOnly(state.feeds);
     }
-    return { added: count, limitSkipped, skippedDuplicates, addedFeedIds };
+    return { added: count, limitSkipped, skippedDuplicates, invalidSkipped, addedFeedIds };
   });
 
   // Refresh the *imported* feeds, not the whole list.
@@ -1552,6 +1691,10 @@ async function importFeedList(entries) {
     // Passed through so the UI can tell "the file was empty" from "you already have all of
     // these": both used to arrive as `added: 0` and were reported as an empty file.
     skippedDuplicates: result.skippedDuplicates,
+    // Entries dropped because their address can never be fetched (see the gate in the loop).
+    // A new field on the reply is backward-compatible: `importResultMessage` ignores keys it
+    // does not know, and the two counts it does read keep their meaning exactly.
+    invalidSkipped: result.invalidSkipped,
     max: MAX_FEEDS,
   };
 }

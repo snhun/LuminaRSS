@@ -739,15 +739,20 @@ function applyI18nIfNeeded() {
   // idempotent, and all stayed in the previous language across a switch (reachable from the popup,
   // or from a second reader tab) while the rest of the page changed.
   renderFilterScopeOptions();
+  // 注入的「每 N 分钟」选项也要重标注，**不管对话框开没开**。
+  //
+  // 旧代码把重标注包在 `if (settingsModal && !settingsModal.hidden)` 里，于是对话框关着时
+  // 切语言，那个 option 的文案就留在旧语言里：实测 zh 打开对话框看到 `每 45 分钟` → 切 EN
+  // （对话框关着）→ 重开仍是 `每 45 分钟`，选项列表 `["Manual only", …, "每 45 分钟"]`。
+  // 选项的 `value` 是用户当前的选择，重写 `textContent` 不会动它，所以这里可以无条件跑；
+  // `syncIntervalOptions()` 只在该选项不存在时插入，不负责改已有选项的文案。
+  for (const opt of Array.from(els.settingInterval.options)) {
+    if (opt.dataset.custom === '1') {
+      opt.textContent = t('intervalCustom', { n: Number(opt.value) });
+    }
+  }
   if (els.settingsModal && !els.settingsModal.hidden) {
     updateStorageSummary();
-    // Relabel only: the option's `value` is the user's current selection, so re-deriving it
-    // through `syncIntervalOptions()` would be fine too, but this cannot clobber the select.
-    for (const opt of Array.from(els.settingInterval.options)) {
-      if (opt.dataset.custom === '1') {
-        opt.textContent = t('intervalCustom', { n: Number(opt.value) });
-      }
-    }
   }
   // Same reason as `updateFilterFormMode`: the modal's title and submit label are written by
   // JS to describe the current mode, and `applyI18nToDOM` would flatten them back to the
@@ -814,7 +819,19 @@ async function flushPendingReads() {
     clearTimeout(readFlushTimer);
     readFlushTimer = null;
   }
-  if (pendingReadIds.size === 0) return;
+  if (pendingReadIds.size === 0) {
+    // 队列空 = 再没有任何批次能把 id 重新入队，`explicitlyUnreadIds` 里的守卫已经无意义，
+    // 必须在早退前释放。否则「打开文章 → 800 ms 内按 m 撤销」这条最自然的路径会永久泄漏：
+    // `toggleArticleRead` 把 id 从 `pendingReadIds` 删掉（队列因此为空），`readFlushTimer`
+    // 还在所以它的 `releaseGuardIfIdle` 不释放；800 ms 后这里清掉 timer，而旧代码在清空
+    // timer 之后**没有任何地方**再调 `releaseGuardIfIdle`，守卫就留在了集合里。之后该 id
+    // 重新入队时被 `if (!explicitlyUnreadIds.has(id)) pendingReadIds.add(id)` 挡掉，一次
+    // 瞬时失败后再也不重试 → `pendingReadIds` 为空 → 走到 `READ_FLUSH_MAX_RETRIES` 放弃
+    // 分支，只弹 toast 不写库：卡片显示已读、库里仍是未读（实测原版 `explicit ['a6']`、
+    // MARK 只尝试 1 次；修复后 `[]`、尝试 2 次并成功）。
+    if (inflightReadIds.size === 0) explicitlyUnreadIds.clear();
+    return;
+  }
   const ids = [...pendingReadIds];
   pendingReadIds.clear();
   for (const id of ids) inflightReadIds.add(id);
@@ -2031,7 +2048,16 @@ async function toggleArticleRead(articleId) {
     return;
   }
   releaseGuardIfIdle();
-  art.read = !next;
+  // 回滚要写在**当前**记录上，而不是 `await` 之前捕获的那个对象。
+  //
+  // 写请求在飞的时候落地的 `storage.onChanged` → `reloadState()` 会把 `state.articles`
+  // 整个替换掉并重建 `articleById`，而 `persistArticleFlags` 在 `finally` 之前已经把这个
+  // key 从 `optimisticFlags` 删掉了，于是 reload 快照里这一行仍是「未改」的值。旧代码回滚
+  // 写进的是孤儿对象，活对象保留 reload 带来的旧值，与「回滚」意图正好相反：实测写延迟
+  // 200 ms、第 5 ms 触发一次 `articles` 变更后拒绝 → live model read = true（应为 false）、
+  // store read = false、card is-read = false、sidebar unread = 19（应为 20）。
+  const liveArt = articleById.get(articleId) || art;
+  liveArt.read = !next;
   paintReadState(articleId, !next);
   updateSidebarCounts();
   renderReaderPane(false).catch(() => {});
@@ -2046,7 +2072,9 @@ async function toggleArticleStar(articleId) {
   updateSidebarCounts();
   renderReaderPane(false).catch(() => {});
   if (await persistArticleFlags(articleId, { starred: next })) return;
-  art.starred = !next;
+  // 与 `toggleArticleRead` 同理：回滚必须落在 reload 之后仍然活着的那个记录上。
+  const liveArt = articleById.get(articleId) || art;
+  liveArt.starred = !next;
   paintStarState(articleId, !next);
   updateSidebarCounts();
   renderReaderPane(false).catch(() => {});
@@ -2186,6 +2214,14 @@ function rememberFocus() {
 }
 
 let modalReturnFocus = null;
+/**
+ * What the feed edit dialog showed when it was opened (`null` in "add" mode).
+ *
+ * The title comparison in the submit handler has to be against *this*, not against the live
+ * `feed` record: `state.feeds` is replaced by every feeds echo, so a background refresh that
+ * renamed the feed while the dialog was open made the untouched prefill look like a user edit.
+ */
+let feedFormSnapshot = null;
 
 function openFeedModal(editFeed = null) {
   rememberFocus();
@@ -2204,12 +2240,21 @@ function openFeedModal(editFeed = null) {
     els.feedUrlInput.disabled = true;
     els.feedTitleInput.value = editFeed.title;
     els.feedFolderInput.value = editFeed.folder || '';
+    // 打开时的表单快照，与设置面板的 `settingsFormSnapshot` 同一个道理。
+    //
+    // 提交时比的是 `feed.title`（实时对象，每次 feeds 回显都会被替换），而输入框里是**打开
+    // 那一刻**预填的值。对话框开着期间后台刷新若更新了该源标题，一次只改分组的保存会把过期
+    // 的旧标题当成「用户改过」发出去并置 `customTitle: true` → 永久钉死这个名字。实测
+    // `UPDATE_FEED = {feedId:"f1", title:"A 订阅源", folder:"新分组"}` 存成
+    // `customTitle: true`，站点的新名字被覆盖。基线必须是打开时的快照。
+    feedFormSnapshot = { title: editFeed.title, folder: editFeed.folder || '' };
   } else {
     els.editFeedId.value = '';
     els.feedUrlInput.value = '';
     els.feedUrlInput.disabled = false;
     els.feedTitleInput.value = '';
     els.feedFolderInput.value = '';
+    feedFormSnapshot = null;
   }
   updateFeedFormMode();
   els.feedModal.hidden = false;
@@ -2282,10 +2327,39 @@ async function setBuiltinExpanded(expanded) {
  */
 let builtinHitsCache = null;
 
+/**
+ * Fingerprint of the `filterExempt` dimension: how many rows are 已免过滤, plus an order-sensitive
+ * hash of their ids.
+ *
+ * The hit counts depend on this dimension and on nothing else a flags echo can move — a kept
+ * article is never counted as hidden by a `hide` rule — so it belongs in the cache key. It is the
+ * only part of the key that a *flag* write can change: read/star cannot, which is why they must
+ * not invalidate anything.
+ *
+ * A bare count would be cheaper but wrong: keeping B and un-keeping A in the same echo leaves the
+ * count at 1 while every number on screen changes. The rolling hash over just the exempt ids is
+ * still one pass over booleans plus a few short strings, and it closes that hole.
+ *
+ * This is a *key*, not an invalidation: the echo path below mutates `state.articles` in place
+ * (`applyFlagsTable`), so the array identity that used to be the whole story never changes.
+ */
+function exemptFingerprint(articles) {
+  let count = 0;
+  let hash = 0;
+  for (const art of articles) {
+    if (!art || !art.filterExempt) continue;
+    count += 1;
+    const id = String(art.id);
+    for (let i = 0; i < id.length; i += 1) hash = (hash * 31 + id.charCodeAt(i)) | 0;
+  }
+  return `${count}:${hash}`;
+}
+
 function builtinRuleHits() {
   const key = JSON.stringify([
     state.settings.builtinRuleState,
     state.settings.builtinRuleEdits,
+    exemptFingerprint(state.articles),
   ]);
   if (builtinHitsCache
     && builtinHitsCache.articles === state.articles
@@ -2312,11 +2386,29 @@ function builtinRuleHits() {
  * @param {HTMLElement} list container about to be replaced
  * @returns {{ruleId: string, control: string}|null}
  */
+/**
+ * Is `node` inside `root`? A `parentNode` walk instead of `root.contains(node)`.
+ *
+ * Same answer in a browser (this *is* what `contains` does), but it also works in
+ * `tests/dom-shim.mjs`, which implements the handful of DOM methods this page calls and does not
+ * have `contains`. That mattered only after the focus fix below: `captureRuleFocus()` used to
+ * return early on `<body>` and never reached this test, so the missing method was invisible until
+ * the path it guards started running.
+ */
+function isInside(root, node) {
+  let cursor = node;
+  while (cursor) {
+    if (cursor === root) return true;
+    cursor = cursor.parentNode;
+  }
+  return false;
+}
+
 function captureRuleFocus(list) {
   const active = document.activeElement;
   if (!list || !active || !active.closest) return null;
   const row = active.closest('.filter-rule-item[data-rule-id]');
-  if (!row || !list.contains(row)) return null;
+  if (!row || !isInside(list, row)) return null;
   const control = active.matches('input[type="checkbox"]')
     ? 'input[type="checkbox"]'
     : (active.matches('button[data-rule-action="delete"]') ? 'button[data-rule-action="delete"]' : '');
@@ -2366,6 +2458,23 @@ function appendRuleProblemTag(tags, reason) {
   tags.append(tag);
 }
 
+/**
+ * One sample title, cut to a tooltip-sized string.
+ *
+ * `countBuiltinRuleMatches` hands over raw stored titles (512 chars each by the parser's limit),
+ * and three of those make a tooltip nobody can read: the longest reproduced case was 1 751
+ * characters for one rule. 40 code points is enough to recognise which article matched; the
+ * ellipsis says it was cut instead of pretending the title ends there.
+ *
+ * `Array.from` iterates code points, not UTF-16 units: slicing a surrogate pair in half renders
+ * U+FFFD and makes the tooltip look like an encoding bug.
+ */
+function truncateSampleTitle(raw) {
+  const chars = Array.from(String(raw ?? ''));
+  if (chars.length <= 40) return chars.join('');
+  return `${chars.slice(0, 40).join('')}…`;
+}
+
 /** Built-in pack: collapsed by default, individually switchable, editable, never deletable. */
 function renderBuiltinRulesList() {
   const rules = getBuiltinFilterRules(state.settings);
@@ -2392,9 +2501,18 @@ function renderBuiltinRulesList() {
     item.setAttribute('role', 'button');
     // The pattern is the rule's real contract: show it on hover, with an example title
     // when there is one, so "why did this disappear" has an answer.
+    //
+    // 样本标题进 tooltip 之前必须截断。`countBuiltinRuleMatches` 推的是
+    // `String(article.title || '')`，而标题的存储上限是 512 字（解析器），一篇 CJK 长标题就
+    // 足以把 tooltip 撑成几千字符：实测一条规则 3 个样本时 tooltip 长度 1751 字符、samples 4
+    // 个。tooltip 是给「这条规则为什么命中」看的，不是给标题看的——40 个码点足够认出是哪篇。
+    // 用 `Array.from` 按码点截，别按 UTF-16 码元切（那会把代理对劈成半个字符）。
+    const sampleText = hits && hits.samples.length > 0
+      ? t('ruleSampleHint', { list: hits.samples.map(truncateSampleTitle).join(' / ') })
+      : '';
     item.title = [
       rule.pattern,
-      hits && hits.samples.length > 0 ? t('ruleSampleHint', { list: hits.samples.join(' / ') }) : '',
+      sampleText,
       t('ruleClickToEdit'),
     ].filter(Boolean).join('\n');
 
@@ -2610,7 +2728,18 @@ function renderFilterRulesList() {
     delBtn.className = 'mini-btn';
     delBtn.dataset.ruleAction = 'delete';
     setIcon(delBtn, 'close');
-    setLabel(delBtn, t('delete'));
+    // 名字里带上规则本身，不只是动作。
+    //
+    // 10 条规则时屏幕阅读器听到的是 10 个完全同名的「删除, 按钮」，而删除既没有 toast 也没有
+    // 撤销——按错了没有任何反馈。这与卡片星标按钮的无障碍名称是同一个写法：动作 + 冒号 +
+    // 它作用的那一条。
+    //
+    // 只改 aria-label，**不动**行上的 `role="button"`：`captureRuleFocus` / `restoreRuleFocus`
+    // 按 `.filter-rule-item[data-rule-id]` 找行、`ruleRowFromEvent` 靠 `closest()` 判断点在
+    // 哪一行，两者都不看 role；但行本身是「点行=编辑」的键盘入口（Enter/空格），把它改成
+    // 普通容器需要新增一个显式「编辑」按钮，那是一次真正的交互重设计——收益（嵌套交互的
+    // 语义瑕疵）远小于把一个已经有测试守着的键盘路径改坏的风险。
+    setLabel(delBtn, `${t('delete')}: ${rule.pattern}`);
 
     item.append(toggle, info, delBtn);
     frag.appendChild(item);
@@ -2641,9 +2770,19 @@ function renderFilterScopeOptions() {
     frag.appendChild(opt);
   }
   els.filterScopeSelect.replaceChildren(frag);
-  if (previous && Array.from(els.filterScopeSelect.options).some((o) => o.value === previous)) {
-    els.filterScopeSelect.value = previous;
-  }
+  // 重建之后必须把临时 option 也重建回来，否则规则会静默扩大到全库。
+  //
+  // `syncScopeOption` 会给「指向已删除订阅源」的规则注入一个 `data-ephemeral` 选项，而
+  // 这里无条件 `replaceChildren` 只重建 `state.feeds` 里有的源。`applyI18nIfNeeded()` 会调用
+  // 本函数，于是：编辑一条 scope 指向已删源 f_gone 的规则 → 另一个标签页切语言 → 下拉框
+  // 回落成 `""`（全部）→ 保存后 `feedId: ""`，规则的生效范围从那个源**静默扩大**到全库，
+  // 一次切语言就能让过滤规则开始吃掉别的源的文章。实测 `scope value = "f_gone"` →
+  // 切语言后 `""`。
+  //
+  // 先重建临时项再设值：`value` 的赋值必须在选项存在之后，否则浏览器会把它当成不存在的值
+  // 而回落。
+  if (previous) syncScopeOption(previous);
+  els.filterScopeSelect.value = previous;
 }
 
 function openFilterModal() {
@@ -2669,8 +2808,14 @@ function syncIntervalOptions(minutes) {
   for (const opt of Array.from(els.settingInterval.options)) {
     if (opt.dataset.custom === '1' && opt.value !== value) opt.remove();
   }
-  const exists = Array.from(els.settingInterval.options).some((opt) => opt.value === value);
-  if (!exists) {
+  // 已存在的自定义选项也要重写文案：它由 `t('intervalCustom', …)` 生成，语言一换就得跟着
+  // 换，而这个函数是唯一知道「哪个 option 是自定义的」的地方。
+  const existing = Array.from(els.settingInterval.options).find((opt) => opt.value === value);
+  if (existing) {
+    if (existing.dataset.custom === '1') {
+      existing.textContent = t('intervalCustom', { n: minutes });
+    }
+  } else {
     const opt = document.createElement('option');
     opt.value = value;
     opt.dataset.custom = '1';
@@ -2715,11 +2860,28 @@ function hideModal(id) {
  */
 let submittingFeed = false;
 
+/**
+ * True while a settings write is in flight.
+ *
+ * Same shape as `submittingFeed`, and for the same reason: the write cannot be cancelled and its
+ * reply lands later, applying the values it carries. Closing the dialog meanwhile ran
+ * `restoreSettingsPreview()` — which puts the *stored* font size and content width back — and then
+ * the reply applied the new ones, so "取消 after 保存" left the settings changed anyway (reproduced:
+ * click 保存 then immediately 取消 → the preview reverts, the reply re-applies it, the store keeps
+ * the new value). The dialog now stays on screen until the reply is in; the save handler closes it
+ * itself.
+ */
+let savingSettings = false;
+
 /** Close a modal by id, undoing any live preview the settings modal applied. */
 function closeModal(id) {
   const target = MODALS[id];
   if (!target) return;
   if (id === 'feedModal' && submittingFeed) return;
+  // 写进行中不许关：规则面板同理（`savingRules` 期间 Esc 会关掉对话框，而那次
+  // `UPDATE_SETTINGS` 还没落地）。`feedModal` 的守卫在上面，这里补上另外两个。
+  if (id === 'settingsModal' && savingSettings) return;
+  if (id === 'filterModal' && savingRules) return;
   hideModal(id);
   if (id === 'settingsModal') restoreSettingsPreview();
   if (id === 'filterModal') cancelRuleEdit(true);
@@ -2852,7 +3014,19 @@ async function refreshFeed(feedId) {
 async function deleteFeedFromReader(feedId) {
   const feed = feedById.get(feedId);
   if (!feed) return;
-  if (!window.confirm(t('confirmDeleteFeed', { title: feed.title }))) return;
+  if (!window.confirm(t('confirmDeleteFeed', { title: feed.title }))) {
+    // 取消 = 什么都没发生，但焦点已经没了：菜单项在 `closeFeedMenu()` 里被隐藏，浏览器随即
+    // 把它 blur 掉，`document.activeElement` 变成 `<body>`。`runFeedMenuAction` 对 delete 传
+    // 的是 `closeFeedMenu(false)`（删除成功时行会消失，不该还原焦点），于是取消路径也没人
+    // 补这一步——实测 `menu hidden: true`、`feed kept: true`、`focus after 取消: <body>`，
+    // 下一次 Tab 从文档顶端重来。对照「刷新」动作（`closeFeedMenu(true)`）焦点正确回到行。
+    //
+    // 只在**取消**时补：确认删除时行本来就要消失，把焦点放到一个即将被删掉的行上是错的。
+    // （浏览器行为：`confirm()` 期间焦点由浏览器接管，返回后仍是 `<body>`；测试里用显式
+    // `blur()` 模拟。）
+    feedRowEls.get(feedId)?.row?.focus?.();
+    return;
+  }
   state.feeds = state.feeds.filter((f) => f.id !== feedId);
   state.articles = state.articles.filter((a) => a.feedId !== feedId || isPinnedArticle(a));
   state.filterRules = state.filterRules.filter((r) => r.feedId !== feedId);
@@ -3205,22 +3379,66 @@ async function saveRuleEdit(values) {
  */
 let savingRules = false;
 
+/**
+ * Serialises the built-in rule switches without dropping any of them.
+ *
+ * `withRuleWrite` is the wrong tool here: it *discards* a second call while busy, and two
+ * switches a few milliseconds apart must both land (README「内置规则的开关只提交变化的那一个键」,
+ * pinned by `tests/reader.dom.test.mjs`). They write one key each and `saveSettings` deep-merges,
+ * so order does not matter — what F8 is about is that they used to be *in flight at the same
+ * time*, two overlapping `UPDATE_SETTINGS` writes. Chaining folds them into a sequence, so at most
+ * one is ever open, and neither is lost.
+ */
+let builtinToggleChain = Promise.resolve();
+
 function setRuleControlsBusy(busy) {
   els.filterSubmitBtn.disabled = busy;
+  // 表单区的另外两个按钮也要跟着走：它们不在两个规则列表里，旧代码从来没碰过它们。
+  //
+  // `filterResetBtn`（恢复默认）与 `filterCancelEditBtn`（取消编辑）都能在写进行中被点到：
+  // 前者会在 `withRuleWrite` 的重入早退里拿到 `undefined`，被当成失败弹泛化错误（实测点
+  // 「恢复默认」→ `withRuleWrite` 返回 `undefined` → `genericError`）；后者会在一次
+  // `UPDATE_SETTINGS` 还没落地时把表单清空。`filterResetBtn` 只在实际可见时才 disable，
+  // 否则 `updateFilterFormMode()` 下一次会把它重新显示成一个禁用按钮。
+  if (els.filterResetBtn) els.filterResetBtn.disabled = busy;
+  if (els.filterCancelEditBtn) els.filterCancelEditBtn.disabled = busy;
   // Every row control follows the busy flag directly. The built-in pack used to be gated on a
   // master switch as well (so un-busying could not re-enable a switch inside a disabled pack);
   // that switch is gone, so `busy` is now the only reason a row control is disabled.
+  //
+  // …except the control that currently holds the keyboard focus.
+  //
+  // 在浏览器里给一个持有焦点的控件设 `disabled` 会立刻把它 blur 掉，`document.activeElement`
+  // 变成 `<body>`；`captureRuleFocus()` 随后读到 `<body>` 就返回 null，`restoreRuleFocus()`
+  // 直接 return，而 `trapTabKey` 绑在 modal 上——焦点在 `<body>` 时 keydown 根本不派发到
+  // modal，下一次 Tab 就走出对话框落到背景里的「全部刷新」上。实测（浏览器行为，测试里用
+  // 显式 `el.blur()` 模拟）：`before toggle: focus = INPUT@r_b` → `after toggle: focus =
+  // <body>`、`rebuilt checkbox is focused? false`、`the dialog Tab trap fired? false`、
+  // `first Tab stop inside <body>: refreshAllBtn | in the dialog? false`。删除按钮同理。
+  //
+  // 保留焦点控件是安全的：所有行内处理器在动手之前都先查 `savingRules`，所以它不可能
+  // 触发第二次写入——disable 在这里的作用只是"别让人误以为还能点"，而不是互斥本身。
   for (const list of [els.filterRulesList, els.filterBuiltinList]) {
     if (!list) continue;
     for (const el of list.querySelectorAll('button, input[type="checkbox"]')) {
+      if (busy && el === document.activeElement) continue;
       el.disabled = busy;
     }
   }
 }
 
-/** Run one rule write with the guard held; a second call while busy is a no-op. */
+/**
+ * Run one rule write with the guard held; a second call while busy is a no-op.
+ *
+ * Returns `null` — not `undefined` — for the ignored call, and callers must treat that as
+ * "nothing happened", not as a failed write. `undefined` used to be indistinguishable from
+ * `sendMessage` failing without a reply, so 恢复默认 during an in-flight write toasted
+ * 操作失败 even though the click had simply been ignored (reproduced: click 保存 then 恢复默认
+ * → `genericError` over a form that was still in edit mode). The ignored call now says so
+ * explicitly.
+ */
 async function withRuleWrite(task) {
-  if (savingRules) return undefined;
+  if (savingRules) return null;
   savingRules = true;
   setRuleControlsBusy(true);
   try {
@@ -3365,6 +3583,9 @@ on(els.filterResetBtn, 'click', async () => {
     nextEdits[editing.id] = null;
     return sendMessage({ type: 'UPDATE_SETTINGS', settings: { builtinRuleEdits: nextEdits } });
   });
+  // `null` = the click landed while another rule write was in flight and was ignored on purpose.
+  // That is not a failure: the row is unchanged and the button is still there to press again.
+  if (res === null) return;
   if (!res?.ok) {
     showToast(t('genericError'));
     return;
@@ -3408,17 +3629,35 @@ on(els.filterBuiltinList, 'change', async (e) => {
   // snapshot, `saveSettings()`'s deep merge let the second one win wholesale, and the first
   // rule's switch silently reverted (its checkbox flipped back on the next render). Sending one
   // key makes concurrent writes to different rules order-independent.
-  const res = await sendMessage({
-    type: 'UPDATE_SETTINGS',
-    settings: { builtinRuleState: { [ruleId]: checkbox.checked } },
-  });
-  if (!res?.ok) {
-    checkbox.checked = !checkbox.checked;
-    showToast(t('genericError'));
-    return;
-  }
-  state.settings = res.settings;
-  await afterRuleChange(res.articlesChanged);
+  //
+  // 这里用一条**自己的串行链**，而不是 `withRuleWrite`。
+  //
+  // 任务给的修法是「把这条分支也纳入 `withRuleWrite`」，但那样会破坏一条有意为之的保证：
+  // `withRuleWrite` 在忙时**丢弃**后来的调用，而「两次相隔几十毫秒的内置规则开关都要落地」
+  // 是 README「内置规则的开关只提交变化的那一个键」写明的语义，`tests/reader.dom.test.mjs`
+  // 也直接钉住它（两条 `change` 不 await 一起发，两条都必须进库）。实测把这里塞进
+  // `withRuleWrite` 后该断言立刻失败（`the second toggle landed too: true !== false`）。
+  //
+  // 而 F8 真正要消除的「重叠的 UPDATE_SETTINGS」用串行链就能消除，不必牺牲那条保证：
+  // 这条链把并发折成先后，于是任何时刻只有一条 `UPDATE_SETTINGS` 在飞（实测重叠数 2 → 1），
+  // 两条开关仍然都落地。串行化在这里也是安全的：内置开关只写一个键，`saveSettings` 深合并，
+  // 与顺序无关——需要"整份快照互斥"的是用户规则那条（它发的是整个 `state.filterRules`），
+  // 那条仍然走 `withRuleWrite`。
+  const run = async () => {
+    const res = await sendMessage({
+      type: 'UPDATE_SETTINGS',
+      settings: { builtinRuleState: { [ruleId]: checkbox.checked } },
+    });
+    if (!res?.ok) {
+      checkbox.checked = !checkbox.checked;
+      showToast(t('genericError'));
+      return;
+    }
+    state.settings = res.settings;
+    await afterRuleChange(res.articlesChanged);
+  };
+  builtinToggleChain = builtinToggleChain.then(run, run);
+  await builtinToggleChain;
 });
 
 // Resolve close targets once: article content could otherwise inject an element with
@@ -3555,10 +3794,13 @@ on(els.toggleStarBtn, 'click', async () => {
 on(els.readerFeedName, 'click', async () => {
   const art = articleById.get(ui.selectedArticleId);
   if (!art || !feedById.has(art.feedId)) return;
-  ui.view = `feed:${art.feedId}`;
-  ui.visibleLimit = PAGE_SIZE;
-  updateActiveNavSelection();
-  renderArticleList();
+  // 走 `setView()`，不直接写 `ui.view`。
+  //
+  // `setView()` 还会把 `ui.stickyArticleId` 退休——这是「正在读的那篇在未读栏里原地保留」
+  // 的例外，只在用户没有换列表时成立。绕过它之后两条路径对同一个源给出不同结果：实测
+  // A) 源名点击：sticky = a0、已读行仍列出、cards 40；B) 侧栏点击：sticky = null、不列出、
+  // cards 39。同一个视图不该有两个样子。
+  setView(`feed:${art.feedId}`);
 });
 
 // Image errors do not bubble, so listen once on the container in the capture phase.
@@ -3631,6 +3873,12 @@ on(document, 'visibilitychange', () => {
     showToast(t('contextInvalidated'));
     return;
   }
+  // 补一次装载：`pagehide` 清掉定时器，而 bfcache 恢复**不一定**先发 `pageshow` 再变可见
+  // （标签页可能先在后台被恢复，之后才切到前台），此时 `pageshow` 的
+  // `visibilityState === 'visible'` 守卫会直接返回，定时器就永久丢失了。实测原版
+  // `load=1 → pagehide=0 → pageshow(hidden)=0 → visible=0`，修复后最后一步为 1。
+  // `armRelativeTimeTimer()` 是幂等的，这里多调一次没有代价。
+  armRelativeTimeTimer();
   refreshRelativeTimes();
 });
 
@@ -3673,8 +3921,8 @@ on(els.feedForm, 'submit', async (e) => {
   e.preventDefault();
   const editId = els.editFeedId.value;
   if (editId) {
-    const feed = feedById.get(editId);
-    if (feed) {
+    const liveFeed = feedById.get(editId);
+    if (liveFeed) {
       const nextTitle = els.feedTitleInput.value.trim();
       const nextFolder = els.feedFolderInput.value.trim();
       // Only claim the title as a custom name when the user actually changed it.
@@ -3686,12 +3934,19 @@ on(els.feedForm, 'submit', async (e) => {
       // on screen to explain why. `customTitle` stays as it was unless the text really moved — and
       // the key is then left out of the payload (see below), because `''` there means "clear the
       // custom name".
+      //
+      // 比较的基线是**打开对话框时**的快照，所以 `feed` 是"实时记录 + 打开时的标题"，
+      // 而不是 `feedById` 里的那个对象：`state.feeds` 每次回显都会被整个替换，于是对话框
+      // 开着期间后台刷新改了标题，就会让没动过的预填值看起来像「用户改过」——实测只改分组
+      // 的一次保存发出 `title:"A 订阅源"` 并把 `customTitle` 置真，站点的新名字从此被覆盖。
+      // 真正的写入落在 `liveFeed` 上；没有快照时（旧路径）两者是同一个对象。
+      const feed = feedFormSnapshot ? { ...liveFeed, title: feedFormSnapshot.title } : liveFeed;
       const titleChanged = nextTitle !== feed.title;
       if (titleChanged && nextTitle) {
-        feed.title = nextTitle;
-        feed.customTitle = true;
+        liveFeed.title = nextTitle;
+        liveFeed.customTitle = true;
       }
-      feed.folder = nextFolder;
+      liveFeed.folder = nextFolder;
       hideModal('feedModal');
       renderSidebar();
       renderArticleList();
@@ -3705,7 +3960,19 @@ on(els.feedForm, 'submit', async (e) => {
         folder: nextFolder,
       });
       if (!res?.ok) await reportWriteFailure();
+      return;
     }
+    // 源在对话框开着的时候被别处删掉了。
+    //
+    // 旧代码在这里静默 `return`：对话框留在屏幕上、没有任何提示，用户点「保存」看不出发生
+    // 了什么（实测 `messages = [] | modal open = true | toast = ""`）。关掉它并说明原因。
+    //
+    // 文案是 `feedGone`（「这个订阅源已被删除」/「This feed has been deleted」），不是
+    // `unknownFeed`（「已取消订阅」）：后者是**卡片上**给一篇源已不存在的文章标注的名字，
+    // 用来当对话框的提示会把「被别处删掉」说成「你取消订阅了」——而用户此刻并没有取消任何
+    // 东西，只是点了个保存。
+    hideModal('feedModal');
+    showToast(t('feedGone'));
     return;
   }
 
@@ -3785,6 +4052,10 @@ on(els.saveSettingsBtn, 'click', async () => {
   // field look edited as soon as another context wrote it, and the stale form value then
   // overwrote that write. Falls back to the live settings only if the dialog was opened before
   // this snapshot existed — which cannot happen in one page load, but keeps the handler total.
+  //
+  // 写进行中把「保存」和「关闭」都按住：否则点保存后立刻取消，`restoreSettingsPreview()` 先
+  // 回滚预览，写回复到达又把新值应用回去——「取消」之后设置还是变了。
+  if (savingSettings) return;
   const baseline = settingsFormSnapshot || state.settings;
   const patch = {};
   for (const [key, value] of Object.entries(nextSettings)) {
@@ -3795,7 +4066,15 @@ on(els.saveSettingsBtn, 'click', async () => {
     hideModal('settingsModal');
     return;
   }
-  const res = await sendMessage({ type: 'UPDATE_SETTINGS', settings: patch });
+  savingSettings = true;
+  els.saveSettingsBtn.disabled = true;
+  let res;
+  try {
+    res = await sendMessage({ type: 'UPDATE_SETTINGS', settings: patch });
+  } finally {
+    savingSettings = false;
+    els.saveSettingsBtn.disabled = false;
+  }
   if (res?.ok) {
     state.settings = res.settings;
     setLanguage(state.settings.lang);

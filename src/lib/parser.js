@@ -334,8 +334,30 @@ function getOpenTagRegex(tagName) {
     // (`<media:content url="…?a=1>2">`) would otherwise truncate the tag. `/` is deliberately not
     // a separator inside the attribute run, and `<` cannot appear there at all — which is what
     // bounds this match to one tag.
+    //
+    // 属性组必须以非空白字符开头（`(?!\s)`），否则这个模式是二次方的。
+    //
+    // `\s+` 与紧随的属性组里「非引号分支」`[^>"'<]` **都能吃掉空白**：一串 n 个空白有 O(n)
+    // 种切分方式（`\s+` 吃 1 个、属性组吃 n-1 个；吃 2 个、属性组吃 n-2 个……），每一种都要
+    // 试到标签末尾失败才回溯。单次匹配就是 O(n²)，而 `parseFeed` 在**每个**起始位置重来一遍。
+    // 实测（真实路径 `<title` + n 个空格 + ` a`，无 `>` 结尾）：8 000 个空白 48.9 ms、16 000
+    // 192.6 ms、32 000 779 ms、64 000 3 085 ms——每翻倍 ×4。下载上限是 5 MB，外推就是几十分钟
+    // 卡死 MV3 worker；`<title>`/`<link>`/`<author>`/`<image>` 全部读取点共用这一个函数。
+    //
+    // 前视断言把这个歧义消掉了：一旦属性组的第一位不许是空白，`\s+` 必须吃掉**全部**前导空白，
+    // 切分方式只剩一种，与文档长度无关。实测同一输入降到 0.1 ms（64 KB），且**不改变任何行为**
+    // ——50 万随机串逐字节比对，`exec` 的全部捕获组与 `parseAttributes` 输出差异均为 0。
+    //
+    // 两个被否决的方案，都实测过：
+    //  - `\s{1,16}`（与同文件 `ATTR_RE` 的有界写法一致）：线性同样好（64 KB 1.6 ms），但属性组
+    //    仍能吃空白，于是**超过 16 个空白**时捕获组内容变了——20 万随机串里 13 460 处差异，
+    //    `<title` + 20 个空格 + `>` 的捕获组从 `""` 变成 `"    "`（多出的空白落进了属性串）。
+    //    `parseAttributes` 的输出恰好没变，但 `exec` 的原始捕获组变了，会改变畸形输入的归类。
+    //  - `(?=(\s+))\1`（前视 + 反向引用，原子地吃掉整段空白）：性能最好（0.03 ms），但它把捕获组
+    //    整体右移一位，且外层可选组在「有空白但无属性」时匹配失败——实测第二个 `<title>` 再也
+    //    匹配不到，20 万随机串里 232 处差异。要用它就得重排全部捕获组编号。
     re = new RegExp(
-      `<${escaped}(?:\\s+((?:[^>"'<]|"[^"]*"|'[^']*')*?))?(\\/)?>`,
+      `<${escaped}(?:\\s+((?!\\s)(?:[^>"'<]|"[^"]*"|'[^']*')*?))?(\\/)?>`,
       'gi'
     );
     TAG_REGEX_CACHE.set(key, re);
@@ -786,7 +808,9 @@ function makeFallbackKeyer() {
  *
  * `idBase` is the feed's *identity* (stored on the feed record), not its current download
  * URL: a feed that starts redirecting must not re-key every article and duplicate the
- * whole list. `fallbackKey` is only consulted for items without a guid or a link.
+ * whole list. `fallbackKey` is only consulted for items without a guid or a link, and it must be
+ * passed as a **thunk** (`() => key`) so that consulting it is the only thing that advances the
+ * keyer's per-title counter — see the comment in the body for what passing a string cost.
  *
  * `link` must be the link *as the item declared it*, not the resolved absolute form: a
  * relative `/p/1` resolves against the channel's `<link>`, so keying on the resolved value
@@ -800,7 +824,21 @@ function buildItemId(idBase, guid, link, fallbackKey) {
   // (`<![CDATA[  ]]>`) is truthy but trims to nothing — so the usable link was thrown away and
   // the title-based fallback key was used instead. Editing the title then re-added the article.
   const stable = asText(guid).trim() || asText(link).trim();
-  const key = stable || fallbackKey;
+  // `fallbackKey` 是**惰性**的（thunk），只在真的没有 guid/link 时才求值。
+  //
+  // 它由 `makeFallbackKeyer` 生成，而那个函数是**有副作用的**：每调用一次就给该标题的序号 +1。
+  // 旧签名收的是已求值的字符串，三个调用点写的都是 `fallbackKey(title, …)`——于是**每个条目**
+  // 都烧掉一个序号，哪怕它有 guid/link、根本用不到 fallback key。后果是序号取决于「同一份源里
+  // 还有哪些条目」而不是这篇文章自己，`makeFallbackKeyer` 文档承诺的「key 不能依赖位置」就此
+  // 失效。实测（同标题 `Same`，有 pubDate）：
+  //   前面有一个同标题带 guid 的条目: 无 guid 的那两个 → art_lqgyev, art_m0gk3u
+  //   去掉那个兄弟条目（其余完全不变）: 同一篇文章     → art_lghcpw   ← id 变了
+  //   前面插入一个同标题带 guid 的新条目: 原有两个 id 全变
+  // 而 id 一变，整段就以「全新未读」重新入库、旧行残留、每轮刷新重复计数并弹通知。
+  //
+  // 传函数进来（`typeof fallbackKey === 'function'`）才求值，否则按老写法当字符串用——测试与
+  // 外部调用者可能直接传一个算好的 key。
+  const key = stable || (typeof fallbackKey === 'function' ? fallbackKey() : fallbackKey);
   return `art_${fnv1a(`${idBase}::${key}`)}`;
 }
 
@@ -916,7 +954,16 @@ export function discoverFeedsFromHtml(html, baseUrl) {
   // unquoted run for the same reason as in `getTagRegex`: a tag body never contains one, and
   // letting it through made a document full of unclosed `<link ` elements rescan the whole
   // remainder at every occurrence (4 s for 20k of them, on the subscribe path).
-  const linkRe = /<link\b((?:[^>"'<]|"[^"]*"|'[^']*')*)\s*\/?>/gi;
+  //
+  // 后面**不能**再跟 `\s*`：贪婪组 `[^>"'<]` 已经包含空白和 `/`，两个量词计量同一批字符，
+  // 于是串尾的一长串空白有 O(n) 种切分方式被逐一尝试。实测
+  // `discoverFeedsFromHtml('<html><head><link' + ' '.repeat(n) + '</head></html>')`：8 000 个
+  // 空白 17.5 ms、16 000 68.2 ms、32 000 275 ms、64 000 1 094 ms（每翻倍 ×4）。有 `</head>`
+  // 时 `scope` 是整段 head，没有 32 KB 上限，规模直接受 5 MB 页面体约束——而这正是「订阅一个
+  // 不是订阅源的页面」的必经路径。删掉重复的 `\s*` 后同一输入降到 0.5 ms（64 KB），`\/?` 仍在，
+  // 自闭合写法照样匹配；15 种形态（`<link>`、`<link/>`、`<link />`、带引号 `>`、换行分隔属性、
+  // 裸值属性、`<linkx>` 非链接等）的匹配文本与捕获组逐字节相同。
+  const linkRe = /<link\b((?:[^>"'<]|"[^"]*"|'[^']*')*)\/?>/gi;
   const seen = new Set();
   const found = [];
 
@@ -992,7 +1039,8 @@ function parseJsonFeed(text, feedUrl, maxItems, idBase) {
           // `home_page_url` (http -> https, adding `www`) does not re-key every article and
           // re-insert the whole list as new and unread.
           idLinkFor(rawLink, link),
-          fallbackKey(title, publishedAt, dateInfo.dated)
+          // thunk：只有真的没有 guid/link 时才推进序号（见 `buildItemId`）。
+          () => fallbackKey(title, publishedAt, dateInfo.dated)
         ),
         title,
         link,
@@ -1253,7 +1301,8 @@ function parseAtom(xml, feedUrl, maxItems, idBase) {
         idBase || feedUrl,
         guid,
         idLinkFor(rawLink, link),
-        fallbackKey(title, publishedAt, dateInfo.dated)
+        // thunk：只有真的没有 guid/link 时才推进序号（见 `buildItemId`）。
+        () => fallbackKey(title, publishedAt, dateInfo.dated),
       ),
       title,
       link,
@@ -1343,7 +1392,8 @@ function parseRss(xml, feedUrl, maxItems, idBase) {
         idBase || feedUrl,
         guid,
         idLinkFor(rawLink, link),
-        fallbackKey(title, publishedAt, dateInfo.dated)
+        // thunk：只有真的没有 guid/link 时才推进序号（见 `buildItemId`）。
+        () => fallbackKey(title, publishedAt, dateInfo.dated),
       ),
       title,
       link,
@@ -1397,6 +1447,16 @@ function classifyRoot(root) {
 }
 
 /**
+ * Whitespace run at the cursor, used by `findRootElement`'s prolog walk.
+ *
+ * Sticky (`y`) so the match starts exactly at `lastIndex` without slicing the string: `slice` would
+ * copy the remaining text once per prolog construct, which is quadratic in the number of constructs
+ * — the very class this walk exists to avoid. `\s` is the same character set the old anchored
+ * whitespace pattern used.
+ */
+const PROLOG_WS_RE = /\s*/y;
+
+/**
  * First real element name in `text`, skipping the prolog (declaration, DOCTYPE, comments).
  *
  * The declaration and doctype are matched as whole constructs rather than by dropping every
@@ -1418,8 +1478,34 @@ function findRootElement(text) {
   //
   // Every construct is skipped with `indexOf` from a cursor that only moves forward, so the walk
   // is linear for any input.
-  let from = /^\s*/.exec(text)[0].length;
+  //
+  // 空白必须在**每一轮**循环里跳过，不能只在进循环前跳一次。
+  //
+  // 序言里的构造之间允许有空白（`<?xml …?>\n<!-- … -->` 是最常见的一种），而旧代码只在进入
+  // 循环前跳一次空白：循环体跳过 `<?xml?>` 之后 `from` 停在 `\n` 上，三个 `startsWith` 全都不中
+  // → `break` → 接着用 `/<([a-zA-Z_][\w:.-]*)[\s/>]/` 从那个位置扫描，于是取到的是**注释里的
+  // 第一个标签**（注释里写了 URL 或 HTML 示例就会中招），真正的根元素永远看不到。触发条件是
+  // 「8 KB 快路径失败 + 注释里有标签状文本 + 构造之间有空白」——带许可证说明的订阅源就是这个
+  // 形态：每轮刷新都抛「Unsupported feed format」，永久、无提示、用户无法自救。
+  //
+  // 实测（9 KB 注释里含 `<https://example.com/terms>`）：
+  //   `<?xml?>` + 换行 + 注释 + 根        → THROW → 现在 OK
+  //   `<?xml?>` + 空格 + 注释 + 根        → THROW → 现在 OK
+  //   `<!DOCTYPE>` + 换行 + 注释 + 根     → THROW → 现在 OK
+  //   `<?xml?>` + 换行 + 注释 + `<!DOCTYPE>` + 根 → THROW → 现在 OK
+  // 对照组（注释无标签、短注释、无声明）原本就 OK，现在仍然 OK。
+  let from = 0;
   for (;;) {
+    // 每轮都跳：构造之间、以及第一个构造之前的空白。
+    //
+    // 用粘性正则而不是 `text.slice(from)`：后者每轮复制一遍剩余文本，序言里构造一多就是二次方
+    // （与这个函数刚刚修掉的病同源）。`y` 标志从 `lastIndex` 精确匹配，语义与原来的 `/^\s*/`
+    // 完全一致（包括 `\u00a0`、`\u2028` 这些 `\s` 的成员）。
+    PROLOG_WS_RE.lastIndex = from;
+    const ws = PROLOG_WS_RE.exec(text);
+    // `lastIndex > length` 时粘性匹配返回 null（`=== length` 仍返回空串），而 `from` 只前进不
+    // 后退，理论上到不了那里；判一下是为了不让一个空匹配变成 TypeError。
+    if (ws) from += ws[0].length;
     if (text.startsWith('<?', from)) {
       const end = text.indexOf('?>', from + 2);
       if (end === -1) return '';
@@ -1432,14 +1518,28 @@ function findRootElement(text) {
       from = end + 3;
       continue;
     }
-    if (text.startsWith('<!DOCTYPE', from) || text.startsWith('<!doctype', from)) {
+    if (/^<!doctype/i.test(text.slice(from, from + 9))) {
       // A DOCTYPE may carry an internal subset whose `>` characters are legal: skip to the
       // matching `]` first, then to the closing `>`.
+      //
+      // 大小写必须不敏感（`/^<!doctype/i`）。XML 规定 DOCTYPE 关键字**任意大小写**都合法，而
+      // 旧代码只认 `<!DOCTYPE` 与 `<!doctype` 两种拼写：`<!Doctype rss [<!ENTITY x "<br>">]>`
+      // 于是没被当成 DOCTYPE，内部子集里的 `<br>` 被当成根元素，整份源抛「无法识别格式」。
+      //
+      // `[`/`]` 计数必须跳过引号内的内容。旧代码逐个字符数括号，`<!ENTITY x "a[b">` 里的 `[`
+      // 让 `depth` 永远回不到 0，扫描一路跑到文末 → 返回 `''` → THROW；同一份文档写成
+      // `"a]b"` 反而正常。实体值里出现 `[` 是完全合法的（`<!ENTITY set "[1,2]">` 这类）。
       let i = from + 9;
       let depth = 0;
+      let quote = '';
       for (; i < text.length; i += 1) {
         const ch = text[i];
-        if (ch === '[') depth += 1;
+        if (quote) {
+          if (ch === quote) quote = '';
+          continue;
+        }
+        if (ch === '"' || ch === "'") quote = ch;
+        else if (ch === '[') depth += 1;
         else if (ch === ']') depth -= 1;
         else if (ch === '>' && depth <= 0) break;
       }

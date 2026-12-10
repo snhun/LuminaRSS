@@ -507,6 +507,35 @@ export function parseVersionArg(argv) {
 
 export function buildAll(version = packageVersion(), outDir = DIST_DIR) {
   const outRoot = path.resolve(outDir);
+  // 下面所有防护都在比**字面路径**，而字面路径可以被软链骗过去：`outRoot` 写成
+  // `…/tmp/symtest/link/dist`（`link` → 仓库的 `src/`）时，三个谓词看到的都是 `/tmp/...`，
+  // 于是 `coversProtected=false`、`insideSource=false`、`isFilesystemRoot=false` —— 三道门
+  // 全放行，`rmSync` + `cpSync` 真正落到 `…/LuminaRSS/src/dist`（实测 `src/dist` 被建出来，
+  // 随后 ENAMETOOLONG 才炸；对照组写 `…/src/dist` 则被当场拒绝）。这正是这条防护自己声称
+  // 要挡的「删掉源码树」。所以先把路径归一化到真实落点，再拿它去算三个谓词。
+  //
+  // 归一化从**父目录**开始递归：`realpathSync(outRoot)` 会穿过 outRoot 自己的软链，把「输出
+  // 目录本身是软链」那一格也一起放过——那一格已经由下面的 `lstatSync` 拒绝，必须保持原样。
+  // 父目录不存在是正常情况（新建），一路向上找到最深的**已存在**祖先再拼回不存在的尾巴：
+  // 只对 `dirname(outRoot)` 做一次 realpath 会漏掉「中间目录还不存在」那一格（`link` → 仓库根，
+  // 输出写 `link/src/newdir/dist`：`newdir` 不存在 → realpathSync 抛 → catch 退回字面值 →
+  // 字面路径不在 `src/` 下 → 三道门全放行，而 `cpSync` 会在 `<repo>/src/newdir/dist` 里建出
+  // 东西）。实测：`link/src/dist` 两种写法都能拒，`link/src/newdir/dist` 只有逐级上溯能拒。
+  // 全部祖先都不存在（含根）时退回字面值，行为与旧代码一致。
+  const realOut = (() => {
+    let probe = path.dirname(outRoot);
+    const tail = [path.basename(outRoot)];
+    for (;;) {
+      try {
+        return path.join(fs.realpathSync(probe), ...tail);
+      } catch (_) {
+        const parent = path.dirname(probe);
+        if (parent === probe) return outRoot;
+        tail.unshift(path.basename(probe));
+        probe = parent;
+      }
+    }
+  })();
   // The target dir is wiped before every build, and it is caller-supplied — so it must be
   // refused when it *is*, or *contains*, anything the build reads from.
   //
@@ -524,7 +553,7 @@ export function buildAll(version = packageVersion(), outDir = DIST_DIR) {
     path.join(ROOT, '.github'),
   ];
   const coversProtected = protectedDirs.some(
-    (dir) => outRoot === dir || dir.startsWith(outRoot + path.sep)
+    (dir) => realOut === dir || dir.startsWith(realOut + path.sep)
   );
   // Two holes the predicate above leaves, both reachable from a mistyped path:
   //
@@ -533,13 +562,13 @@ export function buildAll(version = packageVersion(), outDir = DIST_DIR) {
   //    from", so it passed — and then `cpSync(SRC_DIR, …)` copied the source into its own
   //    subtree and threw ERR_FS_CP_EINVAL, leaving junk inside `src/` after `rmSync` had already
   //    deleted the target.
-  const isFilesystemRoot = path.parse(outRoot).root === outRoot;
-  const insideSource = outRoot.startsWith(SRC_DIR + path.sep)
-    || outRoot.startsWith(MANIFESTS_DIR + path.sep)
-    || outRoot.startsWith(path.join(ROOT, 'scripts') + path.sep)
-    || outRoot.startsWith(path.join(ROOT, 'tests') + path.sep)
-    || outRoot.startsWith(path.join(ROOT, '.git') + path.sep)
-    || outRoot.startsWith(path.join(ROOT, '.github') + path.sep);
+  const isFilesystemRoot = path.parse(realOut).root === realOut;
+  const insideSource = realOut.startsWith(SRC_DIR + path.sep)
+    || realOut.startsWith(MANIFESTS_DIR + path.sep)
+    || realOut.startsWith(path.join(ROOT, 'scripts') + path.sep)
+    || realOut.startsWith(path.join(ROOT, 'tests') + path.sep)
+    || realOut.startsWith(path.join(ROOT, '.git') + path.sep)
+    || realOut.startsWith(path.join(ROOT, '.github') + path.sep);
   if (coversProtected || isFilesystemRoot || insideSource) {
     throw new Error(
       `refusing to build into "${outRoot}": it is, or contains, part of the repository. Pass a dedicated output directory.`
@@ -565,13 +594,24 @@ export function buildAll(version = packageVersion(), outDir = DIST_DIR) {
       `refusing to build into "${outRoot}": it is a file, not a directory. Pass a dedicated output directory.`
     );
   }
-  if (path.dirname(outRoot) === ROOT && outRoot !== DIST_DIR) {
+  // 这一格用的是 `realOut`：`path.dirname()` 是纯字符串操作，`link/node_modules`（`link` →
+  // 仓库根）的字面父目录是 `/tmp/...`，永远不等于 `ROOT`，于是「仓库根下只许 `dist/`」这道门
+  // 对软链写法完全不生效——而它实际落点是 `<repo>/node_modules`，正好是这道门要挡的东西
+  // （`rmSync` 会连 `node_modules` 一起删）。实测修复前 `link/node_modules` 放行、修复后拒绝，
+  // 而字面写法 `<repo>/node_modules` 修复前后都拒绝；`link/dist` 仍是唯一被放行的例外。
+  if (path.dirname(realOut) === ROOT && realOut !== DIST_DIR) {
     throw new Error(
       `refusing to build into "${outRoot}": inside the repository root only "${DIST_DIR}" may be wiped.`
     );
   }
   // Rebuild from scratch: a stale target dir would keep modules deleted from src/ and hide
   // exactly the dangling reference the validators below exist to catch.
+  //
+  // `rmSync`/`mkdirSync` 用 `outRoot` 而不是 `realOut`：两者指向同一处（realOut 只是把已存在
+  // 的祖先换成真实路径，尾巴原样拼回），但 `outRoot` 是调用方给的那个名字，删它才是删调用方
+  // 指定的东西；换成 realOut 会让「软链本身是输出目录」的语义变掉（那一格由上面的
+  // `lstatSync` 拒绝，`rmSync` 走不到）。返回值里的 `outDir` 也保持 `outRoot`，现有断言
+  // `build.outDir === path.resolve(TMP)` 依赖它。
   fs.rmSync(outRoot, { recursive: true, force: true });
   fs.mkdirSync(outRoot, { recursive: true });
 

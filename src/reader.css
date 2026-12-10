@@ -822,6 +822,29 @@ html, body {
   background: var(--danger-soft);
 }
 
+/* 深色下这个 chip 需要**不透明**底色，因为 `--danger-soft` 在深色里是半透明的红，而它下面的
+   卡片不总是同一个颜色。
+
+   普通卡片上复合结果是 `#362633`，`--danger-ink`（`#f87171`）达到 5.11:1，合格。**选中**的
+   卡片上 chip 落在 `--bg-active`（`rgba(234, 88, 12, 0.16)` 叠在 `#111827` 上）之上，两层
+   半透明叠加后复合成 `#532f2f`，同一个标签掉到 4.18:1——低于 11px 文字 4.5:1 的 AA 下限。
+   这个组合是可达的：chip 只在「被过滤」视图渲染，而 deep link / 弹窗跳转会在该视图里**选中**
+   那张卡片。（上面 `… .selected .card-meta` 那条规则修的是 `--text-muted` 的同一个问题，
+   这个 chip 是那份清单里漏掉的一项——它自己设了颜色，父规则够不到它。）
+
+   下面的填充色就是把半透明 token 叠在 `#111827` 上的复合值写出来：不透明之后 tint 完全退出
+   计算，普通卡片和选中卡片都落在 5.11:1。被否决的方案是把文字提亮到 `#fca5a5`（6.09:1）——
+   也达标，但会让同一个 chip 在两种卡片状态下呈现两种红。 */
+:root[data-theme="dark"] .card-rule-chip {
+  background: #362633;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) .card-rule-chip {
+    background: #362633;
+  }
+}
+
 .card-keep-btn {
   display: inline-flex;
   align-items: center;

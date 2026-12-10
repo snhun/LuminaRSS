@@ -457,7 +457,16 @@ export function buildListSignature({
     listContextKey(ui),
     String(ui.visibleLimit),
     String(total),
-    String(sectionSize),
+    // 分节总数只在**完整**签名里。
+    //
+    // 它唯一的消费者是 `describeListCount`（`#listCount` 的文本），而 `#listCount` 的写入
+    // 在 `renderArticleList` 里发生在结构签名比较**之前**——也就是说这个数字该不该变，
+    // 与「哪些卡片存在」无关。任何一篇文章入库都会改它，包括被当前搜索/时间范围排除在
+    // 窗口外、一张卡片都不影响的文章：实测 20000 行库、搜索命中 11111、窗口 1000 张，每次
+    // 追加一篇**不匹配**的文章都让结构签名变化 → 原版 5 次到达 5 次重建（1001 卡片），去掉
+    // 后 0 次；表头两版都正确（`11111 / 20005`）。匹配的文章到达时仍然会重建（`total` 与
+    // `visible` 都变了），所以这不是"少重建一次正确重建"。
+    structureOnly ? '' : String(sectionSize),
     String(hiddenCount),
     // The "N hidden by rules" notice prints the *global* hidden count while the list is a view,
     // so a change to it has to repaint even when nothing else moved (keeping an article in

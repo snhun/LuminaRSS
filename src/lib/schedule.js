@@ -13,6 +13,20 @@ const MIN_COOLDOWN_MINUTES = 30;
 const COOLDOWN_CYCLES = 3;
 // Manual mode (interval 0) has no alarm period to scale from.
 const MANUAL_BASE_MINUTES = 30;
+/**
+ * 冷却期的绝对上限（分钟）。
+ *
+ * 「三个周期」只对短间隔是合理的：30 分钟间隔给出 90 分钟，正好止住打点；而 `refreshInterval`
+ * 的合法上限是 20160 分钟（两周，`REFRESH_INTERVAL_LIMITS.max`，设置界面也提供这个选项），
+ * 三个周期就是 **60480 分钟 = 42 天**——一个源连续失败 5 次后要从 2 周的刷新节奏里消失一个
+ * 半月，而它可能只是那天站点挂了。上限取 24 小时：足够让死源每轮不再被重试（一天的轮次已经
+ * 远多于阈值），又不会把恢复的源藏几周。
+ *
+ * 否决过的方案：按「最多几个周期」再夹一层（例如 `min(3 周期, 6 周期)`）没有意义；改成
+ * 「固定 90 分钟」则丢掉了长间隔下"别在同一批里反复打"的意图——30 分钟间隔的 90 分钟冷却
+ * 与 24 小时上限都保留，只有超过上限的长间隔被削平。
+ */
+export const COOLDOWN_MAX_MINUTES = 24 * 60;
 
 /**
  * How long a repeatedly failing feed stays out of the rotation.
@@ -21,7 +35,10 @@ const MANUAL_BASE_MINUTES = 30;
 export function cooldownMsFor(intervalMinutes) {
   const raw = Number(intervalMinutes);
   const base = Number.isFinite(raw) && raw >= 5 ? raw : MANUAL_BASE_MINUTES;
-  return Math.max(MIN_COOLDOWN_MINUTES, base * COOLDOWN_CYCLES) * 60_000;
+  return Math.min(
+    COOLDOWN_MAX_MINUTES,
+    Math.max(MIN_COOLDOWN_MINUTES, base * COOLDOWN_CYCLES)
+  ) * 60_000;
 }
 
 /** Stalest first, so a run cut short by the time budget still rotates fairly. */

@@ -251,10 +251,23 @@ console.log('review-twelve: OPML folders, host:port addresses');
     <outline type="rss" text="B" xmlUrl="https://b.test/f"/>
     <outline text="News"><outline type="rss" text="C" xmlUrl="https://c.test/f"/></outline>
   </body></opml>`;
+  // 期望值在第十四轮改了：`['Tech', 'DEF', 'News']` → `['Tech', 'Tech', 'News']`。
+  //
+  // 这份文件里的 A 是 `<outline type="rss" …>`，**没有**自己的闭合标签，紧跟的 `</outline>`
+  // 是文件夹 Tech 的。旧的期望值之所以是 `DEF`，是因为当时 `</outline>` 无条件 pop：它把
+  // Tech 弹掉，于是 B 落到默认文件夹——那是**巧合**，不是「未闭合叶子不泄漏」的实现。同一个
+  // 无条件 pop 也把显式闭合的订阅源 outline（Feedly / Inoreader 的写法）的闭合标签错算到
+  // 文件夹头上，B 因此丢掉了自己的文件夹。
+  //
+  // 现在订阅源 outline 的闭合标签只消耗它自己：`parseOpml` 用一条 `nesting` 栈按嵌套顺序记下
+  // 「这一层是文件夹还是订阅源」，A 的 `</outline>` 弹出的那一层是订阅源，于是不碰
+  // `folderStack`，Tech 留在栈上，B 正确地继承 Tech。
+  // 这条断言的本意——「未闭合叶子不要泄漏文件夹」——仍然成立，而且由 C 钉住：C 在 News 文件夹
+  // 里、C 自己是自闭合的，News 之后没有泄漏，所以 C 仍是 `News` 而不是被继承成 Tech。
   assert.deepEqual(
     parseOpml(withUnclosedLeaf, 'DEF').map((f) => f.folder),
-    ['Tech', 'DEF', 'News'],
-    'a top-level feed after an unclosed leaf keeps the default folder'
+    ['Tech', 'Tech', 'News'],
+    'an explicit feed close no longer pops the enclosing folder'
   );
   // The well-formed shapes must be untouched by the fix.
   const wellFormed = `<opml><body>

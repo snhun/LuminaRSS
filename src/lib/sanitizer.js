@@ -105,73 +105,91 @@ export const UNSAFE_ATTRIBUTES = new Set([
   'id', 'name',
 ]);
 
-// Event handlers, with three details the plain `on\w+="…"` form misses:
+// The scanner reads an attribute name as `[^\s/>=<"']+`, so a name is complete exactly when the
+// next character cannot continue one. Every name-level strip below carries that assertion.
+//
+// Five of them did not, and because the `=` with its value is *optional* (`class` on its own is a
+// real attribute shape), `class` matched the first five characters of `classonclick="alert(1)"`
+// and the strip left the rest behind as a **live handler**: `<div onclick="alert(1)">x</div>`,
+// written into the output by the sanitizer itself. That is not a shape the DOM layer can undo —
+// the string the reader stores already contains the handler. Six payloads reproduced, one per
+// strip (classonclick, classonerror, targetonclick, decodingonerror, referrerpolicyonload,
+// relonmouseover), and the same missing assertion truncated ordinary names: `<div classy="a">`
+// came out as `<div y="a">`, `classification` as `ification`, `classic` as `ic`.
+//
+// `UNSAFE_ATTR_RE` already carried a lookahead for this; the shared constant replaces it so the
+// two spellings cannot drift. It is deliberately the scanner's *whole* name-terminator set rather
+// than only whitespace and `=`: `"`, `'` and `<` cannot occur in masked text, so accepting them
+// costs nothing and lets the rule read as "the name ends here" instead of "a value starts here".
+const ATTR_NAME_END = `(?=[ \\t\\n\\r\\f/>=<"']|$)`;
+const ATTR_GAP = '[ \t\n\r\f]*';
+// One attribute value as the scanner hands it over: `=` plus a placeholder, or `=` alone when the
+// value is empty (`style=`). Nothing else can appear here, because `findTag` masks every value —
+// quoted or bare — before any of these passes runs.
+const ATTR_VALUE_MASKED = `(?:${ATTR_GAP}=(?:${ATTR_GAP}\\u0000\\d+\\u0000)?)?`;
+
+// Event handlers, with the details the plain `on\w+="…"` form misses:
 //   * the value may be empty (`onload=`), and leaving that attribute in rebuilds the tag with a
-//     handler slot a later pass would have to trust — so the empty form is stripped too, and
-//     the whitespace after its `=` goes with it (otherwise the leftover text became a fresh
-//     bare attribute of the rebuilt tag);
+//     handler slot a later pass would have to trust — so the empty form is stripped too;
 //   * a `/` may appear inside the value (`onload=//evil/x`); only `>` ends a tag;
-//   * a bare value ends at whitespace, `/`, `>` or `<` — the scanner treats a `<` inside an
-//     attribute run as a broken tag, and letting this pattern run past one left a handler
-//     behind on a tag that had already been rebuilt (`onload=>3`).
+//   * a bare value ends at whitespace, `/`, `>` or `<`.
 //
-// The `=` and its value are optional: `onload` with no value at all is still an attribute to
-// the browser (an empty handler), and requiring the `=` left `onload formaction=…` completely
+// The `=` and its value are optional: `onload` with no value at all is still an attribute to the
+// browser (an empty handler), and requiring the `=` left `onload formaction=…` completely
 // untouched — the handler survived on a rebuilt tag.
-//
-// This only ever runs on text with quoted values masked out (see `withQuotedValuesMasked`), so
-// the `[\s/]` separator really is an attribute separator and a space inside a title is not.
-const EVENT_ATTR_RE = /(?:^|[\s/])on[a-z0-9_-]+(?:[ \t\n\r\f]{0,16}=[ \t\n\r\f]{0,16}(?:"[^"]*"|'[^']*'|[^\s><]+)?)?/gi;
+const EVENT_ATTR_RE = new RegExp(
+  `(?:^|[\\s/])on[a-z0-9_-]+${ATTR_NAME_END}${ATTR_VALUE_MASKED}`,
+  'gi'
+);
 // `class` is dropped from feed markup: article HTML must not reach into the reader's own
 // class namespace (a feed could otherwise paint `.modal-backdrop` or `.toast` over the UI).
+const CLASS_ATTR_RE = new RegExp(`(?:^|[\\s/])class${ATTR_NAME_END}${ATTR_VALUE_MASKED}`, 'gi');
+// Value is optional so valueless boolean attributes such as <video autoplay> are dropped too.
 //
-// The whitespace runs are unbounded (`[ \t\n\r\f]*`, still linear) and the `=` with its value is
-// optional. `{0,16}` looked like a bound but was a hole: the *scanner* accepts any run of
-// whitespace before `=`, so `<a href` + 17 spaces + `="https://good.example/x">` missed every
-// name-level strip, and the orphan-`=` cleanup then deleted the value — the link silently pointed
-// at the current page. A valueless `rel`/`target` survived the same way and, because a browser
-// keeps the *first* occurrence of a duplicated attribute, the `rel="noopener noreferrer"` appended
-// below was discarded in favour of the feed's empty one.
-const ATTR_GAP = '[ \t\n\r\f]*';
-const ATTR_VALUE = "(?:" + ATTR_GAP + "=(?:" + ATTR_GAP + "\"[^\"]*\"|'[^']*'|[^\\s/>\"]*))?";
-const CLASS_ATTR_RE = new RegExp(`(?:^|[\\s/])class${ATTR_VALUE}`, 'gi');
-// Value is optional so valueless boolean attributes such as <video autoplay> are dropped
-// too; the lookahead keeps longer names (e.g. `background-position`) from being truncated.
-//
-// A `/` is allowed inside a bare value (`formaction=/submit`): excluding it made the name match
-// on its own and left `=/submit` behind as an orphan token on the rebuilt tag. Only `>` ends a
-// value, exactly as in the scanner.
-//
-// The bare run is `*`, not `+`: an empty value is a real shape. `<div style=>` ends the attribute's
-// value after zero characters — the same thing `onload=` already means in the handler pattern above
-// — but requiring one character made this pattern match the *name* alone, and the `=` survived the
-// rebuild: the output was `<div =>`. That is not a fixed point of this module's own scanner (to the
-// scanner `=` there is an attribute name, so a second `sanitizeHtml` pass drops the entire tag and
-// with it the element's content), i.e. the string the reader stored and the string the browser
-// built from it disagreed about where the article ends. Reproduced for all ten names in the set
-// above, with `=` and with `= ` — 20 shapes, every one of them lost its `<div>` on the second pass.
-// Consuming the `=` and its empty value leaves an empty attribute run, so the rebuilt tag is
-// `<div>`: a fixed point, because the next pass sees a tag with no attributes and copies it out
-// verbatim.
+// An empty value is a real shape: `<div style=>` ends the attribute's value after zero characters,
+// and a pattern that matched the *name* alone left the `=` behind as an orphan on the rebuilt tag
+// — `<div =>`, which is not a fixed point of this module's own scanner (to the scanner `=` there
+// is an attribute name, so a second pass drops the whole element, content and all). Consuming the
+// `=` and its empty value leaves an empty attribute run, so the rebuilt tag is `<div>`: a fixed
+// point, because the next pass sees a tag with no attributes and copies it out verbatim. Pinned
+// for all ten names in the set above, with `=` and with `= ` — 20 shapes.
 const UNSAFE_ATTR_RE = new RegExp(
-  `(?:^|[\\s/])(?:${[...UNSAFE_ATTRIBUTES].join('|')})(?=[ \\t\\n\\r\\f]{0,16}=|[ \\t\\n\\r\\f]|\\/?>|$)(?:[ \\t\\n\\r\\f]{0,16}=[ \\t\\n\\r\\f]{0,16}(?:"[^"]*"|'[^']*'|[^\\s><]*))?`,
+  `(?:^|[\\s/])(?:${[...UNSAFE_ATTRIBUTES].join('|')})${ATTR_NAME_END}${ATTR_VALUE_MASKED}`,
   'gi'
 );
 
-// Name-level strips applied to a rebuilt `<a>`/`<img>`. They are always run through
-// `withQuotedValuesMasked`, so the bare-value branch is unreachable in practice — but it still
-// has to exclude `"`, because a class that accepts a quote turns a stray pass into
-// `alt="Encoding and ` (an unterminated attribute that swallows the rest of the article).
-const TARGET_ATTR_RE = new RegExp(`(?:^|[\\s/])target${ATTR_VALUE}`, 'gi');
-const REL_ATTR_RE = new RegExp(`(?:^|[\\s/])rel${ATTR_VALUE}`, 'gi');
-const REFERRERPOLICY_ATTR_RE = new RegExp(`(?:^|[\\s/])referrerpolicy${ATTR_VALUE}`, 'gi');
-const DECODING_ATTR_RE = new RegExp(`(?:^|[\\s/])decoding${ATTR_VALUE}`, 'gi');
+// Name-level strips applied to a rebuilt `<a>`/`<img>`: the reader owns `target`/`rel` (its link
+// policy sets both) and fixes `decoding`/`referrerpolicy` on every image, so a feed's versions of
+// them are removed rather than merged with ours.
+const NAME_LEVEL_STRIPS = ['class', 'target', 'rel', 'referrerpolicy', 'decoding'];
+const TARGET_ATTR_RE = new RegExp(`(?:^|[\\s/])target${ATTR_NAME_END}${ATTR_VALUE_MASKED}`, 'gi');
+const REL_ATTR_RE = new RegExp(`(?:^|[\\s/])rel${ATTR_NAME_END}${ATTR_VALUE_MASKED}`, 'gi');
+const REFERRERPOLICY_ATTR_RE = new RegExp(
+  `(?:^|[\\s/])referrerpolicy${ATTR_NAME_END}${ATTR_VALUE_MASKED}`, 'gi'
+);
+const DECODING_ATTR_RE = new RegExp(`(?:^|[\\s/])decoding${ATTR_NAME_END}${ATTR_VALUE_MASKED}`, 'gi');
 
-/** Quoted attribute values, matched as a unit so the masking below can hold them aside. */
-const QUOTED_VALUE_RE = /"[^"]*"|'[^']*'/g;
-// Placeholder wrapper for a masked value: control characters cannot occur in the markup we
-// scan, so a placeholder can never be confused with feed text. Same trick as `maskCdata` in
-// the parser, and for the same reason — it keeps a later pass blind to what it must not touch.
+// A name that *begins* with a stripped name and continues with a handler name — `classonclick`,
+// `decodingonerror` — is dropped whole.
+//
+// A browser reads it as one inert attribute, so nothing a reader can see is lost by removing it.
+// The reason to remove it anyway is what the stored string would then contain: `…onclick="…"` is
+// exactly the shape a text-level consumer re-reads as a live handler, and this module's own
+// previous version did precisely that (it matched `class` and left `onclick=` behind). "Inert in
+// this browser" is not a strong enough guarantee for text that outlives the browser. The
+// alternative — an allowlist of attribute names — would also drop `classy`, `classification` and
+// `classic`, which are ordinary names a feed may legitimately use, so the rule is narrowed to
+// this one glued shape.
+const GLUED_HANDLER_ATTR_RE = new RegExp(
+  `(?:^|[\\s/])(?:${[...NAME_LEVEL_STRIPS, ...UNSAFE_ATTRIBUTES].join('|')})`
+    + `(?=on[a-z0-9_-])[^\\s/>=<"']*${ATTR_VALUE_MASKED}`,
+  'gi'
+);
+
+// Placeholder wrapper for a masked attribute value: `\u0000<index>\u0000`. Control characters
+// cannot occur in the markup we scan (`sanitizeHtml` maps every NUL in the input to U+FFFD first),
+// so a placeholder can never be confused with feed text. Same trick as `maskCdata` in the parser,
+// and for the same reason — it keeps a later pass blind to what it must not touch.
 const MASKED_VALUE_RE = /\u0000(\d+)\u0000/g;
 /** Character codes the tag scan branches on, compared as numbers to avoid per-position strings. */
 const CHAR_LT = 60;
@@ -411,6 +429,29 @@ function isSpaceCode(code) {
 }
 
 /**
+ * Index of the `>` that closes the tag starting at `from`, honouring quoted values, or `-1` when
+ * the tag never closes within `MAX_TAG_SCAN`.
+ *
+ * Quote handling is what keeps a `>` *inside* an attribute value from being read as the end of the
+ * tag: `</div a="x>y">` is one construct to a browser, and stopping at the first `>` would leave
+ * `y">` behind as text the browser never had. The bound keeps an unclosed `</div a="…` from
+ * scanning to the end of the document at every `<`.
+ */
+function findTagClose(html, from) {
+  const limit = Math.min(html.length, from + MAX_TAG_SCAN);
+  for (let k = from; k < limit; k += 1) {
+    const code = html.charCodeAt(k);
+    if (code === CHAR_GT) return k;
+    if (code === CHAR_DQUOTE || code === CHAR_SQUOTE) {
+      const closeQuote = html.indexOf(html[k], k + 1);
+      if (closeQuote === -1) return -1;
+      k = closeQuote;
+    }
+  }
+  return -1;
+}
+
+/**
  * Find the next tag at or after `from`.
  *
  * The start-tag scan is a small state machine: after `<` and a name it looks for either the
@@ -421,12 +462,13 @@ function isSpaceCode(code) {
  * @param {number} from index to start looking at
  * @returns {{kind: 'start'|'end'|'drop'|'bail', start: number, end?: number, name?: string,
  *   attrs?: string, selfClose?: string, suspect?: boolean, gluedName?: boolean}|null}
- *   `drop` is a declaration (`<!doctype …>`, `<?xml …>`), which never belongs in article
- *   markup. `bail` marks a start tag whose attribute run exceeded `MAX_TAG_SCAN`; the caller
- *   drops the run rather than emitting it unexamined. `suspect` marks a tag whose markup only
- *   parses because a bare attribute value ran over a `<`, and `gluedName` one with an attribute
- *   name stuck to the previous value's closing quote — a browser reads both differently from
- *   this scan, so such a tag has to be dropped rather than rebuilt.
+ *   `drop` is a declaration (`<!doctype …>`, `<?xml …>`) or an end tag this scan cannot read
+ *   (`</>`, `<//>`, `</ div>`, `</div class="x">`), neither of which belongs in article markup.
+ *   `bail` marks a start tag whose attribute run exceeded `MAX_TAG_SCAN`; the caller drops the
+ *   run rather than emitting it unexamined. `suspect` marks a tag whose markup only parses
+ *   because a bare attribute value ran over a `<`, and `gluedName` one with an attribute name
+ *   stuck to the previous value's closing quote — a browser reads both differently from this
+ *   scan, so such a tag has to be dropped rather than rebuilt.
  */
 function findTag(html, from) {
   let i = html.indexOf('<', from);
@@ -445,17 +487,37 @@ function findTag(html, from) {
       // forbidden element (a stray `</svg>` would otherwise survive as literal text).
       TAG_NAME_RE.lastIndex = i + 2;
       const endName = TAG_NAME_RE.exec(html);
-      if (!endName || endName.index !== i + 2) {
-        i = html.indexOf('<', i + 1);
-        continue;
+      if (endName && endName.index === i + 2) {
+        let j = i + 2 + endName[0].length;
+        while (j < html.length && isSpaceCode(html.charCodeAt(j))) j += 1;
+        if (j < html.length && html.charCodeAt(j) === CHAR_GT) {
+          return { kind: 'end', start: i, end: j + 1, name: endName[0] };
+        }
       }
-      let j = i + 2 + endName[0].length;
-      while (j < html.length && isSpaceCode(html.charCodeAt(j))) j += 1;
-      if (j >= html.length || html.charCodeAt(j) !== CHAR_GT) {
-        i = html.indexOf('<', i + 1);
-        continue;
-      }
-      return { kind: 'end', start: i, end: j + 1, name: endName[0] };
+      // An end tag this scan cannot read: `</>`, `<//>`, `</ div>`, or one carrying attributes
+      // (`</div class="x">`). It is **consumed here**, not skipped past.
+      //
+      // The old branch advanced to the *next* `<` and continued, while `transformTags` had already
+      // emitted `html.slice(cursor, tag.start)` for the `<` being rejected — so the text between
+      // the two positions was never covered by any slice and simply vanished. Measured:
+      // `<p>a</p></>tail` → `<p>a</p>`, `</>x` → `''`, `</>hello world` → `''` through
+      // `makeExcerpt` (so a truncated body stored an empty excerpt), and `<p>a</p></div class="x">
+      // tail` → `<p>a</p>`. A browser treats every one of these as a parse error that emits no
+      // token and leaves the following text alone, so dropping the construct and resuming after it
+      // is the faithful reading: `<p>a</p></>tail` → `<p>a</p>tail`.
+      //
+      // An end tag with attributes is also *not* copied out verbatim, which is what the old
+      // shortcut in `transformTags` did: `</div onclick="alert(1)">` came back byte for byte, so a
+      // handler sat in the stored text. A browser silently discards attributes on an end tag, so
+      // there is nothing to preserve and the file's second invariant ("nothing passes unexamined")
+      // says drop it. Both shapes fall into this one branch.
+      //
+      // The quote-aware close makes `</div a="x>y">` one construct; a quote that never closes is
+      // discarded to EOF, exactly as the tokenizer does. That also keeps the scan linear: a body
+      // of nothing but `</a ` (no `>` at all) pays for one scan, not one per `<` — the shape that
+      // made the old `<[^>]+>` quadratic.
+      const close = findTagClose(html, i + 1);
+      return { kind: 'drop', start: i, end: close === -1 ? html.length : close + 1 };
     }
 
     TAG_NAME_RE.lastIndex = i + 1;
@@ -679,10 +741,19 @@ function transformTags(html, baseUrl, plainText) {
       // *before* the "no attributes" shortcut below: a suspect tag can end up with an empty
       // attribute run (`<div a<b>` ends at the `<`), and the shortcut used to copy it out
       // verbatim, defeating the whole point of flagging it.
-    } else if (tag.kind === 'end' || !tag.attrs || !tag.attrs.trim()) {
+    } else if (tag.kind === 'end') {
+      // Re-emitted from the parsed name, never from the source slice.
+      //
+      // A browser discards whatever follows the name in an end tag, so `</div >` and `</div>`
+      // build the same node; copying the slice through would keep feed-controlled bytes in stored
+      // text for no benefit. `findTag` only ever reports `end` for a name followed by whitespace
+      // and `>`, so the output is exactly `</name>` — and an end tag carrying attributes never
+      // reaches here at all (it is `drop`, see `findTag`).
+      parts.push(`</${tag.name}>`);
+    } else if (!tag.attrs || !tag.attrs.trim()) {
       // A tag with no attributes at all cannot carry anything dangerous, and most tags in an
-      // article body are of that kind (`<p>`, `</div>`, `<li>`), so it is copied verbatim
-      // instead of going through the attribute passes. The self-closing slash rides along.
+      // article body are of that kind (`<p>`, `<li>`), so it is copied verbatim instead of going
+      // through the attribute passes. The self-closing slash rides along.
       parts.push(html.slice(tag.start, tag.end));
     } else {
       parts.push(`<${tag.name}${sanitizeTagAttributes(tag.name, tag.attrs, baseUrl)}${tag.selfClose}>`);
@@ -806,34 +877,35 @@ const ATTRIBUTE_READERS = new Map();
 function attributeReader(name) {
   let re = ATTRIBUTE_READERS.get(name);
   if (!re) {
-    re = new RegExp(`(?:^|[\\s/])${name}\\s*=\\s*(?:"([^"]*)"|'([^']*)'|([^\\s>]+))`, 'i');
+    // The value is a placeholder index: `maskAttributeValues` has already held every value aside,
+    // quoted or bare. The name-end assertion keeps `data-src=` from being read as `src=`.
+    re = new RegExp(
+      `(?:^|[\\s/])${name}${ATTR_NAME_END}${ATTR_GAP}=${ATTR_GAP}\\u0000(\\d+)\\u0000`, 'i'
+    );
     ATTRIBUTE_READERS.set(name, re);
   }
   return re;
 }
 
 /**
- * Read one attribute value out of the raw attribute string (quoted or bare).
+ * Read one attribute value out of the raw attribute string, quoted or bare.
  *
- * The scan runs with quoted values masked, so a `src=` appearing *inside* another attribute's
- * value (`title="x src=b"`) can never be mistaken for the attribute itself — the masked form is
- * a placeholder, and the placeholder is only ever compared, never parsed.
+ * The scan runs with every value masked, so a `src=` appearing *inside* another attribute's value
+ * (`title="x src=b"`) can never be mistaken for the attribute itself — the masked form is a
+ * placeholder, and the placeholder is only ever looked up, never parsed.
+ *
+ * The value always arrives as a placeholder now that bare values are masked too, so the original
+ * text (quotes included) is looked up and unquoted here. A `name=` with no value yields `''`,
+ * the same answer a missing attribute gives: to a browser both are the empty value.
  *
  * @returns {string} the attribute's value as the feed wrote it, or '' when absent
  */
 function readAttribute(attrs, name) {
   let found = '';
-  maskQuotedValues(attrs, (masked, held) => {
+  maskAttributeValues(attrs, (masked, held) => {
     const match = attributeReader(name).exec(masked);
     if (!match) return;
-    // Every quoted token was masked before the scan, so a quoted value reaches the reader as a
-    // `\u0000<index>\u0000` placeholder — through the bare branch (the mask keeps no quotes) or
-    // through a quoted branch if the source itself wrote one. Either way, a placeholder means
-    // "look up the original"; anything else is a genuinely bare value.
-    const token = match[1] ?? match[2] ?? match[3] ?? '';
-    found = MASKED_VALUE_RE.test(token)
-      ? stripQuotes(held[Number(token.slice(1, -1))] ?? '')
-      : token;
+    found = stripQuotes(held[Number(match[1])] ?? '');
   });
   return found;
 }
@@ -881,8 +953,11 @@ function promoteLazyImageSource(attrs, baseUrl) {
     // writes cannot be spliced into another attribute's value. Running it on the raw string made
     // `title="x src=b onerror=…"` match first: the bare-value branch ate the closing quote, the
     // real spacer `src` stayed in place, and the text that followed became live attributes.
-    return withQuotedValuesMasked(attrs, (masked) => masked.replace(
-      /(?:^|[\s/])src[ \t\n\r\f]{0,16}=[ \t\n\r\f]{0,16}(?:"[^"]*"|'[^']*'|[^\s>]+)/i,
+    //
+    // The value is a placeholder here, so the pattern cannot end at a `>` or a space *inside* the
+    // value it is replacing — the shape that used to leave `.png` behind as a bare token.
+    return withAttributeValuesMasked(attrs, (masked) => masked.replace(
+      /(?:^|[\s/])src[ \t\n\r\f]*=[ \t\n\r\f]*\u0000\d+\u0000/i,
       () => ` ${replacement}`
     ));
   }
@@ -890,13 +965,31 @@ function promoteLazyImageSource(attrs, baseUrl) {
 }
 
 /**
- * Split an attribute string into "markup" and "quoted values".
+ * Every attribute value in an attribute string: the `=` and the value that follows it.
+ *
+ * The name part mirrors the scanner's `ATTR_NAME_RE` and the value part its `ATTR_VALUE_RE`, so
+ * this finds exactly the spans the scanner treated as values — a quoted value as a unit (a `>`
+ * or a space inside it stays inside it) and a bare one up to whitespace, `>` or `<`. The capture
+ * group is the value alone, without the `=`, so masking leaves the assignment visible.
+ */
+const ATTR_VALUE_SPAN_RE = /(?:^|[\s/])[^\s/>=<"']+[ \t\n\r\f]*=[ \t\n\r\f]*("[^"]*"|'[^']*'|[^\s><"']*)/g;
+/**
+ * Split an attribute string into "markup" and "attribute values".
  *
  * This is the primitive behind the whole class of "a value was read as markup" fixes: the
  * name-level passes (`on*`, `class`, `style`, `name = value`) only make sense *between*
- * attributes, and a quoted value is one opaque datum. Without the mask,
+ * attributes, and an attribute value is one opaque datum. Without the mask,
  * `<a href="https://ex.com/online">` was rewritten to `href="https://ex.com"` (the `/on…`
  * looked like a handler) and `title="part one"` became `title="part "`.
+ *
+ * **Both spellings are masked.** The first version held aside quoted values only, which left the
+ * unquoted form — perfectly legal HTML, and everywhere in minified feed bodies — exposed to the
+ * same passes. Measured before this change: `<a href=https://ex.com/online-banking>` came out as
+ * `href="https://ex.com"` (a 404 link), `<img src=https://ex.com/online.png>` as
+ * `src="https://ex.com" .png` (the tail left over as a bare token), `<a href=https://ex.com/id>`
+ * lost the `id` segment to the `id`-attribute strip, `<a href=https://ex.com/x/=y>` lost
+ * everything from the `=` on to the orphan-`=` rule, and `<p title=part one>` lost `one` to the
+ * `on*` handler strip. Quoted values were already safe; only the bare half was not.
  *
  * `fn` receives the masked text plus the held values, so a caller can read a value without
  * handing raw value text back to a pattern — which is how a `href=` sitting inside
@@ -907,22 +1000,33 @@ function promoteLazyImageSource(attrs, baseUrl) {
  * @param {(masked: string, held: string[]) => string} fn
  * @returns {string} `fn`'s result with the held values restored
  */
-function maskQuotedValues(attrs, fn) {
+function maskAttributeValues(attrs, fn) {
   const held = [];
-  const masked = attrs.replace(QUOTED_VALUE_RE, (value) => {
+  let masked = '';
+  let last = 0;
+  ATTR_VALUE_SPAN_RE.lastIndex = 0;
+  for (let m = ATTR_VALUE_SPAN_RE.exec(attrs); m; m = ATTR_VALUE_SPAN_RE.exec(attrs)) {
+    const value = m[1];
+    // `name=` with nothing after it: there is no value to hide, and masking an empty span would
+    // only add a placeholder the restore step has to put back. The `=` stays visible so the
+    // name-level strips can still consume it (that is what keeps `<div style=>` a fixed point).
+    if (!value) continue;
+    const valueStart = m.index + m[0].length - value.length;
+    masked += attrs.slice(last, valueStart) + `\u0000${held.length}\u0000`;
     held.push(value);
-    return `\u0000${held.length - 1}\u0000`;
-  });
-  // A reader callback returns nothing; it only inspects. Treat that as "text unchanged".
+    last = valueStart + value.length;
+  }
+  // Nothing was masked: the common case for a tag whose only attribute is quoted-free. Skip the
+  // rebuild and the restore pass entirely.
+  if (held.length === 0) return fn(attrs, held) ?? attrs;
+  masked += attrs.slice(last);
   const out = fn(masked, held) ?? masked;
-  // Nothing was masked: skip the restore pass entirely (the common case for a bare tag).
-  if (held.length === 0) return out;
   return out.replace(MASKED_VALUE_RE, (whole, index) => held[Number(index)] ?? whole);
 }
 
-/** `maskQuotedValues()` for a pass that only rewrites markup and never reads a value. */
-function withQuotedValuesMasked(attrs, fn) {
-  return maskQuotedValues(attrs, (masked) => fn(masked));
+/** `maskAttributeValues()` for a pass that only rewrites markup and never reads a value. */
+function withAttributeValuesMasked(attrs, fn) {
+  return maskAttributeValues(attrs, (masked) => fn(masked));
 }
 
 /**
@@ -948,7 +1052,11 @@ function trimTrailingSpace(text) {
 function sanitizeTagAttributes(tagName, rawAttrs, baseUrl) {
   if (!rawAttrs) return '';
 
-  let attrs = withQuotedValuesMasked(rawAttrs, (masked) => masked
+  // Every value — quoted or bare — is a `\u0000<index>\u0000` placeholder from here on, so the
+  // name-level passes below only ever see attribute *names*, whitespace, `=` and `>`-less markup.
+  // That is what makes them safe to write as plain name patterns: there is no value text left for
+  // them to mistake for a name, which is the whole class of bug this module keeps re-fixing.
+  let attrs = withAttributeValuesMasked(rawAttrs, (masked) => masked
     // `href = "x"` is one attribute with sloppy spacing. Normalising it before the name-level
     // passes is what keeps the rebuild from emitting `href` with no value at all (the passes
     // below match `name\s*=` and would have eaten the name while leaving `= "x"` behind).
@@ -960,9 +1068,11 @@ function sanitizeTagAttributes(tagName, rawAttrs, baseUrl) {
     .replace(EVENT_ATTR_RE, (match) => (/=\s*$/.test(match) ? '' : ' '))
     // A `=` with no name in front of it can only be the orphan of a stripped handler or of a
     // valueless attribute: an attribute always has a name, so this cannot touch anything
-    // legitimate. (A quoted value can never reach it — those are masked out.)
-    .replace(/(^|[\s/])=+[ \t\n\r\f]{0,16}(?:"[^"]*"|'[^']*'|[^\s><]*)/g, '$1 ')
+    // legitimate. Its value, when it had one, is a placeholder — a bare `=` followed by raw text
+    // cannot reach here, because that text would have been masked as a value.
+    .replace(/(^|[\s/])=+[ \t\n\r\f]*(?:\u0000\d+\u0000)?/g, '$1 ')
     .replace(CLASS_ATTR_RE, ' ')
+    .replace(GLUED_HANDLER_ATTR_RE, ' ')
     .replace(UNSAFE_ATTR_RE, ' '));
 
   // Whether the link policy below must treat this tag's `href` as a same-page fragment.
@@ -984,21 +1094,21 @@ function sanitizeTagAttributes(tagName, rawAttrs, baseUrl) {
   // that point the whole value was one mask. It now runs masked too: the value is read back from
   // the placeholder, and the replacement is written into masked text, where no attribute value
   // can be reinterpreted.
-  attrs = maskQuotedValues(attrs, (masked, held) => masked.replace(
-    // A bare value ends at whitespace, `>`, or `<` — `=` and `&` are ordinary characters in
-    // it. Excluding `=` truncated every unquoted query string (`href=?q=1&x=2` became
-    // `href="?q"` plus junk attributes). The scanner above already ends the run the same way.
-    /(^|[\s/])(href|src|xlink:href|poster|action)[ \t\n\r\f]{0,16}=[ \t\n\r\f]{0,16}(?:\u0000(\d+)\u0000|([^\s"'<>`]+))/gi,
-    (_match, sep, attr, placeholderIndex, uVal) => {
+  //
+  // The value group is a placeholder index unconditionally: `maskAttributeValues` masks bare
+  // values as well, so there is no raw-text branch left for a `=` or `&` inside an unquoted query
+  // string (`href=?q=1&x=2`) to be truncated by. `name=` with no value at all does not match —
+  // its value is empty, which `isAllowedUrl` refuses, and an empty `href` is already harmless.
+  attrs = maskAttributeValues(attrs, (masked, held) => masked.replace(
+    /(^|[\s/])(href|src|xlink:href|poster|action)[ \t\n\r\f]*=[ \t\n\r\f]*\u0000(\d+)\u0000/gi,
+    (_match, sep, attr, placeholderIndex) => {
       const attrLower = attr.toLowerCase();
       // The href policy is decided by the first occurrence only (see `firstHrefIsFragment`).
       const isFirstHref = attrLower === 'href' && hrefSeen === 0;
       if (attrLower === 'href') hrefSeen += 1;
-      // A quoted value arrives as its placeholder: the original text is what has to be checked,
-      // and the replacement below is written into masked text so it can never be re-read.
-      const rawVal = (placeholderIndex !== undefined
-        ? stripQuotes(held[Number(placeholderIndex)] ?? '')
-        : (uVal ?? '')).trim();
+      // The original text (quotes included) is what has to be checked; the replacement below is
+      // written into masked text so it can never be re-read as markup.
+      const rawVal = stripQuotes(held[Number(placeholderIndex)] ?? '').trim();
       const prefix = sep.includes('/') ? ' ' : sep;
       if (!isAllowedUrl(rawVal, attrLower)) {
         if (isFirstHref) firstHrefIsFragment = true;
@@ -1021,7 +1131,7 @@ function sanitizeTagAttributes(tagName, rawAttrs, baseUrl) {
   // accepted above; normalise it to a space so the rebuilt tag stays well-formed.
   attrs = trimTrailingSpace(attrs.replace(/^[\s/]+/, ' '));
   if (lowerTag === 'a') {
-    attrs = withQuotedValuesMasked(attrs, (masked) => masked
+    attrs = withAttributeValuesMasked(attrs, (masked) => masked
       .replace(TARGET_ATTR_RE, ' ')
       .replace(REL_ATTR_RE, ' '))
       .replace(/^[\s/]+/, ' ');
@@ -1034,11 +1144,11 @@ function sanitizeTagAttributes(tagName, rawAttrs, baseUrl) {
     }
   } else if (lowerTag === 'img') {
     attrs = promoteLazyImageSource(attrs, baseUrl);
-    attrs = withQuotedValuesMasked(attrs, (masked) => masked
+    attrs = withAttributeValuesMasked(attrs, (masked) => masked
       .replace(REFERRERPOLICY_ATTR_RE, ' ')
       .replace(DECODING_ATTR_RE, ' '))
       .replace(/^[\s/]+/, ' ');
-    const hasLoading = /(?:^|\s)loading[ \t\n\r\f]{0,16}=/i.test(attrs);
+    const hasLoading = new RegExp(`(?:^|[\\s/])loading${ATTR_NAME_END}${ATTR_GAP}=`, 'i').test(attrs);
     const extra = `${hasLoading ? '' : ' loading="lazy"'} decoding="async" referrerpolicy="no-referrer"`;
     attrs = `${extra}${attrs}`;
   }

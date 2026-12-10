@@ -380,9 +380,10 @@ assert.equal(
 
 /* ------------------------------------------------- sanitizer: the masker cannot be fooled */
 
-// `withQuotedValuesMasked` pairs quotes to hide attribute *values* from the name-level passes.
-// A quote sitting *inside* an unquoted value (`x=a"`) is data to the browser but opened a mask
-// here, so every following name-level rule (on*, style, class, srcset, …) ran against a
+// The value masker (today `withAttributeValuesMasked`; it used to be `withQuotedValuesMasked`,
+// back when only *quoted* values were hidden) hides attribute *values* from the name-level
+// passes. A quote sitting *inside* an unquoted value (`x=a"`) is data to the browser but opened a
+// mask here, so every following name-level rule (on*, style, class, srcset, …) ran against a
 // placeholder and left the real text alone — a full bypass of the attribute filter. The scanner
 // now ends a bare value at a quote and flags the tag, so it is dropped rather than rebuilt.
 for (const [payload, why] of [

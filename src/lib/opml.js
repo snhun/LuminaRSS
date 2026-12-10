@@ -76,6 +76,16 @@ export function parseOpml(xmlText, defaultFolder = '') {
 // an outline and its attributes imported as a subscription.
   const tokenRe = /<(\/?)outline(?=[\s/>])((?:[^>"'<]|"[^"]*"|'[^']*')*)>/gi;
   const folderStack = [];
+  // 每个「还没闭合的 outline」是文件夹还是订阅源，按嵌套顺序记下来。
+  //
+  // 订阅源 outline 不入 `folderStack`（它的子节点是订阅源自己的条目，不是文件夹），但它的显式
+  // `</outline>` 仍然要有个东西来认领，否则会去弹外层文件夹。**不能用「计数器」**：计数只记得
+  // 「有几个订阅源没闭合」，不记得顺序，于是「订阅源里嵌文件夹」的配对会错位——
+  //   <outline text="Tech"><outline type="rss" text="A"><outline text="F1">…</outline>
+  //     <outline type="rss" text="Z"/>  <outline text="F2">…</outline></outline>…
+  // 里 `Z` 落在 F1 之后、F2 之前，本该是 `Tech`，计数器版本却把 F1 的闭合标签先抵给了它，得到
+  // `F1`（实测：HEAD 上 `Z=Tech`，计数器版 `Z=F1`）。`true` = 文件夹，`false` = 订阅源。
+  const nesting = [];
   let m;
   while ((m = tokenRe.exec(cleaned)) !== null) {
     const isClose = m[1] === '/';
@@ -89,7 +99,20 @@ export function parseOpml(xmlText, defaultFolder = '') {
     const attrStr = isSelfClosing ? rawAttrs.trimEnd().slice(0, -1) : rawAttrs;
 
     if (isClose) {
-      if (folderStack.length > 0) folderStack.pop();
+      // 订阅源 outline 的显式闭合标签只消耗**它自己**，不能弹掉外层文件夹。
+      //
+      // 订阅源 outline 不进 `folderStack`，所以它的 `</outline>` 落到这里时，无条件 `pop()`
+      // 弹掉的是**外层文件夹**。于是 `<outline type="rss" …></outline>`（显式闭合，Feedly /
+      // Inoreader 都这么写）之后的兄弟订阅源全部丢了文件夹。实测同一个文件：
+      //   显式闭合: [["A","Tech"],["B",""],["C",""]]     ← B 丢了 Tech
+      //   自闭合:   [["A","Tech"],["B","Tech"],["C",""]]
+      //   嵌套三层: [["A","Inner"],["C",""]]             ← 期望 [["A","Inner"],["C","Outer"]]
+      // 按 `nesting` 的顺序配对：弹掉最近一个还没闭合的 outline，只有它真的是文件夹时才同时
+      // 从 `folderStack` 里弹。
+      const wasFolder = nesting.pop();
+      if (wasFolder) {
+        if (folderStack.length > 0) folderStack.pop();
+      }
       continue;
     }
 
@@ -150,8 +173,14 @@ export function parseOpml(xmlText, defaultFolder = '') {
       // folder's own `</outline>` then popped the phantom instead, and *every later top-level
       // feed in the file inherited that folder* — silently, with no error and no way to tell it
       // from the exporter's intent.
+      //
+      // 但「不入栈」不等于「不需要配对」：显式闭合的订阅源 outline 有一个自己的 `</outline>`，
+      // 必须记下来由它自己消费，否则那个标签会去弹文件夹。只对非自闭合的记——自闭合的 outline
+      // 没有闭合标签，记了就永远扣不回去。`false` 表示这一层是订阅源，闭合时不碰 `folderStack`。
+      if (!isSelfClosing) nesting.push(false);
     } else if (!isSelfClosing) {
       folderStack.push(title || defaultFolder);
+      nesting.push(true);
     }
   }
 

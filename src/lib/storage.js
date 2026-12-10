@@ -30,8 +30,17 @@ export const MAX_FEEDS = 100;
 // Global ceiling for the whole extension store. Article bodies are a cache, so once the
 // store grows past this the oldest read-and-unstarred bodies are evicted instead of
 // letting a long-lived install keep filling the disk.
-const STORAGE_BUDGET_BYTES = 200 * 1024 * 1024;
-const STORAGE_TARGET_RATIO = 0.8;
+//
+// Exported because the refresh pipeline has to ask the same question from the other side: a row
+// whose body the budget pass evicted is indistinguishable from one the per-save budget refused,
+// and both look "bodyless" to `refreshFeedsJob` — which then skips the conditional-request
+// headers and re-downloads the whole feed on every run. That is the right answer only while the
+// store has room to keep the body; above the target the budget pass would evict it again, so the
+// two rules fed each other and a library past the target re-downloaded 20–30 MB per round for
+// ever. Sharing the two numbers (instead of re-declaring them in `background.js`) is what keeps
+// "over budget" one definition.
+export const STORAGE_BUDGET_BYTES = 200 * 1024 * 1024;
+export const STORAGE_TARGET_RATIO = 0.8;
 const TRIM_MAX_PASSES = 5;
 /** Prefix of the per-article body cache keys (`body:<articleId>`). */
 export const BODY_KEY_PREFIX = 'body:';
@@ -505,6 +514,52 @@ function bodyKey(articleId) {
 let evictedBodyIds = new Set();
 
 /**
+ * Ids whose cached body the **global budget** pass removed, for the lifetime of this worker.
+ *
+ * `evictedBodyIds` above answers a different question and is wiped by every save: it exists so a
+ * snapshot that is already in flight cannot write a fingerprint back for a body this module just
+ * deleted. This set answers the refresh pipeline's question — "can this row's body still be
+ * fetched, or would the budget pass delete it again?" — and a budget eviction is permanent for as
+ * long as the store stays over target, so the answer must not expire with the next save.
+ *
+ * Without it the two rules fed each other. A budget-evicted row has an excerpt and no `bodyKey`,
+ * which is exactly the shape `refreshFeedsJob` reads as "a body the per-save budget refused", so
+ * it skipped the conditional-request headers and re-downloaded the whole feed on every run; the
+ * re-download pushed the store back over target, the budget pass evicted again, and a library
+ * past the target re-fetched 20–30 MB per round for ever. A row the per-save budget refused is
+ * *not* recorded here: there is room for it, and one full parse does converge.
+ *
+ * Bounded by insertion order (oldest first out) so a long-lived worker cannot grow it without
+ * limit; the ceiling matches the largest library the store allows.
+ */
+const BUDGET_EVICTED_LIMIT = 20_000;
+const budgetEvictedIds = new Map();
+
+function rememberBudgetEviction(articleId) {
+  if (!isNonEmptyString(articleId)) return;
+  // Re-insert so the map stays ordered by recency.
+  budgetEvictedIds.delete(articleId);
+  budgetEvictedIds.set(articleId, true);
+  if (budgetEvictedIds.size > BUDGET_EVICTED_LIMIT) {
+    const oldest = budgetEvictedIds.keys().next().value;
+    budgetEvictedIds.delete(oldest);
+  }
+}
+
+/**
+ * Was this row's body removed by the storage budget (as opposed to never written)?
+ *
+ * The refresh pipeline uses it to leave such a row out of its "this feed is missing bodies, so a
+ * `304` would strand it" count: re-downloading cannot help while the store is over budget.
+ *
+ * @param {string} articleId
+ * @returns {boolean}
+ */
+export function wasBodyEvicted(articleId) {
+  return isNonEmptyString(articleId) && budgetEvictedIds.has(articleId);
+}
+
+/**
  * Bytes a row's cached body is charged, read from its `bodyKey` (`length:bytes:hash`), or 0.
  *
  * The budget pass has to know how much a body it just deleted was worth, and re-reading the body
@@ -848,45 +903,49 @@ export function saveFeedsOnly(feeds) {
 // store the orphan sweep silently did nothing at all, and orphan keys are exactly what the
 // budget pass cannot reclaim (it only removes bodies whose article row still exists).
 //
-// So the fallback is bounded by *count*, not skipped: a store that cannot be enumerated cheaply
-// is swept over the newest `ORPHAN_SCAN_MAX_KEYS` keys, which is where a body orphaned by a
-// cleanup or a retention eviction actually lives (bodies are written newest-first).
+// So the fallback is the dump itself, and the list it hands back is **complete**. The dump is
+// unavoidable on those runtimes and its keys are already in memory, so truncating the list
+// afterwards only throws away work that has already been paid for.
 //
-// What that bounds is the window of keys examined *afterwards* — not the dump itself. On those
-// runtimes one sweep still costs one whole-store deserialisation (measured on a 200 MB store:
+// It used to keep the *newest* 4 000 keys (`keys.slice(-ORPHAN_SCAN_MAX_KEYS)`) on the theory
+// that "bodies are written newest-first, so that is where an orphan lives". The paths that
+// orphan a body are the retention cap and the age cleanup, and those delete the **oldest** rows
+// — whose `body:<id>` keys were written longest ago and therefore sit at the *front* of the key
+// list. The window excluded exactly the keys it existed to find, so the sweep deleted nothing
+// and the slice was pure self-harm. Measured on a 100-source × 200-row store with 2 000-character
+// bodies churning 1 000 rows per round: orphans grew 10 000 → 20 000 → 30 000 over 30 rounds with
+// zero `remove()` calls, while the same run with `getKeys()` reclaimed every one of them. The
+// harm is not only space — an orphan-inflated store crosses the 200 MB budget, and from then on
+// the budget pass can only reclaim *live* bodies to get back under it.
+//
+// The dump's cost is unchanged: one whole-store deserialisation (measured on a 200 MB store:
 // 152 ms of `JSON.parse` plus 287 ms to serialise it back, and a 200–400 MB transient heap inside
 // the worker), once per final refresh batch. Chromium 110–129 has `getBytesInUse` but not
 // `getKeys`, so it pays the same dump here. Removing it entirely needs a persisted index of body
 // keys, which is deliberately not built: an index that ever drifts low turns into an orphan that
 // is never reclaimed, and the store's ability to repair itself is worth more than one sweep on
 // runtimes that are long past their end of life.
-const ORPHAN_SCAN_MAX_KEYS = 4000;
 
 /**
- * List the stored keys, and say whether the list is *complete*.
+ * Every stored key, or `null` when the store cannot be enumerated.
  *
- * The two callers ask different questions and the difference is load-bearing:
+ * The list is always **complete**, and both callers depend on that. `reconcileBodyKeys()` deletes
+ * a row's fingerprint when its body is missing from the list, so a truncated window reads as
+ * "the body is gone" — that once stripped `bodyKey` from 16 002 of 20 000 rows whose bodies were
+ * all still on disk, and a stripped row makes the refresh path treat the feed as bodyless, which
+ * disables conditional requests and turns into a permanent re-download/re-truncate loop. A caller
+ * that only wants a subset filters this list itself, so "not listed" keeps meaning "not stored".
  *
- *  - the orphan sweep only cares about *recent* bodies (they are written newest-first, so that is
- *    where a body orphaned by a cleanup lives), so a truncated window is sound for it;
- *  - `reconcileBodyKeys()` asks "does this body still exist?" and *deletes the fingerprint* when
- *    the answer is no. Feeding it a truncated window made "not in the newest 4 000 keys" read as
- *    "gone", so on a library past that size a metadata-only save stripped `bodyKey` from 16 002
- *    of 20 000 rows whose bodies were all still on disk. A stripped row then makes the refresh
- *    path treat the feed as bodyless, which disables conditional requests — a permanent
- *    re-download/re-truncate loop.
- *
- * @param {{bounded?: boolean}} [options] `bounded` allows the truncated window (orphan sweep)
- * @returns {Promise<{keys: string[], complete: boolean}|null>} null when the store cannot be
- *   enumerated at all
+ * @param {{cheapOnly?: boolean}} [options] `cheapOnly` refuses the dump (see below)
+ * @returns {Promise<string[]|null>}
  */
-async function getAllStorageKeys({ bounded = false, cheapOnly = false } = {}) {
+async function getAllStorageKeys({ cheapOnly = false } = {}) {
   const area = extApi.storage ? extApi.storage.local : null;
   if (!area) return null;
   if (typeof area.getKeys === 'function') {
     try {
       // `getKeys()` (Chromium 130+ / Firefox 143+) is a cheap, complete listing — no dump at all.
-      return { keys: await area.getKeys(), complete: true };
+      return await area.getKeys();
     } catch (_) {
       // Fall through to the dump below.
     }
@@ -900,13 +959,7 @@ async function getAllStorageKeys({ bounded = false, cheapOnly = false } = {}) {
     // here would walk every body a third time for a number no caller uses.
     const all = await area.get(null);
     if (!all || typeof all !== 'object') return null;
-    const keys = Object.keys(all);
-    if (!bounded || keys.length <= ORPHAN_SCAN_MAX_KEYS) {
-      return { keys, complete: true };
-    }
-    // The bounded form keeps the *newest* keys: bodies are written newest-first, so that is
-    // where a body orphaned by a cleanup or a retention eviction lives.
-    return { keys: keys.slice(keys.length - ORPHAN_SCAN_MAX_KEYS), complete: false };
+    return Object.keys(all);
   } catch (_) {
     return null;
   }
@@ -938,10 +991,15 @@ async function pruneOrphanBodies(articles, pendingBodyIds = null) {
   if (pendingBodyIds) {
     for (const id of pendingBodyIds) validKeys.add(bodyKey(id));
   }
-  // Bounded on purpose: this sweep only ever needs the recent window (see the helper).
-  const listing = await getAllStorageKeys({ bounded: true });
-  if (!listing) return new Set();
-  const stale = listing.keys.filter(
+  // 全量列表，不截窗口。截断的那一版取的是 `slice(-4000)`（最新 4000 个键），而制造孤儿的
+  // 路径是保留上限与年龄清理——它们删的是**最老**的行，那些行的 `body:<id>` 键写在最老一端。
+  // 窗口恰好把要删的全排除在外：实测 100 源 × 200 行 × 2 000 字符正文、每轮churn 1 000 行，
+  // 30 轮里 orphans 从 10 000 线性涨到 30 000 且一次 `remove()` 都没发生，而同样的跑法在
+  // 有 `getKeys()` 的运行时上一条孤儿都不剩。`get(null)` 这份转储本来就必须付（旧运行时上
+  // 没有别的枚举手段），键列表已经在内存里，截断只是把已经付过的钱再扔掉一次。
+  const keys = await getAllStorageKeys();
+  if (!keys) return new Set();
+  const stale = keys.filter(
     (k) => (k.startsWith(BODY_KEY_PREFIX) && !validKeys.has(k)) || k === 'articleBodies'
   );
   if (stale.length > 0) {
@@ -1163,11 +1221,29 @@ export function saveFeedsAndArticles(
       if (!Array.isArray(rows)) return;
       const claiming = rows.filter((row) => row && row.bodyKey && !(written && written[row.id]));
       if (claiming.length === 0) return;
+      // 删掉 payload 副本上的指纹还不够，必须同时把 `fingerprintRows` 里那条记录也降级。
+      //
+      // 那个 map 存的是**本 payload 构建时**（也就是回收前）的快照，`commitFingerprints()`
+      // 随后无条件拿它覆盖调用方的数组，于是刚在副本上删掉的 `bodyKey` 又回到调用方的行上
+      // ——「正文已不在」这个结论只活了几行代码。同一次保存若还带新正文，`trimBodyStorage()`
+      // 会把这份数组整份 `set({ articles })` 写回盘，盘上就重新出现指向不存在正文的指纹。
+      // 合并把「指纹一致」当成「正文已缓存」（`background.js` 的 `bodyChanged`），那篇文章
+      // 于是永远只显示 140 字摘要，而且不会重取。
+      //
+      // 实测：1700 行已读 × 100 000 字符 = 170 MB，越过 160 MB 目标；`art_victim` 的行上有
+      // `bodyKey` 而 `body:art_victim` 不在盘上。修复前 `getKeys()` 可用与不可用两条路径都
+      // 把 `"50000:50000:10yhpfc"` 写回了盘（`getKeys` 不可用时更纯粹——正文从来没存在过，
+      // 属于凭空写回）。`commitFingerprints()` 里 `if (fingerprint) … else delete` 已经能正确
+      // 处理 `undefined`，所以这里只要把值置空，不需要第二个提交通道。
+      const dropClaim = (row) => {
+        delete row.bodyKey;
+        fingerprintRows.set(row.id, undefined);
+      };
       // Fast path: the rows whose body *this module* evicted. No I/O at all, and it is the only
       // way a fingerprint can go stale while a snapshot is in flight.
       if (evictedBodyIds.size > 0) {
         for (const row of claiming) {
-          if (evictedBodyIds.has(row.id)) delete row.bodyKey;
+          if (evictedBodyIds.has(row.id)) dropClaim(row);
         }
         return;
       }
@@ -1185,16 +1261,19 @@ export function saveFeedsAndArticles(
       // the dump was truncated to the newest 4 000 keys — so "not in the window" was read as
       // "body gone" and 16 002 of 20 000 live fingerprints were stripped, which makes the refresh
       // path treat the feed as bodyless, disable conditional requests, and re-download it forever.
-      let listing = null;
+      let keys = null;
       try {
-        listing = await getAllStorageKeys({ cheapOnly: true });
+        keys = await getAllStorageKeys({ cheapOnly: true });
       } catch (_) {
         return;
       }
-      if (!listing || !listing.complete) return;
-      const present = new Set(listing.keys);
+      // `complete` is no longer a field to check: the helper only ever returns a complete list
+      // (or `null`), so "not present" always means "not stored". Truncating here was the bug
+      // behind the 16 002 stripped fingerprints quoted above.
+      if (!keys) return;
+      const present = new Set(keys);
       for (const row of claiming) {
-        if (!present.has(bodyKey(row.id))) delete row.bodyKey;
+        if (!present.has(bodyKey(row.id))) dropClaim(row);
       }
     };
     // Apply the fingerprints of a payload that has been written successfully.
@@ -1488,7 +1567,20 @@ export async function trimBodyStorage(articles) {
   // `getBytesInUse` stub that answers 0 makes `getStorageUsage` fall back to the same whole-store
   // dump, so trusting the mere presence of the method put the per-pass dump straight back.
   const hasBytesApi = typeof area.getBytesInUse === 'function';
-  let used = await getStorageUsage();
+  // 这次测量顺手拿到的键列表，用来判断「行声称的正文是不是真的还在」。
+  //
+  // 估算分支（没有 `getBytesInUse` 的 Firefox 140–143，以及 `getBytesInUse` 恒返回 0 的桩）
+  // 本身就是一次整库 `get(null)`，键已经在内存里了——`measureStore()` 把它一起交回来，
+  // 所以这里**不多付一次转储**。精确分支（`getBytesInUse` 可用）不转储，`keys` 为 null；
+  // 那种运行时上如果还有 `getKeys()`（Chromium 130+ / Firefox 143+），补一次廉价的键列表，
+  // 否则就是真的没有枚举手段，`presentKeys` 保持 null 走保守分支。
+  //
+  // 否决过的方案：为 `trimBodyStorage` 无条件付一次整库转储去拿键——那等于在旧运行时上把
+  // 「每次回收」都变成一次整库反序列化，而这正是 `getStorageUsage()` 一次测量复用所避免的。
+  const measured = await measureStore();
+  let used = measured.bytes;
+  let presentKeys = measured.keys ? new Set(measured.keys) : null;
+  if (!presentKeys) presentKeys = await getKeysCheaply();
   if (!Number.isFinite(used) || used <= 0 || used <= target) return 0;
   // One probe tells us whether the API is real: an exact reading is stable and cheap to re-ask,
   // an estimate means we measured the whole store once and must not do it again per pass.
@@ -1519,31 +1611,79 @@ export async function trimBodyStorage(articles) {
     // current", so those articles showed their 140-character excerpt for good, and on the
     // runtimes without `getKeys()` nothing ever repaired it. In this order the same
     // interruption leaves only an *unclaimed* body, which the next orphan sweep removes.
+    //
+    // The eviction is only *recorded* once the rewrite below has landed. Recording it up front
+    // meant a rejected `set` (quota is exactly when that happens) left the ids in
+    // `evictedBodyIds` although nothing was deleted: the rows still claimed their bodies and
+    // every body was still on disk. The next save's `reconcileBodyKeys()` then took its fast
+    // path and stripped the fingerprints of 200 perfectly intact bodies, which the merge reads
+    // as "body evicted" — the articles degraded to their excerpts for good, with no body to
+    // re-fetch. Measured: one rejected rewrite, 0 bodies removed, 200 live claims lost.
+    const claimedKeys = new Map();
+    for (const article of batch) {
+      if (article && article.bodyKey) claimedKeys.set(article.id, article.bodyKey);
+    }
+    // 只把「键确实在库里」的正文计入已释放字节。
+    //
+    // `bodyBytesOf()` 只读行上的 `bodyKey`，并不验证正文还在；而 `remove()` 对不存在的键
+    // 也成功，`removed += batch.length` 照样加。于是「行声称有正文、正文已不在」（被杀的
+    // worker 留下的形态）被算成释放了字节——在没有 `getBytesInUse` 的运行时上，估算分支据此
+    // 认为账面已经降到目标，其实一个字节都没动。实测：180 MB 真实正文 + 500 行 phantom claim
+    // （声称 150 000 字符），目标 160 MB，修复前报告 removed=160、真实删除 0 个键、库仍是
+    // 180 MB；因为账面「达标」，它连一轮都没跑完就停了。
+    //
+    // `presentKeys` 来自上面那次测量：估算分支的整库转储顺带拿到了全部键，零额外 I/O；
+    // 精确分支为 null，而那种运行时每轮都用 `getBytesInUse` 重新问真实用量（`exact` 分支），
+    // 账面估算不参与判定，所以不累加也不会误导。否决过的方案：为 `trimBodyStorage` 单独付
+    // 一次转储去拿键——那等于在旧运行时上把「每次回收」都变成一次整库反序列化，而这正是
+    // `getStorageUsage()` 一次测量复用所避免的开销。
+    let claimedBytes = 0;
+    for (const article of batch) {
+      if (!article) continue;
+      const key = bodyKey(article.id);
+      if (presentKeys && !presentKeys.has(key)) continue;
+      claimedBytes += bodyBytesOf(article);
+    }
     for (const article of batch) {
       // Every evicted row is recorded, not only the ones that already carried a fingerprint.
       // A body written by the save that is running this pass has its fingerprint on the
       // *stored* row, which the caller's array may not reflect; clearing only rows that
       // already had one left that fingerprint on disk with no body behind it.
       if (!article) continue;
-      // Remember the eviction so an in-flight save's snapshot cannot write the fingerprint
-      // back for a body that is now gone (see `evictedBodyIds`).
-      evictedBodyIds.add(article.id);
       // `bodyKey` records the body's real UTF-8 byte length, which is the unit the budget is
       // measured in — see `bodyFingerprint`.
-      freedBytes += bodyBytesOf(article);
       delete article.bodyKey;
     }
+    freedBytes += claimedBytes;
     try {
       // Rewriting `articles` is cheap next to the bodies it frees, and it is the only way the
       // next merge can tell a body is missing.
       await extApi.storage.local.set({ articles: articles.map(toArticleRow) });
     } catch (_) {
       // Nothing was deleted: the rows still claim their bodies and the bodies are still there.
+      // Put the in-memory claims back, or this caller's own next save would look like it had
+      // evicted them.
+      for (const article of batch) {
+        if (article && claimedKeys.has(article.id)) article.bodyKey = claimedKeys.get(article.id);
+      }
+      freedBytes = 0;
       break;
     }
+    for (const article of batch) {
+      if (!article) continue;
+      // Remember the eviction so an in-flight save's snapshot cannot write the fingerprint
+      // back for a body that is now gone (see `evictedBodyIds`).
+      evictedBodyIds.add(article.id);
+      // …and, for the refresh pipeline, that this row's body was removed by the *budget* and
+      // must not be counted as "missing" (see `wasBodyEvicted`).
+      rememberBudgetEviction(article.id);
+    }
     try {
-      await extApi.storage.local.remove(batch.map((a) => bodyKey(a.id)));
-      removed += batch.length;
+      const keys = batch.map((a) => bodyKey(a.id));
+      await extApi.storage.local.remove(keys);
+      // 返回值也照实计：`remove()` 对不存在的键同样成功，把整批 `length` 加进去会让调用方
+      // 以为回收了 160 条，其实一条真实正文都没动。有键列表时按「确实存在」数，否则只能照旧。
+      removed += presentKeys ? keys.filter((k) => presentKeys.has(k)).length : batch.length;
     } catch (_) {
       // The rows no longer claim these bodies; what is left behind is an orphan the next sweep
       // reclaims. Stop: the store is not in a state where further passes are worth the risk.
@@ -1651,25 +1791,54 @@ export function saveArticleFlags(articles, filterRules = null) {
 }
 
 /**
- * Bytes used by the extension's local store, or 0 when the browser cannot report it.
- * Used by the settings panel so the storage budget is visible before it becomes a problem.
+ * The stored key list when the runtime can produce it without a whole-store dump.
+ *
+ * Returns `null` — meaning "no enumeration available, decide conservatively" — on the runtimes
+ * where the only way is `get(null)` (Firefox 140–142, Chromium 110–129). Paying that dump from
+ * `trimBodyStorage()` would turn every budget pass into a whole-store deserialisation, which is
+ * exactly the cost the single up-front measurement exists to avoid.
+ *
+ * @returns {Promise<Set<string>|null>}
  */
-export async function getStorageUsage() {
+async function getKeysCheaply() {
+  const area = extApi.storage ? extApi.storage.local : null;
+  if (!area || typeof area.getKeys !== 'function') return null;
+  try {
+    return new Set(await area.getKeys());
+  } catch (_) {
+    return null;
+  }
+}
+
+/**
+ * Bytes used by the extension's local store, plus the key list when the measurement had to dump
+ * it anyway.
+ *
+ * The two come from the same walk on purpose. On a runtime without `getBytesInUse` the estimate
+ * path is a whole-store `get(null)` whose keys are already in memory — handing them back lets
+ * `trimBodyStorage()` tell "this row claims a body that is actually there" from "this row claims
+ * a body a killed worker removed" without paying a second dump. Callers that only want the number
+ * go through `getStorageUsage()`.
+ *
+ * @returns {Promise<{bytes: number, keys: string[]|null}>} `keys` is null when the number came
+ *   from `getBytesInUse` (no dump happened, so no keys were seen)
+ */
+async function measureStore() {
   // Bound call on purpose: the storage namespace must stay `this` (Firefox injects the
   // API through a proxy that rejects detached calls).
   const area = extApi.storage ? extApi.storage.local : null;
-  if (!area) return 0;
+  if (!area) return { bytes: 0, keys: null };
   if (typeof area.getBytesInUse === 'function') {
     try {
       const bytes = await area.getBytesInUse(null);
-      if (Number.isFinite(bytes) && bytes > 0) return bytes;
+      if (Number.isFinite(bytes) && bytes > 0) return { bytes, keys: null };
       // A genuine 0 means an empty store — but a stubbed method that always answers 0 looks
       // identical, and returning it there silently disabled the 200 MB budget (the cache grew
       // until the quota broke). Only trust the 0 when there really is nothing stored; otherwise
       // fall through to the estimate below.
       if (bytes === 0) {
         const probe = await area.get('articles');
-        if (!probe || !probe.articles || probe.articles.length === 0) return 0;
+        if (!probe || !probe.articles || probe.articles.length === 0) return { bytes: 0, keys: null };
       }
     } catch (_) {
       // Fall through to the estimate below.
@@ -1681,11 +1850,19 @@ export async function getStorageUsage() {
   // serialised size instead — same number to within the JSON overhead the store already pays.
   try {
     const all = await area.get(null);
-    if (!all || typeof all !== 'object') return 0;
-    return estimateBytes(all);
+    if (!all || typeof all !== 'object') return { bytes: 0, keys: null };
+    return { bytes: estimateBytes(all), keys: Object.keys(all) };
   } catch (_) {
-    return 0;
+    return { bytes: 0, keys: null };
   }
+}
+
+/**
+ * Bytes used by the extension's local store, or 0 when the browser cannot report it.
+ * Used by the settings panel so the storage budget is visible before it becomes a problem.
+ */
+export async function getStorageUsage() {
+  return (await measureStore()).bytes;
 }
 
 /**

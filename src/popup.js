@@ -314,6 +314,23 @@ function renderAllUnsafe() {
     hint.textContent = t('noDetectedFeedsHint');
     els.detectedList.replaceChildren(hint);
   } else {
+    // 第三支是「页面根本无法检视」（`detectActiveTabFeeds()` 返回 null：没有活动标签页、
+    // 不是 http(s) 页面，或 `executeScript` 被拒）。它原来只 `hidden = true`，**不清 DOM**：
+    // 面板藏了，行还在。实测（同一份 DOM 上先画出 1 行，再走这一支）修复前是
+    // `children 1 / hidden true`，修复后 `children 0 / hidden true`。
+    //
+    // 留着行的代价不是「看不见」而是「还能碰到」：`restoreRowFocus()` 按
+    // `data-detected-index` 在列表里找节点，`#detectedList` 上的 click 委托按
+    // `detectedFeeds[idx]` 发 ADD_FEED——两者都还看得见这些节点，于是一个已经被藏起来、
+    // 属于**另一个**页面的按钮仍然能被聚焦和点击。
+    //
+    // 同时把两个变量复位成「没检视过」。它们只在启动 IIFE 里赋值一次，之后 `renderAll()`
+    // 从不重算，所以不复位的话它们会一直是旧值：下一次重绘又走第一支（`detectedFeeds.length > 0`）
+    // 或第二支（`detectionRan`），陈旧行就在两个分支之间来回闪现。复位后每一次重绘都稳定
+    // 停在这一支——测试里「第三支执行后再触发一次 storage 变更」钉的就是这条。
+    detectedFeeds = [];
+    detectionRan = false;
+    els.detectedList.replaceChildren();
     els.detectedSection.hidden = true;
   }
 
